@@ -308,6 +308,26 @@ def test_gopro_clock_reset_marks_the_files_after_the_jump():
     assert date_unreliable(folder, "gopro", now=NOW) == [False, False, False, True, True, False]
 
 
+def test_new_gopro_names_dated_before_the_hero6_are_unreliable():
+    # Seen on real data: a whole GX folder dated January 2016 (reset clock), order consistent.
+    folder = [entry(f"GX01{rec:04d}.MP4", mtime=1452948617 + rec) for rec in range(900, 917)]
+    assert date_unreliable(folder, "gopro", now=NOW) == [True] * 17
+    assert date_unreliable(folder, None, now=NOW) == [True] * 17
+
+
+def test_hero6_date_floor_boundaries_and_other_names():
+    folder = [
+        entry("GH010001.MP4", mtime=ts(2017, 8, 31, 23, 59)),
+        entry("GS010002.360", mtime=ts(2017, 9, 1, 0, 0, 1)),
+        entry("GX010003.MP4", mtime=ts(2017, 9, 1, 12)),
+        entry("GOPR0004.MP4", mtime=ts(2016, 1, 16)),   # old names existed in 2016
+        entry("GP010004.MP4", mtime=ts(2016, 1, 16, 0, 20)),
+        entry("GL010001.LRV", mtime=ts(2016, 1, 16)),   # side file, no media
+        entry("holiday.jpg", mtime=ts(2016, 1, 16)),
+    ]
+    assert date_unreliable(folder, None, now=NOW) == [True, False, False, False, False, False, False]
+
+
 def test_gopro_order_check_ignores_input_order_and_small_differences():
     folder = [
         entry("GX010142.MP4", mtime=ts(2025, 5, 1, 10, 0, 30)),

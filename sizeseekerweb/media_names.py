@@ -36,6 +36,8 @@ SORT_MODES = ("auto", "name", "date", "size")
 MIN_RELIABLE_YEAR = 2005
 FUTURE_TOLERANCE = 24 * 3600  # time zones, slightly fast camera clocks
 ORDER_TOLERANCE = 60  # seconds a later recording may look older (FAT: 2 s steps)
+GOPRO_NEW_NAMES_SINCE = datetime(2017, 9, 1)  # GH/GX/GS names exist since the HERO6
+GOPRO_NEW_FAMILIES = frozenset({"GH", "GX", "GS"})
 
 _GOPRO_NEW = re.compile(r"^G([HXS])(\d{2})(\d{4})$", re.IGNORECASE)
 _GOPRO_OLD_FIRST = re.compile(r"^GOPR(\d{4})$", re.IGNORECASE)
@@ -292,15 +294,21 @@ def date_unreliable(entries, scheme: str | None = None, now: float | None = None
     1. it lies more than a day in the future, or
     2. its year is before 2005 (cameras with an empty clock battery start at
        1970, 1980 or similar), or
-    3. ``scheme`` is "gopro" and the date runs backwards against the recording
+    3. the file has a new GoPro name (``GH``/``GX``/``GS``, whatever the
+       folder's scheme) and a date before 2017-09-01 (local time): that naming
+       only exists since the HERO6 (autumn 2017), so such a date is a reset
+       camera clock (seen: a whole folder dated January 2016), or
+    4. ``scheme`` is "gopro" and the date runs backwards against the recording
        numbers: going through the GoPro files by recording, then chapter, a
        file is marked when it is more than 60 s older than the newest trusted
        date of an earlier recording/chapter. That is what a camera whose clock
        was reset produces. Only the files after the jump are marked, earlier
-       files keep their date (dates already marked by 1. or 2. do not count).
+       files keep their date (dates already marked by 1.-3. do not count).
 
     Conservative by design: files without a date are never marked, folders of
-    other schemes only get rules 1 and 2, and a wrap of the GoPro counter
+    other schemes only get rules 1-3, old GoPro names (``GOPR``/``GP``) get
+    no date floor beyond rule 2, a folder that is consistently dated early in
+    a year is not suspicious by itself, and a wrap of the GoPro counter
     (9999 -> 0001) is not detected and may mark the files before the wrap.
     """
     now = time.time() if now is None else now
@@ -316,6 +324,9 @@ def date_unreliable(entries, scheme: str | None = None, now: float | None = None
                     bad = datetime.fromtimestamp(mtime).year < MIN_RELIABLE_YEAR
                 except (OverflowError, OSError, ValueError):
                     bad = True
+            if not bad and mtime < GOPRO_NEW_NAMES_SINCE.timestamp():
+                info = parse_name(e["name"])
+                bad = info.scheme == "gopro" and info.family in GOPRO_NEW_FAMILIES
         flags.append(bad)
 
     if scheme == "gopro":
