@@ -5,6 +5,8 @@ from fastapi.testclient import TestClient
 
 from sizeseekerweb.app import create_app
 from sizeseekerweb.indexer import IndexManager
+from sizeseekerweb.media_index import MediaIndexManager
+from sizeseekerweb.media_sources import SourceRegistry
 from sizeseekerweb.scanner import BIG_FILE_THRESHOLD, ScanManager
 from sizeseekerweb.settings import Settings
 
@@ -67,9 +69,27 @@ def scan_roots(tmp_path):
     return lambda: [str(tmp_path / "root")]
 
 
+@pytest.fixture(autouse=True)
+def isolated_data_dir(tmp_path, monkeypatch):
+    # create_app() without an explicit media manager uses system.data_dir():
+    # point it at tmp_path so no test ever touches the real %LOCALAPPDATA%.
+    monkeypatch.setenv("SIZESEEKERWEB_DATA", str(tmp_path / "appdata"))
+
+
 @pytest.fixture
-def client(manager, index, settings, scan_roots):
-    return TestClient(create_app(PORT, manager, index, settings, scan_roots), base_url=BASE_URL)
+def media_registry(tmp_path):
+    # No real drives, no real phones: only folders added in tests (and fakes).
+    return SourceRegistry(tmp_path / "data" / "media" / "sources.json", drives=lambda: [], phones=lambda: [])
+
+
+@pytest.fixture
+def media(tmp_path, media_registry):
+    return MediaIndexManager(tmp_path / "data", media_registry)
+
+
+@pytest.fixture
+def client(manager, index, settings, scan_roots, media):
+    return TestClient(create_app(PORT, manager, index, settings, scan_roots, media), base_url=BASE_URL)
 
 
 def scan_and_wait(client, path) -> dict:
