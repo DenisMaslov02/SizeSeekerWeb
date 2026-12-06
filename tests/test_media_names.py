@@ -87,6 +87,32 @@ def test_iphone_names():
     assert parse_name("IMG_20250131_142205.jpg").scheme == "samsung"
 
 
+@pytest.mark.parametrize("name", ["Img 0001.mp4", "IMG 1234.MOV", "img 0042.jpg", "iMg_0007.HEIC"])
+def test_iphone_names_renamed_on_import(name):
+    info = parse_name(name)
+    assert info.scheme == "iphone" and info.taken is None
+
+
+@pytest.mark.parametrize("name", ["Img 12345.mp4", "Img  0001.mp4", "Img-0001.mp4", "Img 123.mp4", "XImg 0001.mp4"])
+def test_not_iphone(name):
+    assert parse_name(name).scheme is None
+
+
+def test_iphone_folder_with_mixed_spellings():
+    assert detect_scheme(["Img 0001.mp4", "IMG_0002.JPG", "img 0003.MOV", "other.jpg"]) == "iphone"
+
+
+@pytest.mark.parametrize("name", ["Sprache 250131_142205.m4a", "Sprache 250131_142205.mp4", "250131_142205.jpg",
+                                  "1220250131_142205.jpg", "20250131_14220599.jpg", "x20250131_142205123.jpg"])
+def test_samsung_needs_exactly_eight_and_six_digits(name):
+    info = parse_name(name)
+    assert info.scheme is None and info.taken is None
+
+
+def test_samsung_voice_memos_are_no_media():
+    assert media_kind("Sprache 250131_142205.m4a") is None
+
+
 def test_other_names():
     assert parse_name("holiday.jpg").scheme is None
     assert parse_name("DSC_0001.JPG").scheme is None
@@ -115,6 +141,19 @@ def test_match_sidecars_new_and_old_cameras():
         "GOPR0141.MP4": {"thm": "GOPR0141.THM", "lrv": "GOPR0141.LRV"},
         "GP010141.MP4": {"lrv": "GP010141.LRV"},
     }
+
+
+def test_match_sidecars_many_recordings():
+    # real GoPro folders hold dozens of GX/GL/THM triples
+    names = []
+    for rec in range(100, 148):
+        names += [f"GX01{rec:04d}.MP4", f"GL01{rec:04d}.LRV", f"GX01{rec:04d}.THM"]
+    names += ["GX020120.MP4", "GL020120.LRV", "GX020120.THM"]
+    found = match_sidecars(names)
+    assert len(found) == 49
+    assert found["GX010147.MP4"] == {"lrv": "GL010147.LRV", "thm": "GX010147.THM"}
+    assert found["GX020120.MP4"] == {"lrv": "GL020120.LRV", "thm": "GX020120.THM"}
+    assert found["GX010120.MP4"] == {"lrv": "GL010120.LRV", "thm": "GX010120.THM"}
 
 
 def test_match_sidecars_is_case_insensitive():

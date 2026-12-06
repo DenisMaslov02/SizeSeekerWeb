@@ -8,8 +8,11 @@ Schemes (case does not matter, only the stem before the extension counts)
              old cameras: ``GOPR0141`` = chapter 1, ``GP010141`` = chapter 2,
              ``GP020141`` = chapter 3.
     samsung  ``YYYYMMDD_HHMMSS`` anywhere in the name (``20250131_142205_01``)
-             gives the capture time; impossible dates give nothing.
-    iphone   ``IMG_####`` (also ``IMG_E####``); no date in the name.
+             gives the capture time: exactly 8 + 6 digits, not part of a
+             longer digit run (voice memos ``Sprache YYMMDD_HHMMSS`` do not
+             match); impossible dates give nothing.
+    iphone   ``IMG_####`` (also ``IMG_E####`` and ``Img ####`` as renamed on
+             import); no date in the name.
 
 GoPro side files are no media of their own but belong to a video:
 ``GL010141.LRV`` (low-res copy, new cameras) belongs to ``GX010141`` or
@@ -39,7 +42,7 @@ _GOPRO_OLD_FIRST = re.compile(r"^GOPR(\d{4})$", re.IGNORECASE)
 _GOPRO_OLD_NEXT = re.compile(r"^GP(\d{2})(\d{4})$", re.IGNORECASE)
 _GOPRO_LRV_NEW = re.compile(r"^GL(\d{6})$", re.IGNORECASE)
 _SAMSUNG = re.compile(r"(?<!\d)(\d{8})_(\d{6})(?!\d)")
-_IPHONE = re.compile(r"^IMG_E?(\d{4})(?!\d)", re.IGNORECASE)
+_IPHONE = re.compile(r"^IMG[_ ]E?(\d{4})(?!\d)", re.IGNORECASE)
 _NATURAL = re.compile(r"(\d+)")
 
 
