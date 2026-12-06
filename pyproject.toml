@@ -15,6 +15,7 @@ dependencies = [
     "uvicorn>=0.30",
     "pystray>=0.19",
     "pillow>=10",
+    "comtypes>=1.4; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

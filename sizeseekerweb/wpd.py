@@ -1,0 +1,418 @@
+"""Thin, strictly read-only access to Windows Portable Devices (MTP phones).
+
+Derived from ``spikes/mtp_probe.py``. Read-only by construction:
+
+* devices are opened with ``WPD_CLIENT_DESIRED_ACCESS = GENERIC_READ``;
+* only ``IPortableDeviceManager`` getters, ``IPortableDeviceContent.EnumObjects``,
+  ``IPortableDeviceProperties.GetValues`` and
+  ``IPortableDeviceResources.GetSupportedResources`` / ``GetStream(STGM_READ)``
+  are used. Nothing on the device is created, changed, moved or removed.
+
+Only one transfer stream may be open per device at a time (otherwise
+0x800700AA), so every stream is released as soon as it is read.
+
+Windows only; ``comtypes`` is imported lazily. Without it (or on other
+systems) :func:`list_devices` returns an empty list.
+
+COM is initialised once per calling thread (apartment threaded, like the
+comtypes default of the main thread) and never uninitialised, so no COM
+object can outlive its apartment.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import sys
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+log = logging.getLogger(__name__)
+
+GENERIC_READ = 0x80000000
+FILE_SHARE_READ = 0x1
+FILE_SHARE_WRITE = 0x2
+SECURITY_IMPERSONATION = 0x00020000
+STGM_READ = 0x0
+VT_DATE = 7
+RPC_E_CHANGED_MODE = 0x80010106
+ROOT = "DEVICE"
+CHUNK = 256 * 1024
+
+CLIENT_INFO_FMTID = "{204D9F0C-2292-4080-9F42-40664E70F859}"
+OBJECT_FMTID = "{EF6B490D-5CD8-437A-AFFC-DA8B60EE4A3C}"
+DEVICE_FMTID = "{26D4979A-E643-4626-9E2B-736DC0C92FDC}"
+STORAGE_FMTID = "{01A3057A-74D6-4E80-BEA7-DC4C212CE50A}"
+RESOURCE_DEFAULT_FMTID = "{E81E79BE-34F0-41BF-B53F-F1A06AE87842}"
+RESOURCE_THUMBNAIL_FMTID = "{C7C407BA-98FA-46B5-9960-23FEC124CFDE}"
+CT_FOLDER = "{27E2E392-A111-48E0-AB0C-E17705A05F85}"
+CT_FUNCTIONAL = "{99ED0160-17FF-4C44-9D98-1D7A6F941921}"
+
+
+@dataclass
+class DeviceInfo:
+    id: str               # WPD/PnP device id
+    name: str
+    manufacturer: str
+    model: str
+    protocol: str         # e.g. "MTP: 1.00" or "MSC:" for USB mass storage
+    serial: str
+    total: int | None     # sum over all storages, None if not readable
+    free: int | None
+
+    @property
+    def is_mtp(self) -> bool:
+        return self.protocol.strip().upper().startswith("MTP")
+
+
+@dataclass
+class ObjectInfo:
+    id: str               # WPD object id (only valid on this device)
+    name: str             # original file name if the device reports one
+    size: int | None
+    modified: float | None  # WPD_OBJECT_DATE_MODIFIED as epoch seconds (local time)
+    is_folder: bool
+
+
+# ---------------------------------------------------------------- COM plumbing
+_com = None
+_thread = threading.local()
+
+
+def _api():
+    """(comtypes, comtypes.client, api module, types module) or None."""
+    global _com
+    if _com is None:
+        if sys.platform != "win32":
+            _com = False
+        else:
+            try:
+                import comtypes
+                import comtypes.client as cc
+
+                api = cc.GetModule("portabledeviceapi.dll")
+                types = cc.GetModule("portabledevicetypes.dll")
+                ole32 = ctypes.windll.ole32
+                ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+                ole32.CoTaskMemFree.restype = None
+                _com = (comtypes, cc, api, types)
+            except Exception:  # noqa: BLE001 - no comtypes / no WPD: no devices
+                log.info("WPD not available", exc_info=True)
+                _com = False
+    return _com or None
+
+
+def available() -> bool:
+    return _api() is not None
+
+
+def _init_thread() -> None:
+    if getattr(_thread, "ready", False):
+        return
+    comtypes = _api()[0]
+    try:
+        comtypes.CoInitializeEx(comtypes.COINIT_APARTMENTTHREADED)
+    except OSError as exc:  # already initialised differently in this thread: fine
+        if (getattr(exc, "winerror", 0) or 0) & 0xFFFFFFFF != RPC_E_CHANGED_MODE:
+            raise
+    _thread.ready = True
+
+
+def _key(fmtid: str, pid: int):
+    comtypes, _cc, api, _types = _api()
+    k = api._tagpropertykey()
+    k.fmtid = comtypes.GUID(fmtid)
+    k.pid = pid
+    return k
+
+
+def _create(cls, interface):
+    comtypes, cc, _api_mod, _types = _api()
+    return cc.CreateObject(cls, clsctx=comtypes.CLSCTX_INPROC_SERVER, interface=interface)
+
+
+def _keys(*keys):
+    _comtypes, _cc, api, types = _api()
+    coll = _create(types.PortableDeviceKeyCollection, api.IPortableDeviceKeyCollection)
+    for k in keys:
+        coll.Add(ctypes.byref(k))
+    return coll
+
+
+def _str(values, key) -> str | None:
+    try:
+        return values.GetStringValue(ctypes.byref(key))
+    except Exception:  # noqa: BLE001 - property missing
+        return None
+
+
+def _u64(values, key) -> int | None:
+    try:
+        return int(values.GetUnsignedLargeIntegerValue(ctypes.byref(key)))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _guid(values, key) -> str | None:
+    try:
+        return str(values.GetGuidValue(ctypes.byref(key))).upper()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def ole_date_to_epoch(days: float) -> float | None:
+    """VT_DATE (local time, days since 1899-12-30) -> epoch seconds."""
+    try:
+        return (datetime(1899, 12, 30) + timedelta(days=days)).timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _date(values, key) -> float | None:
+    try:
+        pv = values.GetValue(ctypes.byref(key))
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        if pv.vt == VT_DATE:
+            union = getattr(pv, "__MIDL____MIDL_itf_PortableDeviceApi_0001_00000001")
+            return ole_date_to_epoch(float(union.date))
+        return None
+    finally:
+        try:
+            ctypes.windll.ole32.PropVariantClear(ctypes.byref(pv))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _manager_string(mgr, method: str, device_id: str) -> str:
+    raw = getattr(mgr, f"_IPortableDeviceManager__com_{method}")
+    n = ctypes.c_ulong(0)
+    raw(device_id, None, ctypes.byref(n))
+    if n.value == 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(n.value)
+    raw(device_id, ctypes.cast(buf, ctypes.POINTER(ctypes.c_ushort)), ctypes.byref(n))
+    return buf.value
+
+
+def _device_ids(mgr) -> list[str]:
+    raw = mgr._IPortableDeviceManager__com_GetDevices
+    n = ctypes.c_ulong(0)
+    raw(None, ctypes.byref(n))
+    if n.value == 0:
+        return []
+    arr = (ctypes.c_void_p * n.value)()
+    raw(ctypes.cast(arr, ctypes.POINTER(ctypes.c_wchar_p)), ctypes.byref(n))
+    free = ctypes.windll.ole32.CoTaskMemFree
+    ids = []
+    for i in range(n.value):
+        if arr[i]:
+            ids.append(ctypes.wstring_at(arr[i]))
+            free(arr[i])
+    return ids
+
+
+# ---------------------------------------------------------------- devices
+def list_devices() -> list[DeviceInfo]:
+    """All WPD devices with protocol and storage space (opened read-only)."""
+    if _api() is None:
+        return []
+    _init_thread()
+    _comtypes, _cc, api, _types = _api()
+    try:
+        mgr = _create(api.PortableDeviceManager, api.IPortableDeviceManager)
+        try:
+            mgr.RefreshDeviceList()
+        except Exception:  # noqa: BLE001 - only refreshes the cached list
+            pass
+        ids = _device_ids(mgr)
+    except Exception:  # noqa: BLE001
+        log.warning("could not list WPD devices", exc_info=True)
+        return []
+    devices = []
+    for dev_id in ids:
+        info = DeviceInfo(dev_id, "", "", "", "", "", None, None)
+        for attr, method in (("name", "GetDeviceFriendlyName"), ("manufacturer", "GetDeviceManufacturer")):
+            try:
+                setattr(info, attr, _manager_string(mgr, method, dev_id))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            with open_device(dev_id) as dev:
+                props = dev.device_properties()
+                info.protocol = props.get("protocol") or ""
+                info.model = props.get("model") or ""
+                info.serial = props.get("serial") or ""
+                info.name = info.name or props.get("name") or ""
+                info.total, info.free = dev.space()
+        except Exception:  # noqa: BLE001 - locked phone, unplugged meanwhile, ...
+            log.info("could not open WPD device", exc_info=True)
+        devices.append(info)
+    return devices
+
+
+class Device:
+    """A WPD device opened with GENERIC_READ. Use :func:`open_device`."""
+
+    def __init__(self, device_id: str) -> None:
+        _init_thread()
+        _comtypes, _cc, api, types = _api()
+        info = _create(types.PortableDeviceValues, api.IPortableDeviceValues)
+        ci = CLIENT_INFO_FMTID
+        info.SetStringValue(ctypes.byref(_key(ci, 2)), "SizeSeekerWeb (read-only)")
+        info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 3)), 1)
+        info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 4)), 0)
+        info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 5)), 0)
+        info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 8)), SECURITY_IMPERSONATION)
+        info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 9)), GENERIC_READ)
+        info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 10)), FILE_SHARE_READ | FILE_SHARE_WRITE)
+        self.id = device_id
+        self._device = _create(api.PortableDevice, api.IPortableDevice)
+        self._device.Open(device_id, info)
+        self._content = self._device.Content()
+        self._props = self._content.Properties()
+        self._resources = None
+        self._object_keys = _keys(
+            _key(OBJECT_FMTID, 4), _key(OBJECT_FMTID, 12), _key(OBJECT_FMTID, 11),
+            _key(OBJECT_FMTID, 19), _key(OBJECT_FMTID, 7),
+        )
+
+    def close(self) -> None:
+        self._resources = self._props = self._content = self._object_keys = None
+        if self._device is not None:
+            try:
+                self._device.Close()
+            finally:
+                self._device = None
+
+    def device_properties(self) -> dict:
+        d = DEVICE_FMTID
+        keys = {"protocol": _key(d, 6), "manufacturer": _key(d, 7), "model": _key(d, 8),
+                "serial": _key(d, 9), "name": _key(d, 12)}
+        values = self._props.GetValues(ROOT, _keys(*keys.values()))
+        return {name: _str(values, k) for name, k in keys.items()}
+
+    def space(self) -> tuple[int | None, int | None]:
+        """Capacity and free bytes summed over the storages (None if unknown)."""
+        cap_key, free_key = _key(STORAGE_FMTID, 4), _key(STORAGE_FMTID, 5)
+        keys = _keys(cap_key, free_key)
+        total = free = None
+        for oid in self._child_ids(ROOT):
+            try:
+                values = self._props.GetValues(oid, keys)
+            except Exception:  # noqa: BLE001
+                continue
+            cap, fr = _u64(values, cap_key), _u64(values, free_key)
+            if cap is not None:
+                total = (total or 0) + cap
+            if fr is not None:
+                free = (free or 0) + fr
+        return total, free
+
+    def _child_ids(self, parent_id: str, batch: int = 200) -> list[str]:
+        enum = self._content.EnumObjects(0, parent_id, None)
+        raw_next = enum._IEnumPortableDeviceObjectIDs__com_Next
+        free = ctypes.windll.ole32.CoTaskMemFree
+        ids: list[str] = []
+        while True:
+            arr = (ctypes.c_void_p * batch)()
+            fetched = ctypes.c_ulong(0)
+            raw_next(batch, ctypes.cast(arr, ctypes.POINTER(ctypes.c_wchar_p)), ctypes.byref(fetched))
+            for i in range(fetched.value):
+                if arr[i]:
+                    ids.append(ctypes.wstring_at(arr[i]))
+                    free(arr[i])
+            if fetched.value < batch:
+                return ids
+
+    def object_info(self, object_id: str) -> ObjectInfo:
+        values = self._props.GetValues(object_id, self._object_keys)
+        name = _str(values, _key(OBJECT_FMTID, 12)) or _str(values, _key(OBJECT_FMTID, 4)) or object_id
+        ctype = _guid(values, _key(OBJECT_FMTID, 7))
+        return ObjectInfo(
+            id=object_id,
+            name=name,
+            size=_u64(values, _key(OBJECT_FMTID, 11)),
+            modified=_date(values, _key(OBJECT_FMTID, 19)),
+            is_folder=ctype in (CT_FOLDER, CT_FUNCTIONAL),
+        )
+
+    def children(self, parent_id: str = ROOT) -> list[ObjectInfo]:
+        """Children of an object with name, size, date and folder flag.
+
+        Children whose properties cannot be read are left out; their count is
+        in :attr:`last_failures`.
+        """
+        result = []
+        self.last_failures = 0
+        for oid in self._child_ids(parent_id):
+            try:
+                result.append(self.object_info(oid))
+            except Exception:  # noqa: BLE001
+                self.last_failures += 1
+        return result
+
+    def _transfer(self):
+        if self._resources is None:
+            self._resources = self._content.Transfer()
+        return self._resources
+
+    def _thumbnail_key(self, object_id: str):
+        _comtypes, _cc, api, _types = _api()
+        coll = self._transfer().GetSupportedResources(object_id)
+        count = ctypes.c_ulong(0)
+        coll.GetCount(ctypes.byref(count))
+        for i in range(count.value):
+            k = api._tagpropertykey()
+            coll.GetAt(i, ctypes.byref(k))
+            if str(k.fmtid).upper() == RESOURCE_THUMBNAIL_FMTID:
+                return k
+        return None
+
+    def thumbnail(self, object_id: str, limit: int = 4 * 1024 * 1024) -> bytes | None:
+        """The device's thumbnail (JPEG for images and videos), None if it has none."""
+        key = self._thumbnail_key(object_id)
+        if key is None:
+            return None
+        return b"".join(self._read(object_id, key, limit, 64 * 1024))
+
+    def read(self, object_id: str, chunk: int = CHUNK, limit: int | None = None):
+        """The object's content (default resource) as a generator of blocks.
+
+        Close or exhaust the generator before reading the next object: the
+        device allows a single open transfer.
+        """
+        return self._read(object_id, _key(RESOURCE_DEFAULT_FMTID, 0), limit, chunk)
+
+    def _read(self, object_id: str, key, limit: int | None, chunk: int):
+        _opt, stream = self._transfer().GetStream(object_id, ctypes.byref(key), STGM_READ, 0)
+        raw_read = stream._ISequentialStream__com_RemoteRead
+        buf = (ctypes.c_ubyte * chunk)()
+        total = 0
+        try:
+            while limit is None or total < limit:
+                want = chunk if limit is None else min(chunk, limit - total)
+                got = ctypes.c_ulong(0)
+                raw_read(buf, want, ctypes.byref(got))
+                if got.value == 0:
+                    return
+                total += got.value
+                yield bytes(buf[: got.value])
+        finally:
+            # the bound method holds a reference too; both must go
+            del raw_read, stream
+
+
+@contextmanager
+def open_device(device_id: str):
+    """Open a device read-only for the duration of the ``with`` block."""
+    if _api() is None:
+        raise OSError("Windows Portable Devices are not available")
+    device = Device(device_id)
+    try:
+        yield device
+    finally:
+        device.close()
