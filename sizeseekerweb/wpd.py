@@ -9,7 +9,9 @@ Derived from ``spikes/mtp_probe.py``. Read-only by construction:
   are used. Nothing on the device is created, changed, moved or removed.
 
 Only one transfer stream may be open per device at a time (otherwise
-0x800700AA), so every stream is released as soon as it is read.
+0x800700AA), so every stream is released as soon as it is read, and every
+WPD access of the app goes through :data:`LOCK`: device open/close, listings,
+properties, and a whole stream from its first block until it is closed.
 
 Windows only; ``comtypes`` is imported lazily. Without it (or on other
 systems) :func:`list_devices` returns an empty list.
@@ -22,6 +24,7 @@ object can outlive its apartment.
 from __future__ import annotations
 
 import ctypes
+import functools
 import logging
 import sys
 import threading
@@ -47,8 +50,24 @@ DEVICE_FMTID = "{26D4979A-E643-4626-9E2B-736DC0C92FDC}"
 STORAGE_FMTID = "{01A3057A-74D6-4E80-BEA7-DC4C212CE50A}"
 RESOURCE_DEFAULT_FMTID = "{E81E79BE-34F0-41BF-B53F-F1A06AE87842}"
 RESOURCE_THUMBNAIL_FMTID = "{C7C407BA-98FA-46B5-9960-23FEC124CFDE}"
+MEDIA_FMTID = "{2ED8BA05-0AD3-42DC-B0D0-BC95AC396AC8}"  # WPD_MEDIA_PROPERTIES_V1
+MEDIA_DURATION_PID = 19  # WPD_MEDIA_DURATION, milliseconds
 CT_FOLDER = "{27E2E392-A111-48E0-AB0C-E17705A05F85}"
 CT_FUNCTIONAL = "{99ED0160-17FF-4C44-9D98-1D7A6F941921}"
+
+LOCK = threading.RLock()
+"""Serialises every WPD access of the app (re-entrant, so callers may hold it
+around several steps, e.g. a whole transfer)."""
+LIST_WAIT = 1.0  # list_devices() waits this long for LOCK, then answers from the last list
+_last_devices: list = []
+
+
+def _locked(method):
+    @functools.wraps(method)
+    def wrapper(*args, **kwargs):
+        with LOCK:
+            return method(*args, **kwargs)
+    return wrapper
 
 
 @dataclass
@@ -217,9 +236,24 @@ def _device_ids(mgr) -> list[str]:
 
 # ---------------------------------------------------------------- devices
 def list_devices() -> list[DeviceInfo]:
-    """All WPD devices with protocol and storage space (opened read-only)."""
+    """All WPD devices with protocol and storage space (opened read-only).
+
+    While another WPD access holds :data:`LOCK` (e.g. a file transfer) the
+    devices found last time are returned instead of waiting for it.
+    """
     if _api() is None:
         return []
+    if not LOCK.acquire(timeout=LIST_WAIT):
+        return list(_last_devices)
+    try:
+        devices = _list_devices()
+        _last_devices[:] = devices
+        return devices
+    finally:
+        LOCK.release()
+
+
+def _list_devices() -> list[DeviceInfo]:
     _init_thread()
     _comtypes, _cc, api, _types = _api()
     try:
@@ -257,6 +291,7 @@ def list_devices() -> list[DeviceInfo]:
 class Device:
     """A WPD device opened with GENERIC_READ. Use :func:`open_device`."""
 
+    @_locked
     def __init__(self, device_id: str) -> None:
         _init_thread()
         _comtypes, _cc, api, types = _api()
@@ -280,6 +315,7 @@ class Device:
             _key(OBJECT_FMTID, 19), _key(OBJECT_FMTID, 7),
         )
 
+    @_locked
     def close(self) -> None:
         self._resources = self._props = self._content = self._object_keys = None
         if self._device is not None:
@@ -288,6 +324,7 @@ class Device:
             finally:
                 self._device = None
 
+    @_locked
     def device_properties(self) -> dict:
         d = DEVICE_FMTID
         keys = {"protocol": _key(d, 6), "manufacturer": _key(d, 7), "model": _key(d, 8),
@@ -295,6 +332,7 @@ class Device:
         values = self._props.GetValues(ROOT, _keys(*keys.values()))
         return {name: _str(values, k) for name, k in keys.items()}
 
+    @_locked
     def space(self) -> tuple[int | None, int | None]:
         """Capacity and free bytes summed over the storages (None if unknown)."""
         cap_key, free_key = _key(STORAGE_FMTID, 4), _key(STORAGE_FMTID, 5)
@@ -328,6 +366,7 @@ class Device:
             if fetched.value < batch:
                 return ids
 
+    @_locked
     def object_info(self, object_id: str) -> ObjectInfo:
         values = self._props.GetValues(object_id, self._object_keys)
         name = _str(values, _key(OBJECT_FMTID, 12)) or _str(values, _key(OBJECT_FMTID, 4)) or object_id
@@ -340,6 +379,7 @@ class Device:
             is_folder=ctype in (CT_FOLDER, CT_FUNCTIONAL),
         )
 
+    @_locked
     def children(self, parent_id: str = ROOT) -> list[ObjectInfo]:
         """Children of an object with name, size, date and folder flag.
 
@@ -372,6 +412,7 @@ class Device:
                 return k
         return None
 
+    @_locked
     def thumbnail(self, object_id: str, limit: int = 4 * 1024 * 1024) -> bytes | None:
         """The device's thumbnail (JPEG for images and videos), None if it has none."""
         key = self._thumbnail_key(object_id)
@@ -379,13 +420,29 @@ class Device:
             return None
         return b"".join(self._read(object_id, key, limit, 64 * 1024))
 
+    @_locked
+    def duration(self, object_id: str) -> float | None:
+        """WPD_MEDIA_DURATION in seconds, None if the device does not report it."""
+        key = _key(MEDIA_FMTID, MEDIA_DURATION_PID)
+        try:
+            values = self._props.GetValues(object_id, _keys(key))
+        except Exception:  # noqa: BLE001
+            return None
+        millis = _u64(values, key)
+        return millis / 1000 if millis else None
+
     def read(self, object_id: str, chunk: int = CHUNK, limit: int | None = None):
         """The object's content (default resource) as a generator of blocks.
 
-        Close or exhaust the generator before reading the next object: the
-        device allows a single open transfer.
+        Holds :data:`LOCK` from the first block until the generator is closed
+        or exhausted: close it (in the same thread) before reading the next
+        object, the device allows a single open transfer.
         """
-        return self._read(object_id, _key(RESOURCE_DEFAULT_FMTID, 0), limit, chunk)
+        return self._locked_read(object_id, _key(RESOURCE_DEFAULT_FMTID, 0), limit, chunk)
+
+    def _locked_read(self, object_id: str, key, limit: int | None, chunk: int):
+        with LOCK:
+            yield from self._read(object_id, key, limit, chunk)
 
     def _read(self, object_id: str, key, limit: int | None, chunk: int):
         _opt, stream = self._transfer().GetStream(object_id, ctypes.byref(key), STGM_READ, 0)

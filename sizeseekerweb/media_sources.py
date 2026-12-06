@@ -130,6 +130,12 @@ class MediaSource:
         ``want(name)`` filters files, a set ``cancel`` ends the walk early."""
         raise NotImplementedError
 
+    def open(self):
+        """MTP only: the device opened read-only, as a context manager yielding
+        an object with ``thumbnail``, ``read``, ``object_info`` and ``duration``
+        (see :class:`wpd.Device`)."""
+        raise NotImplementedError
+
 
 class LocalSource(MediaSource):
     type = "local"
@@ -190,6 +196,11 @@ class MtpSource(MediaSource):
 
     def space(self):
         return self._total, self._free
+
+    def open(self):
+        from . import wpd
+
+        return wpd.open_device(self.device_id)  # GENERIC_READ
 
     def walk(self, cancel=None, progress=None, want=None):
         from . import wpd
