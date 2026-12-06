@@ -20,6 +20,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 from .media_names import (
     date_unreliable,
@@ -252,6 +253,8 @@ class MediaIndexManager:
         self.build: MediaIndexBuild | None = None
         self._lock = threading.RLock()  # runs and file swaps
         self._read_lock = threading.Lock()  # no reader may hold the file while it is replaced
+        self.on_indexed: Callable[[str], None] | None = None  # called with the source id after a run
+        self.previews = None  # media_preview.PreviewManager, registers itself
 
     def _index_file(self, source_id: str) -> Path:
         if not SOURCE_ID.match(source_id):
@@ -360,6 +363,12 @@ class MediaIndexManager:
                 return
             with self._read_lock:
                 os.replace(build.target, build.target.with_name(INDEX_FILE))  # data dir only
+        hook = self.on_indexed
+        if hook is not None:
+            try:
+                hook(build.description["id"])
+            except Exception:  # noqa: BLE001 - previews must not break indexing
+                log.exception("media index hook failed")
 
     def cancel(self) -> bool:
         build = self.build
@@ -436,6 +445,52 @@ class MediaIndexManager:
             "groups": sorted_["groups"],
             "index": {"created_at": info["created_at"]},
         }
+
+    # -- single files (previews); paths are only ever resolved through the index
+    _FILE_COLUMNS = ("name", "size", "mtime", "kind", "thm", "lrv", "object_id", "thm_object_id", "lrv_object_id")
+
+    def _query(self, source_id: str, sql: str, args: tuple) -> list[tuple]:
+        index_file = self._index_file(source_id)
+        if not index_file.exists():
+            if any(s.id == source_id for s in self.provider.sources()):
+                raise NotIndexedError(source_id)
+            raise UnknownSourceError(source_id)
+        with self._read_lock:
+            db = _open_read_only(index_file)
+            try:
+                return db.execute(sql, args).fetchall()
+            finally:
+                db.close()
+
+    def file_entry(self, source_id: str, path: str) -> dict:
+        """One indexed media file by its relative path ("folder/name").
+
+        Raises InvalidPathError, UnknownSourceError, NotIndexedError and
+        FolderNotFoundError (also for files that are not in the index).
+        """
+        path = clean_path(path)
+        folder, _, name = path.rpartition("/")
+        if not name:
+            raise FolderNotFoundError(path)
+        rows = self._query(
+            source_id,
+            "SELECT " + ", ".join("f." + c for c in self._FILE_COLUMNS) +
+            " FROM files f JOIN folders d ON f.folder = d.id WHERE d.path = ? AND f.name = ? ORDER BY f.id LIMIT 1",
+            (folder, name),
+        )
+        if not rows:
+            raise FolderNotFoundError(path)
+        return dict(zip(self._FILE_COLUMNS, rows[0]), path=path)
+
+    def media_files(self, source_id: str) -> list[dict]:
+        """All indexed media files of a source in folder order (as walked), then by name."""
+        rows = self._query(
+            source_id,
+            "SELECT d.path, " + ", ".join("f." + c for c in self._FILE_COLUMNS) +
+            " FROM files f JOIN folders d ON f.folder = d.id ORDER BY d.id, f.name",
+            (),
+        )
+        return [dict(zip(self._FILE_COLUMNS, r[1:]), path=f"{r[0]}/{r[1]}" if r[0] else r[1]) for r in rows]
 
 
 def clean_path(path: str) -> str:

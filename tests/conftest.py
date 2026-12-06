@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from sizeseekerweb.app import create_app
 from sizeseekerweb.indexer import IndexManager
 from sizeseekerweb.media_index import MediaIndexManager
+from sizeseekerweb.media_preview import PreviewManager, Tools
 from sizeseekerweb.media_sources import SourceRegistry
 from sizeseekerweb.scanner import BIG_FILE_THRESHOLD, ScanManager
 from sizeseekerweb.settings import Settings
@@ -84,12 +85,25 @@ def media_registry(tmp_path):
 
 @pytest.fixture
 def media(tmp_path, media_registry):
-    return MediaIndexManager(tmp_path / "data", media_registry)
+    manager = MediaIndexManager(tmp_path / "data", media_registry)
+    # Previews without ffmpeg (like CI); tests that need the real one make their own.
+    PreviewManager(manager, tools=Tools())
+    yield manager
+    stop_previews(manager)
 
 
 @pytest.fixture
 def client(manager, index, settings, scan_roots, media):
     return TestClient(create_app(PORT, manager, index, settings, scan_roots, media), base_url=BASE_URL)
+
+
+def stop_previews(media) -> None:
+    """Background tiles start after every media index run: end them with the test."""
+    previews = media.previews
+    if previews is not None:
+        previews.cancel()
+        previews.cancel_frames_job()
+        previews.wait(30)
 
 
 def scan_and_wait(client, path) -> dict:
