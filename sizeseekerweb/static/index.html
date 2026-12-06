@@ -7,11 +7,16 @@
   <title>SizeSeekerWeb</title>
   <link rel="icon" type="image/png" href="/static/icon.png">
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/media.css">
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="#/"><img src="/static/icon.png" alt="" width="28" height="28">SizeSeekerWeb</a>
+    <nav class="sections" aria-label="Bereiche / Sections">
+      <a href="#/" data-nav="drives">Laufwerke</a>
+      <a href="#/media" data-nav="media">Medien</a>
+    </nav>
     <nav class="crumbs" id="crumbs" aria-label="Pfad / Path"></nav>
     <div class="lang" role="group" aria-label="Sprache / Language">
       <button type="button" data-lang="de" aria-pressed="false">DE</button>

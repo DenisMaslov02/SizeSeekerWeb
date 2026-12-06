@@ -1,6 +1,7 @@
 import { formatDuration, formatNumber, formatPercent, formatSize, formatTime, getLang, setLang, t } from "./i18n.js";
 import { squarify } from "./treemap.js";
 import { api, el, icon, reveal, showToast } from "./ui.js";
+import { renderMedia } from "./media.js";
 
 const view = document.getElementById("view");
 const crumbs = document.getElementById("crumbs");
@@ -14,7 +15,7 @@ const SEARCH_LIMIT = 200;
 let renderToken = 0;
 
 // ------------------------------------------------------------------ helpers
-// el, icon, api, showToast and reveal live in ui.js.
+// el, icon, api, showToast and reveal live in ui.js (shared with media.js).
 
 /** Same thresholds as the original SizeSeeker: <=10 % green, >10 % blue, >=80 % red. */
 function levelClass(percent) {
@@ -837,9 +838,25 @@ async function renderLargest(panel, data, token) {
 }
 
 // ------------------------------------------------------------------ router
+function syncNav(media) {
+  for (const link of document.querySelectorAll("[data-nav]")) {
+    link.textContent = t(link.dataset.nav);
+    const active = (link.dataset.nav === "media") === media;
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  view.classList.toggle("wide", media);
+}
+
 function route() {
   const token = ++renderToken;
   const hash = location.hash || "#/";
+  const media = /^#\/media(\/|$)/.test(hash);
+  syncNav(media);
+  if (media) {
+    renderMedia(hash.slice("#/media".length)); // keeps its own layout and focus between media routes
+    return;
+  }
   const match = hash.match(/^#\/folder\/(.+)$/);
   if (match) {
     let path;
