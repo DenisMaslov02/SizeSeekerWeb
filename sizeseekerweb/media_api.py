@@ -1,18 +1,22 @@
-"""JSON API of the media gallery under /api/media (no UI yet).
+"""JSON API of the media gallery under /api/media.
 
 Folder contents come from the media index only; no request parameter ever
-reaches the file system or a device, except the folder path of
-``POST /api/media/sources``, which is checked like every other path and only
-remembered. Preview endpoints resolve ``source`` + ``path`` through the index
-as well: a file that is not indexed is a 404, a path that is not plainly
-relative a 400.
+reaches the file system or a device, except folder paths that are checked like
+every other path: the one of ``POST /api/media/sources`` and the target folders
+of ``PUT /api/media/plan`` are only remembered, the one of
+``GET /api/media/browse`` is only listed. Preview endpoints resolve ``source`` +
+``path`` through the index as well: a file that is not indexed is a 404, a path
+that is not plainly relative a 400. Files in target folders are not indexed;
+their tiles are served for tokens issued by ``browse``, never for a path.
 """
 
 from __future__ import annotations
 
+import logging
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from .media_index import (
@@ -24,6 +28,7 @@ from .media_index import (
     SourceDisconnectedError,
     UnknownSourceError,
 )
+from .media_plan import MAX_BODY, PlanError, PlanStore, TargetBrowser
 from .media_preview import (
     FRAME_COUNT,
     DeviceBusyError,
@@ -38,6 +43,8 @@ from .media_preview import (
     PreviewsBusyError,
     WrongKindError,
 )
+
+log = logging.getLogger(__name__)
 
 SOURCE = Query(..., max_length=64)
 FILE_PATH = Query(..., min_length=1, max_length=4096)
@@ -60,11 +67,15 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     """``error(status, code, message)`` and ``checked_dir(path)`` come from app.py."""
     router = APIRouter(prefix="/api/media")
     previews = media.previews or PreviewManager(media)
+    plan = PlanStore(media)
+    browser = TargetBrowser(previews)
 
     def call(fn):
         """Runs a preview call and maps its errors to the API error format."""
         try:
             return fn()
+        except PlanError as exc:
+            raise error(exc.status, exc.code, exc.message) from None
         except InvalidPathError:
             raise error(400, "invalid_path", "Path must be relative to the source") from None
         except UnknownSourceError:
@@ -219,5 +230,32 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     def clear_cache():
         call(previews.clear_cache)
         return {"cleared": True, "cache": previews.cache.size()}
+
+    # ------------------------------------------------------------ plan and target folders
+    @router.get("/plan")
+    def get_plan():
+        return plan.describe()
+
+    @router.put("/plan")
+    async def put_plan(request: Request):
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY:
+                raise error(413, "plan_too_large", "The plan is too large")
+        try:
+            saved = await run_in_threadpool(call, lambda: plan.replace(bytes(body)))
+        except OSError:
+            log.exception("could not write the plan")
+            raise error(500, "plan_not_saved", "The plan could not be written to the data folder") from None
+        return {"saved": saved}
+
+    @router.get("/browse")
+    def browse(path: str = Query(..., max_length=4096), files: bool = True):
+        return call(lambda: browser.browse(path, checked_dir, files))
+
+    @router.get("/browse/thumb")
+    def browse_thumb(request: Request, token: str = Query(..., max_length=64)):
+        return jpeg(request, *call(lambda: browser.thumb(token)))
 
     return router

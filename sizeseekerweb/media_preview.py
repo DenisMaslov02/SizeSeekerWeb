@@ -36,6 +36,7 @@ from PIL import Image, ImageOps
 
 from . import wpd
 from .media_index import MediaIndexManager, SourceDisconnectedError, UnknownSourceError
+from .media_sources import LocalSource
 
 log = logging.getLogger(__name__)
 
@@ -941,6 +942,29 @@ class PreviewManager:
         known = self.cache.durations(keys)
         for f, key in zip(files, keys):
             f["duration"] = known.get(key)
+
+    # -- files in target folders (media_plan.TargetBrowser: only files it listed itself)
+    @staticmethod
+    def _target_source(folder: str) -> LocalSource:
+        """Stands in for a source; its id can never be one of a real source."""
+        return LocalSource(f"target:{folder}", folder, folder, "folder", None)
+
+    def target_thumb(self, path: str, kind: str, st: os.stat_result) -> tuple[str, bytes]:
+        """(cache key, JPEG) of a local file outside the sources, whose current state is ``st``."""
+        folder, name = os.path.split(path)
+        source = self._target_source(folder)
+        item = Item(source.id, {"path": name, "name": name, "size": st.st_size, "mtime": st.st_mtime,
+                                "kind": kind, "thm": None, "lrv": None})
+        self._ensure_thumb(source, item)
+        key = item.key("thumb")
+        data = self.cache.get(key)
+        if data is None:
+            raise NoPreviewError(self.cache.failure(key) or "not made")
+        return key, data
+
+    def annotate_target(self, folder: str, files: list[dict]) -> None:
+        """:meth:`annotate` for the files of a target folder."""
+        self.annotate(self._target_source(folder).id, files, "")
 
     # -- MTP stills job
     def start_frames_job(self, source_id: str, path: str) -> FramesJob:
