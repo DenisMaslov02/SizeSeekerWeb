@@ -1,9 +1,9 @@
 import { formatDuration, formatNumber, formatPercent, formatSize, formatTime, getLang, setLang, t } from "./i18n.js";
 import { squarify } from "./treemap.js";
+import { api, el, icon, reveal, showToast } from "./ui.js";
 
 const view = document.getElementById("view");
 const crumbs = document.getElementById("crumbs");
-const toast = document.getElementById("toast");
 
 const TREEMAP_MAX = 120;
 const POLL_MS = 400;
@@ -14,39 +14,7 @@ const SEARCH_LIMIT = 200;
 let renderToken = 0;
 
 // ------------------------------------------------------------------ helpers
-function el(tag, attrs = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(attrs)) {
-    if (value == null || value === false) continue;
-    if (key === "class") node.className = value;
-    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
-    else if (key === "style") for (const [prop, v] of Object.entries(value)) node.style.setProperty(prop, v);
-    else node.setAttribute(key, value === true ? "" : value);
-  }
-  for (const child of children.flat()) {
-    if (child == null || child === false) continue;
-    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
-  }
-  return node;
-}
-
-const ICONS = {
-  drive: '<path d="M3 13h18v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M5 13 7.5 5h9L19 13"/><circle cx="17" cy="16.5" r="1"/>',
-  dir: '<path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
-  file: '<path d="M6 3h8l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4"/>',
-  image: '<rect x="3" y="4" width="18" height="16" rx="1"/><circle cx="9" cy="10" r="2"/><path d="m21 17-5-5-9 8"/>',
-  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
-  other: '<circle cx="12" cy="12" r="8"/><path d="M12 8v5M12 16h.01"/>',
-  up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
-  reveal: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
-  refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/>',
-};
-
-function icon(name, cls = "icon") {
-  const span = el("span", { class: cls, "aria-hidden": "true" });
-  span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.other}</svg>`;
-  return span;
-}
+// el, icon, api, showToast and reveal live in ui.js.
 
 /** Same thresholds as the original SizeSeeker: <=10 % green, >10 % blue, >=80 % red. */
 function levelClass(percent) {
@@ -63,54 +31,6 @@ function bar(percent, label, neutral = false) {
     { class: `bar ${neutral ? "level-neutral" : levelClass(percent)}`, role: "img", "aria-label": label ?? formatPercent(percent) },
     el("span", { class: "bar-fill", style: { width: `${Math.min(width, 100)}%` } }),
   );
-}
-
-class ApiError extends Error {
-  constructor(message, status, code) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-async function api(method, url, body) {
-  const options = { method, headers: {} };
-  if (method !== "GET") {
-    options.headers["X-SizeSeeker"] = "1";
-    if (body !== undefined) {
-      options.headers["Content-Type"] = "application/json";
-      options.body = JSON.stringify(body);
-    }
-  }
-  let response;
-  try {
-    response = await fetch(url, options);
-  } catch {
-    throw new ApiError(t("serverDown"), 0, "offline");
-  }
-  const data = await response.json().catch(() => null);
-  if (!response.ok) {
-    const detail = data?.detail;
-    throw new ApiError(detail?.message || response.statusText, response.status, detail?.code);
-  }
-  return data;
-}
-
-function showToast(message, isError = false) {
-  toast.textContent = message;
-  toast.className = isError ? "toast error" : "toast";
-  toast.hidden = false;
-  clearTimeout(showToast.timer);
-  showToast.timer = setTimeout(() => (toast.hidden = true), 3500);
-}
-
-async function reveal(path) {
-  try {
-    await api("POST", "/api/reveal", { path });
-    showToast(t("revealed"));
-  } catch (err) {
-    showToast(t("error", { message: err.message }), true);
-  }
 }
 
 function folderHref(path) {
