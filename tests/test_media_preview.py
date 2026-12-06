@@ -608,6 +608,141 @@ def test_mtp_background_tiles(phone_setup):
     assert [c for c in s.phone.calls if c[0] == "read"] == [("read", "g2")]
 
 
+class FlakyPhone(FakePhone):
+    """60 photos. Reading the thumbnail of ``broken`` ones raises like a COMError
+    E_FAIL. ``unplug_at``: the phone is gone from that photo on. ``stale_at``:
+    unplugged and plugged in again there, only sessions opened later still work."""
+
+    def __init__(self, broken=(), unplug_at=None, stale_at=None):
+        files = [FileItem(f"p{i:02}.jpg", len(PHOTO), MTIME, f"p{i:02}") for i in range(60)]
+        super().__init__([FolderListing("", None, []), FolderListing("DCIM", "d", files)])
+        self.contents = {f.object_id: PHOTO for f in files}
+        self.broken = {f"p{i:02}" for i in broken}
+        self.unplug_at, self.stale_at = unplug_at, stale_at
+        self.unplugged, self.generation, self.hidden = False, 0, False
+
+    @contextmanager
+    def _opened(self):
+        if self.unplugged:
+            raise OSError("ERROR_DEVICE_NOT_CONNECTED")
+        yield FlakyDevice(self)
+        if self.unplugged:
+            raise OSError("closing an unplugged device fails too")
+
+
+class FlakyDevice(FakeDevice):
+    def __init__(self, phone):
+        super().__init__(phone)
+        self.generation = phone.generation
+
+    def thumbnail(self, object_id):
+        phone = self.phone
+        phone.calls.append(("thumbnail", object_id))
+        if phone.unplug_at is not None and object_id == f"p{phone.unplug_at:02}":
+            phone.unplugged = True
+        if phone.stale_at is not None and object_id == f"p{phone.stale_at:02}" and phone.generation == 0:
+            phone.generation = 1
+        if phone.unplugged or self.generation != phone.generation or object_id in phone.broken:
+            raise RuntimeError("COMError 0x80004005")
+        return DEVICE_THUMB
+
+    def object_info(self, object_id):
+        if self.phone.hidden:
+            raise RuntimeError("COMError 0x80042009")
+        return super().object_info(object_id)
+
+
+def run_tiles(tmp_path, phone):
+    media = MediaIndexManager(tmp_path / "data", phone_registry(tmp_path, [phone]))
+    previews = previews_for(media)
+    media.start(phone.id)
+    media.wait()
+    previews.start(phone.id)
+    previews.wait()
+    return previews, previews.status()["run"]
+
+
+def test_files_without_device_thumbnail_never_end_the_run_and_are_remembered(tmp_path):
+    phone = FlakyPhone(broken=range(5, 55))  # 50 in a row
+    previews, run = run_tiles(tmp_path, phone)
+    assert (run["state"], run["error"]) == ("done", None)
+    assert (run["done"], run["total"], run["made"], run["errors"]) == (60, 60, 10, 50)
+
+    phone.calls.clear()
+    previews.start(phone.id)  # the next run does not ask the phone again
+    previews.wait()
+    again = previews.status()["run"]
+    assert (again["state"], again["done"], again["made"], again["errors"]) == ("done", 60, 0, 0)
+    with pytest.raises(NoPreviewError):  # placeholder at once
+        previews.thumb(phone.id, "DCIM/p05.jpg")
+    assert phone.calls == []
+
+
+def test_phone_unplugged_during_the_run(tmp_path):
+    phone = FlakyPhone(broken=[3], unplug_at=30)
+    previews, run = run_tiles(tmp_path, phone)
+    assert run["state"] == "error" and "getrennt" in run["error"]
+    assert (run["done"], run["made"], run["errors"]) == (30, 29, 1)
+    assert previews.cache.failure(previews._item(phone.id, "DCIM/p03.jpg").key("thumb")) is not None
+    assert previews.cache.failure(previews._item(phone.id, "DCIM/p30.jpg").key("thumb")) is None
+
+    previews.start(phone.id)  # still unplugged: opening fails
+    previews.wait()
+    run = previews.status()["run"]
+    assert run["state"] == "error" and "getrennt" in run["error"] and run["done"] == 0
+
+    phone.unplugged, phone.unplug_at = False, None  # plugged in again: goes on where it stopped
+    previews.start(phone.id)
+    previews.wait()
+    run = previews.status()["run"]
+    assert (run["state"], run["done"], run["made"], run["errors"]) == ("done", 60, 30, 0)
+
+
+def test_stale_phone_session_does_not_mark_files_as_failed(tmp_path):
+    _previews, run = run_tiles(tmp_path, FlakyPhone(stale_at=10))
+    assert (run["state"], run["made"], run["errors"]) == ("done", 60, 0)
+
+
+def test_unreadable_phone_objects_are_errors_but_not_remembered(tmp_path):
+    phone = FlakyPhone(broken=range(60))
+    phone.hidden = True  # e.g. the storage is locked: says nothing about the files
+    previews, run = run_tiles(tmp_path, phone)
+    assert (run["state"], run["done"], run["errors"]) == ("done", 60, 60)
+    phone.hidden, phone.broken = False, set()
+    previews.start(phone.id)
+    previews.wait()
+    assert previews.status()["run"]["made"] == 60
+
+
+def test_local_folder_vanishes_during_the_run(media, gallery):
+    gate = threading.Event()
+    runner = FakeRunner(gate=gate, returncode=1)
+    previews = previews_for(media, FAKE_TOOLS, runner)
+    source_id = index_folder(media, gallery)
+    previews.start(source_id)
+    try:
+        assert runner.started.wait(5)  # at GX010142.MP4
+        os.rename(gallery, gallery.with_name("unplugged"))  # inside tmp_path
+    finally:
+        gate.set()
+        previews.wait()
+    run = previews.status()["run"]
+    assert run["state"] == "error" and "getrennt" in run["error"]
+    assert (run["done"], run["made"], run["errors"]) == (1, 1, 0)
+    assert previews.cache.failure(previews._item(source_id, "DCIM/100GOPRO/GX010142.MP4").key("thumb")) is None
+
+
+def test_broken_local_files_never_end_the_run(media, tmp_path):
+    for i in range(50):
+        put(tmp_path / "pics" / f"a{i:02}.jpg", b"no image")
+    put(tmp_path / "pics" / "z.jpg", PHOTO)
+    previews = previews_for(media)
+    previews.start(index_folder(media, tmp_path / "pics"))
+    previews.wait()
+    run = previews.status()["run"]
+    assert (run["state"], run["done"], run["made"], run["errors"]) == ("done", 51, 1, 50)
+
+
 def test_mtp_view_transfers_the_image(phone_setup):
     s = phone_setup
     _key, data = s.previews.view(s.phone.id, "Phone/DCIM/Camera/20250131_142205.jpg")
