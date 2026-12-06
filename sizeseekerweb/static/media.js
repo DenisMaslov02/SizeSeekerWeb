@@ -12,7 +12,10 @@ const crumbs = document.getElementById("crumbs");
 const POLL_BUSY_MS = 1000;
 const POLL_IDLE_MS = 4000;
 const SOURCES_EVERY = 4; // idle polls between two reloads of the source list (device plugged in?)
-const RETRY_PER_POLL = 24; // failed tiles re-requested per poll while previews are being made
+const RETRY_GIVEN_UP_MS = 30000; // while previews are being made, given up tiles get one more try this often
+const RETRY_DELAYS = [1000, 2000, 4000, 8000, 16000]; // before each new try of a picture that failed for now
+const RETRY_TICK_MS = 500;
+const TEMPORARY_ERRORS = ["device_busy", "device_error", "offline"]; // the phone answers one request at a time
 const FRAME_COUNT = 6;
 const TOKENS_FRESH_MS = 25 * 60 * 1000; // a little less than the server keeps preview tokens of target files
 
@@ -320,9 +323,9 @@ function buildShell() {
     title, meta, offline, gridButton, listButton, sortSelect, addAll, chip, subfolders, galleryBody,
     details, basketCount, basketEmpty, basketList, basketSum, toDistribute, clearBasket, basketTitle, lightbox,
     tiles: new Map(), // basket key -> tile refs of the shown folder
-    failed: new Map(), // basket key -> tile refs whose picture did not load
+    failed: new Map(), // basket key -> tile refs whose picture was given up for now
     heads: new Map(), // recording key -> info line of its heading
-    pollTimer: null, polls: 0,
+    pollTimer: null, polls: 0, retriedAt: 0,
     sourcesReady: null,
   };
   view.replaceChildren(root);
@@ -668,12 +671,12 @@ async function poll() {
   if (running(run)) {
     me.runBusy = true;
     me.runNote = false;
-    if (run.source === state.sourceId && oldRun?.done !== run.done) retryFailed(RETRY_PER_POLL);
+    if (run.source === state.sourceId && oldRun?.done !== run.done && performance.now() - me.retriedAt > RETRY_GIVEN_UP_MS) retryFailed();
   } else if (run && me.runBusy) {
     me.runBusy = false;
     me.runNote = true;
     if (run.source === state.sourceId) {
-      retryFailed(Infinity);
+      retryFailed();
       refreshFolderInPlace();
     }
   }
@@ -908,9 +911,87 @@ function fileRef(ctx, file) {
   };
 }
 
-/** Picture of a tile/row/basket entry; falls back to a symbol when there is none. */
-function thumb(source, path, kind, { offline = false, cached = true, ...handlers } = {}) {
-  return picture(offline && !cached ? null : thumbUrl(source, path), kind, handlers);
+/**
+ * Picture of a tile/row/basket entry; falls back to a symbol when there is none.
+ * A picture that failed only for now is loaded again on its own (see retryLater);
+ * ``ongiveup`` is called when that did not help, ``again()`` allows one more try.
+ */
+function thumb(source, path, kind, { offline = false, cached = true, onload, ongiveup } = {}) {
+  const job = { img: null, url: thumbUrl(source, path), tries: 0, due: 0, ongiveup };
+  const pic = picture(offline && !cached ? null : job.url, kind, {
+    onfail: () => retryLater(job),
+    onload: () => {
+      job.tries = 0;
+      retryJobs.delete(job);
+      onload?.();
+    },
+  });
+  job.img = pic.img;
+  const again = () => {
+    if (!job.img) return;
+    job.tries = RETRY_DELAYS.length - 1;
+    job.due = 0;
+    retryJobs.add(job);
+    scheduleRetries();
+  };
+  return { ...pic, again };
+}
+
+// Pictures waiting for a new try. One at a time: side by side they would only block each other at the phone again.
+const retryJobs = new Set();
+let retryTimer = null;
+let retryActive = false;
+
+function retryLater(job) {
+  if (!job.img.isConnected) return; // no longer shown
+  if (job.tries >= RETRY_DELAYS.length) {
+    job.ongiveup?.();
+    return;
+  }
+  job.due = performance.now() + RETRY_DELAYS[job.tries];
+  retryJobs.add(job);
+  scheduleRetries();
+}
+
+function scheduleRetries(delay = RETRY_TICK_MS) {
+  if (retryActive || retryTimer || !retryJobs.size) return;
+  retryTimer = setTimeout(runRetry, delay);
+}
+
+/** The next picture that is due, those on screen first; pictures in a hidden step wait. */
+function nextRetry() {
+  if (running(state.previews?.job)) return null; // a transfer holds the phone: do not waste tries
+  const now = performance.now();
+  let other = null;
+  for (const job of retryJobs) {
+    if (job.due > now || !job.img.getClientRects().length) continue;
+    const { top, bottom } = job.img.getBoundingClientRect();
+    if (bottom > 0 && top < innerHeight) return job;
+    other ??= job;
+  }
+  return other;
+}
+
+async function runRetry() {
+  retryTimer = null;
+  for (const job of retryJobs) if (!job.img.isConnected) retryJobs.delete(job);
+  const job = nextRetry();
+  if (job) {
+    retryActive = true;
+    retryJobs.delete(job);
+    job.tries += 1;
+    const url = `${job.url}&r=${++retryCounter}`;
+    try {
+      await api("GET", url); // an <img> does not tell why it failed
+      if (job.img.isConnected) job.img.src = url;
+    } catch (err) {
+      if (TEMPORARY_ERRORS.includes(err.code)) retryLater(job);
+      else if (err.code === "not_cached" && job.img.isConnected) job.ongiveup?.(); // source unplugged
+      // anything else stays as it is (no_preview, ffmpeg_missing, ...): the symbol remains
+    }
+    retryActive = false;
+  }
+  scheduleRetries(job ? 0 : RETRY_TICK_MS);
 }
 
 function picture(src, kind, { onfail, onload } = {}) {
@@ -984,8 +1065,8 @@ function gridView(ctx) {
 
 function tile(ctx, file) {
   const ref = fileRef(ctx, file);
-  const pic = thumb(ctx.data.source, ref.entry.path, file.kind, { offline: ctx.offline, cached: file.thumb, onfail: () => shell.failed.set(ref.key, ref), onload: () => pictureLoaded(ref) });
-  ref.img = pic.img;
+  const pic = thumb(ctx.data.source, ref.entry.path, file.kind, { offline: ctx.offline, cached: file.thumb, ongiveup: () => shell.failed.set(ref.key, ref), onload: () => pictureLoaded(ref) });
+  ref.again = pic.again;
   ref.dur = el("span", { class: "m-dur", hidden: file.kind !== "video" || file.duration == null }, clock(file.duration));
   ref.check = el("span", { class: "m-check", hidden: true }, icon("check"));
   ref.open = el(
@@ -1030,8 +1111,8 @@ function dateCell(file) {
 function listView(ctx) {
   const rows = ctx.data.files.map((file) => {
     const ref = fileRef(ctx, file);
-    const pic = thumb(ctx.data.source, ref.entry.path, file.kind, { offline: ctx.offline, cached: file.thumb, onfail: () => shell.failed.set(ref.key, ref), onload: () => pictureLoaded(ref) });
-    ref.img = pic.img;
+    const pic = thumb(ctx.data.source, ref.entry.path, file.kind, { offline: ctx.offline, cached: file.thumb, ongiveup: () => shell.failed.set(ref.key, ref), onload: () => pictureLoaded(ref) });
+    ref.again = pic.again;
     ref.dur = el("span", { class: "m-dur", hidden: file.kind !== "video" || file.duration == null }, clock(file.duration));
     ref.check = el("span", { class: "m-check", hidden: true }, icon("check"));
     ref.open = el("button", { class: "m-thumb small", type: "button", "aria-label": t("mOpenDetails", { name: file.name }), "data-focus": `open-${ref.key}` }, pic.box, ref.check);
@@ -1083,13 +1164,12 @@ function syncSelected() {
   for (const [k, ref] of shell.tiles) ref.li.classList.toggle("selected", k === key);
 }
 
-function retryFailed(limit) {
-  let n = 0;
-  for (const [key, ref] of shell.failed) {
-    if (n++ >= limit) break;
-    shell.failed.delete(key);
-    if (ref.img) ref.img.src = `${thumbUrl(ref.entry.source, ref.entry.path)}&r=${++retryCounter}`;
-  }
+/** One more try for given up tiles; files without a preview are not among them. */
+function retryFailed() {
+  shell.retriedAt = performance.now();
+  const refs = [...shell.failed.values()];
+  shell.failed.clear();
+  for (const ref of refs) ref.again();
 }
 
 /** Durations are found while a preview is made: fetch them once a burst of pictures has loaded. */
