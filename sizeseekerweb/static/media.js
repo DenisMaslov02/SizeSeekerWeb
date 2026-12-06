@@ -479,6 +479,7 @@ async function startIndex() {
   if (!state.sourceId) return;
   try {
     await api("POST", "/api/media/index", { source: state.sourceId });
+    shell.buildBusy = true; // a small source may be done before the first poll
   } catch (err) {
     showToast(errorText(err), true);
   }
