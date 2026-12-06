@@ -87,7 +87,9 @@ def test_add_folder_source(client, media_tree):
     source = r.json()
     assert source["id"].startswith("dir-") and source["kind"] == "folder" and source["type"] == "local"
     assert source["connected"] is True and source["added"] is True and source["index"] is None
-    assert client.get("/api/media/sources").json() == [{**source, "indexing": False}]
+    listed = client.get("/api/media/sources").json()
+    # The free space of the real disk may change between the two requests.
+    assert [{**s, "free": None} for s in listed] == [{**source, "indexing": False, "free": None}]
 
 
 def test_add_source_checks_the_path(client, tree):
