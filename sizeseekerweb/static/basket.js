@@ -1,22 +1,52 @@
-// The collecting basket ("Sammelkorb") of the media area.
+// The collecting basket ("Sammelkorb") of the media area and the target folder
+// chosen for each file.
 //
-// A small store with a fixed interface so the backing can change without
-// touching the UI: today the basket lives in memory only (lost on reload);
-// a later version can mirror it to the plan API (GET/PUT /api/media/plan)
-// behind the same methods - reads stay synchronous from the local copy,
-// writes are pushed after the change event has fired.
+// Reads are synchronous from the local copy. The copy is loaded from the plan
+// API (GET /api/media/plan) and written back as a whole (PUT) shortly after a
+// change. With two open tabs the last write wins; a tab that gets the focus
+// loads the stored plan again. The plan is only remembered, nothing is executed.
 //
 // An entry identifies one file by (source id, relative path) and carries
 // what the UI shows without asking the server again:
-//   { source, path, name, size, kind: "image" | "video", sourceName }
+//   { source, path, name, size, kind: "image" | "video", sourceName, addedAt,
+//     target: absolute folder | null, connected, indexed }
+import { formatNumber, t } from "./i18n.js";
+import { api, showToast } from "./ui.js";
+
+const PLAN_URL = "/api/media/plan";
+const SAVE_DELAY_MS = 400;
+const RETRY_MS = 8000;
+const KEEPALIVE_MAX = 60000; // browsers refuse larger requests that outlive the page
 
 export function basketKey(source, path) {
   return `${source}\u0000${path}`;
 }
 
+function fromServer(e) {
+  return {
+    source: e.source, path: e.path, name: e.name, size: e.size, kind: e.kind, sourceName: e.source_name,
+    addedAt: e.added_at, target: e.target, connected: e.connected, indexed: e.indexed,
+  };
+}
+
+function toServer(e) {
+  return {
+    source: e.source, path: e.path, name: e.name, size: e.size ?? 0, kind: e.kind, source_name: e.sourceName.slice(0, 300),
+    added_at: e.addedAt, target: e.target,
+  };
+}
+
 class BasketStore {
   #items = new Map(); // key -> entry, in the order they were added
   #events = new EventTarget();
+  #loaded = false; // nothing is written before the stored plan is known
+  #dirty = false; // local changes not written yet
+  #saving = false;
+  #failed = false; // the last write did not reach the server (told once)
+  #changes = 0; // counts local changes, to notice one during a request
+  #timer = null;
+  #loading = null;
+  #maxEntries = null;
 
   /** Adds one entry or a list of entries; already contained files are skipped. */
   add(entries) {
@@ -31,10 +61,14 @@ class BasketStore {
         size: entry.size ?? null,
         kind: entry.kind,
         sourceName: entry.sourceName ?? "",
+        addedAt: Date.now() / 1000,
+        target: null,
+        connected: true,
+        indexed: true,
       });
       added.push(key);
     }
-    if (added.length) this.#emit("add", added);
+    if (added.length) this.#changed("add", added);
     return added.length;
   }
 
@@ -42,8 +76,16 @@ class BasketStore {
   remove(source, path) {
     const key = basketKey(source, path);
     if (!this.#items.delete(key)) return false;
-    this.#emit("remove", [key]);
+    this.#changed("remove", [key]);
     return true;
+  }
+
+  /** Sets the target folder of the files with these keys (null: no target); the number of changed files. */
+  assign(keys, target) {
+    const changed = keys.filter((key) => this.#items.has(key) && this.#items.get(key).target !== target);
+    for (const key of changed) this.#items.get(key).target = target;
+    if (changed.length) this.#changed("assign", changed);
+    return changed.length;
   }
 
   has(source, path) {
@@ -59,11 +101,17 @@ class BasketStore {
     if (!this.#items.size) return;
     const keys = [...this.#items.keys()];
     this.#items.clear();
-    this.#emit("clear", keys);
+    this.#changed("clear", keys);
   }
 
   get count() {
     return this.#items.size;
+  }
+
+  get assignedCount() {
+    let n = 0;
+    for (const entry of this.#items.values()) if (entry.target) n += 1;
+    return n;
   }
 
   get totalSize() {
@@ -72,7 +120,7 @@ class BasketStore {
     return sum;
   }
 
-  /** listener({ type: "add" | "remove" | "clear", keys }) after every change; returns an unsubscribe function. */
+  /** listener({ type: "add" | "remove" | "assign" | "clear" | "load", keys }) after every change; returns an unsubscribe function. */
   onChange(listener) {
     const handler = (event) => listener(event.detail);
     this.#events.addEventListener("change", handler);
@@ -82,6 +130,91 @@ class BasketStore {
   #emit(type, keys) {
     this.#events.dispatchEvent(new CustomEvent("change", { detail: { type, keys } }));
   }
+
+  #changed(type, keys) {
+    this.#changes += 1;
+    this.#dirty = true;
+    this.#schedule(SAVE_DELAY_MS);
+    this.#emit(type, keys);
+  }
+
+  // ---------------------------------------------------------------- plan API
+  /** Loads the stored plan. Unsaved local changes are kept: then there is nothing to load. */
+  load() {
+    this.#loading ??= this.#load().finally(() => (this.#loading = null));
+    return this.#loading;
+  }
+
+  async #load() {
+    if (this.#loaded && (this.#dirty || this.#saving)) {
+      if (!this.#saving) await this.flush(); // e.g. the server is back
+      return;
+    }
+    const before = this.#changes;
+    let plan;
+    try {
+      plan = await api("GET", PLAN_URL);
+    } catch (err) {
+      if (!this.#loaded) {
+        showToast(t("mPlanLoadFailed", { message: err.message }), true);
+        this.#schedule(RETRY_MS);
+      }
+      return;
+    }
+    if (this.#loaded && before !== this.#changes) return; // changed here meanwhile: the local state is written next
+    this.#maxEntries = plan.max_entries;
+    const items = new Map(plan.entries.map((e) => [basketKey(e.source, e.path), fromServer(e)]));
+    if (!this.#loaded) {
+      // collected before the stored plan arrived
+      for (const [key, entry] of this.#items) if (!items.has(key)) items.set(key, entry);
+      this.#loaded = true;
+    }
+    const same = JSON.stringify([...items]) === JSON.stringify([...this.#items]);
+    this.#items = items;
+    if (!same) this.#emit("load", [...items.keys()]);
+    if (this.#dirty) this.#schedule(SAVE_DELAY_MS);
+  }
+
+  #schedule(delay) {
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => (this.#loaded ? this.flush() : this.load()), delay);
+  }
+
+  /** Writes local changes now. ``leaving``: the page is being closed. */
+  async flush({ leaving = false } = {}) {
+    if (!this.#loaded || !this.#dirty || (this.#saving && !leaving)) return;
+    clearTimeout(this.#timer);
+    const body = { entries: [...this.#items.values()].map(toServer) };
+    this.#saving = true;
+    this.#dirty = false;
+    try {
+      await api("PUT", PLAN_URL, body, leaving && JSON.stringify(body).length * 2 < KEEPALIVE_MAX ? { keepalive: true } : {});
+      this.#saving = false;
+      this.#failed = false;
+      if (this.#dirty) this.#schedule(SAVE_DELAY_MS); // changed during the request
+    } catch (err) {
+      this.#saving = false;
+      if (err.status >= 400 && err.status < 500) {
+        // refused: show again what is really stored
+        this.#dirty = false;
+        showToast(this.#refusal(err), true);
+        await this.#load(); // not load(): that may be waiting for this very write
+        return;
+      }
+      this.#dirty = true;
+      if (!this.#failed) showToast(t("mPlanSaveFailed", { message: err.message }), true);
+      this.#failed = true;
+      this.#schedule(RETRY_MS);
+    }
+  }
+
+  #refusal(err) {
+    if (err.code === "too_many_entries" || err.code === "plan_too_large") return t("mPlanFull", { count: formatNumber(this.#maxEntries) });
+    if (["target_not_found", "invalid_target", "not_local"].includes(err.code)) return t("mPlanTargetRefused");
+    return t("mPlanRefused", { message: err.message });
+  }
 }
 
 export const basket = new BasketStore();
+
+window.addEventListener("pagehide", () => basket.flush({ leaving: true }));

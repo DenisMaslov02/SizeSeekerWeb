@@ -243,6 +243,11 @@ const STRINGS = {
     mBasketClear: "Korb leeren",
     mBasketClearConfirm: "Alle {count} Einträge aus dem Korb nehmen?\nDie Dateien selbst bleiben unverändert.",
     mToDistribute: "Weiter: Verteilen →",
+    mPlanLoadFailed: "Der gespeicherte Korb konnte nicht geladen werden: {message}",
+    mPlanSaveFailed: "Der Korb konnte nicht gespeichert werden ({message}). Es wird gleich noch einmal versucht.",
+    mPlanFull: "Der Korb ist voll: Es passen höchstens {count} Dateien hinein. Die letzte Änderung wurde verworfen.",
+    mPlanTargetRefused: "Dieser Zielordner ist nicht (mehr) vorhanden oder liegt nicht auf einem lokalen Laufwerk. Die letzte Änderung wurde verworfen.",
+    mPlanRefused: "Die letzte Änderung am Korb wurde nicht angenommen: {message}",
   },
   en: {
     drives: "Drives",
@@ -488,6 +493,11 @@ const STRINGS = {
     mBasketClear: "Empty basket",
     mBasketClearConfirm: "Take all {count} entries out of the basket?\nThe files themselves stay unchanged.",
     mToDistribute: "Next: Distribute →",
+    mPlanLoadFailed: "The stored basket could not be loaded: {message}",
+    mPlanSaveFailed: "The basket could not be saved ({message}). It will be tried again shortly.",
+    mPlanFull: "The basket is full: it holds at most {count} files. The last change was discarded.",
+    mPlanTargetRefused: "This target folder does not exist (any more) or is not on a local drive. The last change was discarded.",
+    mPlanRefused: "The last change of the basket was not accepted: {message}",
   },
 };
 

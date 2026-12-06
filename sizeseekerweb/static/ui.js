@@ -40,6 +40,7 @@ const ICONS = {
   list: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6h1M4 12h1M4 18h1"/>',
   check: '<path d="m5 12 5 5 9-10"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
 };
 
 export function icon(name, cls = "icon") {
@@ -56,8 +57,9 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(method, url, body) {
-  const options = { method, headers: {} };
+/** ``extra``: further fetch options, e.g. { keepalive: true }. */
+export async function api(method, url, body, extra = {}) {
+  const options = { ...extra, method, headers: {} };
   if (method !== "GET") {
     options.headers["X-SizeSeeker"] = "1";
     if (body !== undefined) {
