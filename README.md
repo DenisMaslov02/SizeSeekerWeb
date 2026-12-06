@@ -72,6 +72,25 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 This creates `dist\SizeSeekerWeb\` (PyInstaller, no console window) and `dist\SizeSeekerWeb-Setup-<version>.exe`
 (Inno Setup). Pushing a tag like `v1.0.0` builds the installer in GitHub Actions and attaches it to a release.
 
+### ffmpeg (video previews)
+
+The media gallery uses **ffmpeg/ffprobe** for video tiles, durations and stills. The installer bundles a pinned
+**LGPL** build (no `--enable-gpl`, no `--enable-nonfree`) for win64 from
+[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) (formerly BtbN/FFmpeg-Builds):
+release `autobuild-2026-11-30-12-45`, archive `ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip` (FFmpeg 9.1 branch,
+commit `b19b76de55`). FFmpeg is licensed under the LGPL v3 (`--enable-version3`); its license text ships as
+`ffmpeg\LICENSE.txt` next to the executables, and the source code is available from <https://ffmpeg.org/> and the
+FFmpeg-Builds release above. ffmpeg runs as a separate program; SizeSeekerWeb only calls it.
+
+`packaging\build.ps1` downloads that archive, checks its SHA256 (the build stops on a mismatch), and extracts
+`ffmpeg.exe`, `ffprobe.exe` and `LICENSE.txt` into `packaging\ffmpeg\` (not in git; skipped when the pinned version is
+already there). Version, file name and checksum are constants at the top of the script.
+
+**Developers:** run `powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -FfmpegOnly` once; the app finds
+`packaging\ffmpeg\` when run from source. Otherwise ffmpeg/ffprobe on `PATH` are used. Without any ffmpeg the app works
+as before, only videos get no previews (`GET /api/media/previews` shows `"ffmpeg": false`). Tests that need ffmpeg are
+skipped when none is found.
+
 ## How it works
 
 | Part | Tech |
