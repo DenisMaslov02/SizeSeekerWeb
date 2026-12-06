@@ -1,6 +1,7 @@
 // Media area ("Medien"): step 1 "Sammeln" - sources, folder tree, gallery,
-// details with stills, enlarged view and the collecting basket.
-// Steps 2 and 3 are placeholders for now.
+// details with stills, enlarged view and the collecting basket; step 2
+// "Verteilen" - a target folder for each collected file; step 3 "Übersicht" -
+// the plan at a glance. The plan is only shown and remembered, never executed.
 import { formatDuration, formatNumber, formatSize, formatTime, getLang, t } from "./i18n.js";
 import { api, el, icon, reveal, showToast } from "./ui.js";
 import { basket, basketKey } from "./basket.js";
@@ -13,6 +14,7 @@ const POLL_IDLE_MS = 4000;
 const SOURCES_EVERY = 4; // idle polls between two reloads of the source list (device plugged in?)
 const RETRY_PER_POLL = 24; // failed tiles re-requested per poll while previews are being made
 const FRAME_COUNT = 6;
+const TOKENS_FRESH_MS = 25 * 60 * 1000; // a little less than the server keeps preview tokens of target files
 
 // State that survives navigation inside the media area (and language switches).
 const state = {
@@ -29,11 +31,28 @@ const state = {
   previews: null, // last /api/media/previews answer
   build: null, // last build status of /api/media/index
   lastBuild: null, // finished build worth a note
+  dist: {
+    picked: new Set(), // basket keys selected for a target folder
+    anchor: null, // where a range with the shift key starts
+    drag: null, // basket keys being dragged
+    small: false, // basket shown as a narrow column
+    drives: [], // last /api/drives answer
+    drive: null, // root of the shown target drive, e.g. "D:\\"
+    open: new Set(), // open folders of the target tree
+    children: new Map(), // folder -> subfolders
+    errors: new Map(), // folder -> why it could not be listed
+    view: null, // target folder whose content is shown
+    data: null, // last /api/media/browse answer for it
+    dataAt: 0,
+    dataError: null,
+  },
+  overOpen: new Set(), // target folders whose file list is open in the overview
 };
 
 let shell = null; // DOM of the media area while it is shown
 let folderSeq = 0;
 let detailsSeq = 0;
+let targetSeq = 0;
 let retryCounter = 0;
 
 // ------------------------------------------------------------------ helpers
@@ -50,9 +69,10 @@ function mediaHref(sourceId, path = "") {
 
 function parseRoute(rest) {
   const parts = rest.split("/").filter(Boolean);
-  if (parts[0] === "distribute" || parts[0] === "overview") return { step: parts[0] };
+  if (parts[0] === "overview") return { step: "overview" };
   if (!parts.length) return { step: "collect", sourceId: null, path: "" };
   try {
+    if (parts[0] === "distribute") return { step: "distribute", target: parts[1] ? decodeURIComponent(parts[1]) : null };
     return { step: "collect", sourceId: decodeURIComponent(parts[0]), path: parts.slice(1).map(decodeURIComponent).join("/") };
   } catch {
     return { step: "collect", sourceId: null, path: "" };
@@ -74,6 +94,11 @@ function thumbUrl(source, path) {
 
 function sourceById(id) {
   return state.sources.find((s) => s.id === id) || null;
+}
+
+/** Is the source of a basket entry gone? Until the sources are known, what the server said with the plan counts. */
+function isOffline(entry) {
+  return state.sourcesJson ? !sourceById(entry.source)?.connected : entry.connected === false;
 }
 
 /** 0:42, 12:05, 1:02:03 */
@@ -155,6 +180,8 @@ export function renderMedia(rest) {
   if (route.step !== "collect") {
     renderCrumbs();
     document.title = `${t(route.step === "distribute" ? "mStepDistribute" : "mStepOverview")} – ${t("media")} – SizeSeekerWeb`;
+    if (route.step === "distribute") openDistribute(route.target);
+    else openOverview();
     return;
   }
   if (route.sourceId) {
@@ -185,7 +212,7 @@ function buildShell() {
     ["distribute", "#/media/distribute", "mStepDistribute", 2],
     ["overview", "#/media/overview", "mStepOverview", 3],
   ].map(([key, href, label, n]) => {
-    const count = key === "collect" ? el("span", { class: "m-step-count" }) : null;
+    const count = key === "overview" ? null : el("span", { class: "m-step-count" });
     const link = el("a", { class: "m-step", href, "data-step": key }, el("span", { class: "m-step-num" }, String(n)), t(label), count);
     return { key, link, count };
   });
@@ -282,13 +309,14 @@ function buildShell() {
   );
 
   const collect = el("div", { class: "m-layout" }, sourcesAside, gallery, details, basketAside);
-  const later = el("section", { class: "panel m-later", hidden: true });
+  const dist = buildDistribute();
+  const overview = el("section", { class: "panel m-over", hidden: true });
 
   const lightbox = buildLightbox();
-  const root = el("div", { class: "media" }, stepNav, collect, later, lightbox.dialog);
+  const root = el("div", { class: "media" }, stepNav, collect, dist.root, overview, lightbox.dialog);
 
   shell = {
-    root, lang: getLang(), steps, collect, later, sourcesAside, sourceList, sourceBody, status, tree, addInput, ffmpegNote, cacheText, cacheButton,
+    root, lang: getLang(), steps, collect, dist, overview, sourcesAside, sourceList, sourceBody, status, tree, addInput, ffmpegNote, cacheText, cacheButton,
     title, meta, offline, gridButton, listButton, sortSelect, addAll, chip, subfolders, galleryBody,
     details, basketCount, basketEmpty, basketList, basketSum, toDistribute, clearBasket, basketTitle, lightbox,
     tiles: new Map(), // basket key -> tile refs of the shown folder
@@ -303,8 +331,9 @@ function buildShell() {
   sortSelect.value = state.sort;
   syncMode();
   renderSources();
-  renderBasket();
+  renderStepCounts();
   shell.sourcesReady = loadSources(true);
+  basket.load();
   const me = shell;
   me.sourcesReady.then(() => {
     if (me === shell && state.selected && me.details.hidden) renderDetails(); // e.g. after a language switch
@@ -314,19 +343,42 @@ function buildShell() {
 }
 
 function showStep(step) {
+  if (shell.step && shell.step !== step) window.scrollTo(0, 0);
+  shell.step = step;
   for (const s of shell.steps) {
     if (s.key === step) s.link.setAttribute("aria-current", "step");
     else s.link.removeAttribute("aria-current");
   }
   shell.collect.hidden = step !== "collect";
-  shell.later.hidden = step === "collect";
-  if (step !== "collect") {
-    shell.later.replaceChildren(
-      el("h1", {}, t(step === "distribute" ? "mStepDistribute" : "mStepOverview")),
-      el("p", { class: "intro" }, t(step === "distribute" ? "mLaterDistribute" : "mLaterOverview")),
-      el("p", {}, basketSumText()),
-      el("div", { class: "actions" }, el("a", { class: "btn", href: state.sourceId ? mediaHref(state.sourceId, state.path) : "#/media" }, t("mBackToCollect"))),
-    );
+  shell.dist.root.hidden = step !== "distribute";
+  shell.overview.hidden = step !== "overview";
+  if (step === "collect") renderBasket();
+}
+
+/** Redraws what the shown step displays of the basket. */
+function renderBasketViews() {
+  renderStepCounts();
+  if (!shell.collect.hidden) {
+    renderBasket();
+  } else if (!shell.dist.root.hidden) {
+    renderPickLists();
+    renderTargets();
+    renderTarget();
+  } else {
+    renderOverview();
+  }
+}
+
+function renderStepCounts() {
+  const { count, assignedCount } = basket;
+  for (const s of shell.steps) {
+    if (s.key === "collect") {
+      s.count.textContent = formatNumber(count);
+      s.count.title = t("mBasketCount", { count: formatNumber(count) });
+    } else if (s.key === "distribute") {
+      s.count.textContent = `${formatNumber(assignedCount)}/${formatNumber(count)}`;
+      s.count.title = t("mStepAssigned", { done: formatNumber(assignedCount), total: formatNumber(count) });
+    }
   }
 }
 
@@ -358,6 +410,8 @@ async function loadSources(force = false) {
   const json = JSON.stringify(list);
   if (!force && json === state.sourcesJson) return;
   const first = !state.sourcesJson;
+  const online = (sources) => sources.filter((s) => s.connected).map((s) => s.id).join();
+  const plugged = first || online(list) !== online(state.sources);
   state.sources = list;
   state.sourcesJson = json;
   if (!shell?.root.isConnected) return;
@@ -367,6 +421,7 @@ async function loadSources(force = false) {
   if (first) scrollToSource();
   updateIndexBox();
   syncOffline();
+  if (plugged) renderBasketViews(); // "Quelle nicht verbunden"
 }
 
 function sourceKind(s) {
@@ -601,6 +656,7 @@ async function poll() {
     state.lastBuild = b;
     for (const key of [...state.children.keys()]) if (key.startsWith(`${b.source}\u0000`)) state.children.delete(key);
     await loadSources(true);
+    basket.load(); // are its files still in the index?
     if (b.source === state.sourceId && b.state === "done") loadFolder({ keep: true });
   }
   updateIndexBox();
@@ -853,10 +909,14 @@ function fileRef(ctx, file) {
 }
 
 /** Picture of a tile/row/basket entry; falls back to a symbol when there is none. */
-function thumb(source, path, kind, { offline = false, cached = true, onfail, onload } = {}) {
+function thumb(source, path, kind, { offline = false, cached = true, ...handlers } = {}) {
+  return picture(offline && !cached ? null : thumbUrl(source, path), kind, handlers);
+}
+
+function picture(src, kind, { onfail, onload } = {}) {
   const box = el("span", { class: "m-thumb-box" }, icon(kind === "video" ? "video" : "image", "icon m-thumb-icon"));
-  if (offline && !cached) return { box, img: null };
-  const img = el("img", { src: thumbUrl(source, path), alt: "", loading: "lazy", decoding: "async" });
+  if (!src) return { box, img: null };
+  const img = el("img", { src, alt: "", loading: "lazy", decoding: "async" });
   img.addEventListener("error", () => {
     img.classList.add("failed"); // not hidden: a lazy picture without a box would never load again
     onfail?.();
@@ -1343,22 +1403,15 @@ function renderBasket() {
   shell.basketSum.textContent = basketSumText();
   shell.toDistribute.disabled = !items.length;
   shell.clearBasket.disabled = !items.length;
-  for (const s of shell.steps) {
-    if (s.count) {
-      s.count.textContent = formatNumber(items.length);
-      s.count.title = t("mBasketCount", { count: formatNumber(items.length) });
-    }
-  }
   shell.basketList.replaceChildren(...items.map((item) => {
-    const source = sourceById(item.source);
-    const pic = thumb(item.source, item.path, item.kind, { offline: source ? !source.connected : true, cached: true });
     return el(
       "li",
       { class: "m-basket-item" },
-      el("span", { class: "m-thumb small" }, pic.box),
+      el("span", { class: "m-thumb small" }, entryThumb(item)),
       el("span", { class: "m-basket-text" },
         el("span", { class: "m-name", title: item.name }, item.name),
-        el("small", { title: `${item.sourceName} › ${item.path}` }, `${formatSize(item.size)} · ${item.sourceName}`)),
+        el("small", { title: `${item.sourceName} › ${item.path}` }, `${formatSize(item.size)} · ${item.sourceName}`),
+        entryMarks(item)),
       el("button", {
         class: "btn icon-btn small", type: "button", "aria-label": t("mBasketRemove", { name: item.name }), title: t("mBasketRemove", { name: item.name }),
         onclick: (event) => removeFromBasket(item, event.currentTarget),
@@ -1382,13 +1435,738 @@ async function confirmClearBasket() {
   shell.basketTitle.focus();
 }
 
+// ------------------------------------------------------------------ step 2: distribute
+// Target folders are only looked at and remembered. Nothing is copied, moved, created or renamed.
+function targetHref(path) {
+  return path ? `#/media/distribute/${encodeURIComponent(path)}` : "#/media/distribute";
+}
+
+function driveOf(path) {
+  return path.slice(0, 3).toUpperCase(); // "D:\"
+}
+
+function folderName(path) {
+  return path.length > 3 ? path.slice(path.lastIndexOf("\\") + 1) : path;
+}
+
+/** The drive, every folder on the way and the folder itself. */
+function pathChain(path) {
+  const chain = [driveOf(path)];
+  for (const part of path.slice(3).split("\\").filter(Boolean)) {
+    const last = chain[chain.length - 1];
+    chain.push(last.endsWith("\\") ? last + part : `${last}\\${part}`);
+  }
+  return chain;
+}
+
+const samePath = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+/** A long path whose end stays readable (the ellipsis is at the start). */
+function pathText(path, cls = "") {
+  return el("span", { class: `m-path ${cls}`, title: path }, `\u200E${path}\u200E`);
+}
+
+function browseError(err) {
+  const key = { access_denied: "mDistDenied", not_local: "mDistNotLocal", invalid_path: "mPathInvalid", not_found: "mPathNotFound" }[err.code];
+  return key ? t(key) : t("error", { message: err.message });
+}
+
+function buildDistribute() {
+  // left: the basket, wide ...
+  const collapse = el("button", { class: "btn small", type: "button", onclick: () => setBasketSmall(true) }, icon("prev"), t("mDistCollapse"));
+  const pickAll = el("button", { class: "btn small", type: "button", onclick: pickAllOpen }, t("mDistPickAll"));
+  const pickNone = el("button", { class: "btn small", type: "button", onclick: () => { state.dist.picked.clear(); syncPicked(); pickAll.focus(); } }, t("mDistPickNone"));
+  const hint = el("p", { class: "m-dist-hint", role: "status" });
+  const openTitle = el("h2", { class: "m-dist-sub", id: "m-dist-open", tabindex: "-1" });
+  const openList = el("ul", { class: "m-pick-list", "aria-labelledby": "m-dist-open" });
+  const openNote = el("p", { class: "m-basket-empty", hidden: true });
+  const doneTitle = el("h2", { class: "m-dist-sub", id: "m-dist-done" });
+  const doneList = el("ul", { class: "m-pick-list", "aria-labelledby": "m-dist-done" });
+  const big = el(
+    "section",
+    { class: "m-col m-dist-basket", "aria-labelledby": "m-dist-title" },
+    el("div", { class: "m-col-head" }, el("h1", { id: "m-dist-title" }, t("mDistTitle")), collapse),
+    el("div", { class: "actions" }, pickAll, pickNone),
+    hint,
+    openTitle,
+    openList,
+    openNote,
+    doneTitle,
+    doneList,
+  );
+  // ... or narrow
+  const expandCount = el("strong", {});
+  const expand = el("button", { class: "btn m-dist-expand", type: "button", title: t("mDistExpand"), onclick: () => setBasketSmall(false) }, expandCount, el("span", {}, `${t("mDistOpenShort")} ›`));
+  const smallPicked = el("span", { class: "m-dist-small-picked", role: "status" });
+  const smallList = el("ul", { class: "m-dist-small-list", "aria-label": t("mBasket") });
+  const small = el("section", { class: "m-col m-dist-small", "aria-label": t("mBasket"), hidden: true }, expand, smallPicked, smallList);
+
+  // middle: what is in a target folder
+  const gallery = el("section", { class: "m-gallery m-dist-gallery panel", "aria-labelledby": "m-target-title", hidden: true });
+  dropZone(gallery, () => state.dist.data?.path);
+
+  // right: folders of one local drive
+  const drive = el("select", { class: "input", id: "m-dist-drive" });
+  drive.addEventListener("change", () => chooseDrive(drive.value));
+  const free = el("span", { class: "m-dist-free" });
+  const tree = el("ul", { class: "m-tree m-targets" });
+  const toOverview = el("a", { class: "btn primary", href: "#/media/overview" }, t("mToOverview"));
+  const targets = el(
+    "aside",
+    { class: "m-col m-dist-targets", "aria-labelledby": "m-targets-title" },
+    el("div", { class: "m-col-head" }, el("h2", { id: "m-targets-title" }, t("mDistTargets")), free),
+    el("div", { class: "toolbar" }, el("label", { class: "m-sort", for: "m-dist-drive" }, t("mDistDrive")), drive),
+    el("nav", { "aria-label": t("mDistTree") }, tree),
+    el("div", { class: "actions m-dist-foot" }, el("a", { class: "btn", href: "#/media" }, t("mBackToCollect")), toOverview),
+  );
+  const root = el("div", { class: "m-layout m-dist", hidden: true }, big, small, gallery, targets);
+  return {
+    root, big, small, targets, collapse, pickAll, pickNone, hint, openTitle, openList, openNote, doneTitle, doneList,
+    expand, expandCount, smallPicked, smallList, gallery, drive, free, tree,
+    rows: new Map(), // basket key -> { row, box } of the files without a target
+    thumbs: new Map(), // basket key -> button of the narrow column
+    here: [], // "Hierher (n)" buttons of the tree
+    hereBig: null, // the same button of the opened folder
+  };
+}
+
+/** Called by the router; ``target`` is the folder whose content is shown, or null. */
+async function openDistribute(target) {
+  const s = state.dist;
+  const before = s.view;
+  s.view = target;
+  if (target && !before) s.small = true;
+  if (!target) s.small = false;
+  if (target && !samePath(target, s.data?.path ?? "")) s.data = null;
+  if (target) revealTarget(target);
+  renderDistribute();
+  if (target) loadTarget(target, { focus: target !== before }); // a listing shown before stays until the new one is there
+  if (!target && before) focusIn(shell.dist.tree, `look-${before}`);
+  await loadDrives();
+  if (!shell?.root.isConnected || shell.dist.root.hidden) return;
+  const known = (path) => path && s.drives.some((d) => samePath(d.path, path));
+  if (!known(s.drive)) {
+    const planned = basket.list().map((e) => e.target && driveOf(e.target)).filter(known);
+    chooseDrive(planned.pop() ?? s.drives[0]?.path ?? null);
+  } else {
+    renderDrives();
+  }
+}
+
+async function loadDrives() {
+  try {
+    state.dist.drives = await api("GET", "/api/drives");
+  } catch (err) {
+    showToast(t("error", { message: err.message }), true);
+  }
+}
+
+function focusIn(container, key) {
+  [...container.querySelectorAll("[data-focus]")].find((node) => node.dataset.focus === key)?.focus();
+}
+
+function renderDistribute() {
+  renderPickLists();
+  renderDrives();
+  renderTargets();
+  renderTarget();
+  syncBasketSmall();
+}
+
+// -- the basket
+function setBasketSmall(small) {
+  state.dist.small = small;
+  syncBasketSmall();
+  (small ? shell.dist.expand : shell.dist.collapse).focus();
+}
+
+function syncBasketSmall() {
+  const d = shell.dist;
+  d.big.hidden = state.dist.small;
+  d.small.hidden = !state.dist.small;
+  d.root.classList.toggle("viewing", Boolean(state.dist.view));
+}
+
+function openItems() {
+  return basket.list().filter((item) => !item.target);
+}
+
+function keyOf(item) {
+  return basketKey(item.source, item.path);
+}
+
+/** Warnings of a basket entry: its source is gone, or the file is. */
+function entryMarks(item) {
+  if (isOffline(item)) return el("small", { class: "m-offline" }, t("mDisconnected"));
+  return item.indexed === false ? el("small", { class: "m-offline" }, t("mNotInIndex")) : null;
+}
+
+function entryThumb(item) {
+  return thumb(item.source, item.path, item.kind, { offline: isOffline(item), cached: true }).box;
+}
+
+function renderPickLists() {
+  const d = shell.dist;
+  const s = state.dist;
+  const all = basket.list();
+  const open = all.filter((item) => !item.target);
+  const done = all.filter((item) => item.target);
+  const openKeys = new Set(open.map(keyOf));
+  for (const key of [...s.picked]) if (!openKeys.has(key)) s.picked.delete(key);
+  d.openTitle.textContent = t("mDistOpen", { count: formatNumber(open.length) });
+  d.doneTitle.textContent = t("mDistDone", { count: formatNumber(done.length) });
+  d.doneTitle.hidden = !done.length;
+  d.openNote.hidden = open.length > 0;
+  d.openNote.textContent = t(all.length ? "mDistAllDone" : "mDistBasketEmpty");
+  d.expandCount.textContent = formatNumber(open.length);
+  d.expand.setAttribute("aria-label", t("mDistExpandLabel", { count: formatNumber(open.length) }));
+  d.rows.clear();
+  d.thumbs.clear();
+
+  keepFocus(d.big, () => {
+    d.openList.replaceChildren(...open.map((item) => {
+      const key = keyOf(item);
+      const box = el("input", { type: "checkbox", "aria-label": t("mDistPick", { name: item.name }), "data-focus": `pick-${key}` });
+      const row = el(
+        "li",
+        { class: "m-pick", draggable: "true" },
+        box,
+        el("span", { class: "m-thumb small" }, entryThumb(item)),
+        el("span", { class: "m-basket-text" },
+          el("span", { class: "m-name", title: item.name }, item.name),
+          el("small", { title: `${item.sourceName} › ${item.path}` }, `${formatSize(item.size)} · ${item.sourceName}`),
+          entryMarks(item)),
+      );
+      // the whole row picks; a click on the checkbox has changed it already
+      row.addEventListener("click", (event) => pick(key, event.target === box ? box.checked : !box.checked, event.shiftKey));
+      dragSource(row, key);
+      d.rows.set(key, { row, box });
+      return row;
+    }));
+    d.doneList.replaceChildren(...done.map((item) => el(
+      "li",
+      { class: "m-pick done" },
+      el("span", { class: "m-thumb small" }, entryThumb(item)),
+      el("span", { class: "m-basket-text" },
+        el("span", { class: "m-name", title: item.name }, item.name),
+        el("small", { class: "m-to" }, "→ ", pathText(item.target)),
+        entryMarks(item)),
+      backButton(item, `back-${keyOf(item)}`, () => focusIn(d.big, `pick-${keyOf(item)}`)),
+    )));
+  });
+  keepFocus(d.small, () => {
+    d.smallList.replaceChildren(...open.map((item) => {
+      const key = keyOf(item);
+      const button = el(
+        "button",
+        { class: "m-thumb", type: "button", draggable: "true", title: `${item.name} · ${formatSize(item.size)}`, "aria-label": t("mDistPick", { name: item.name }), "data-focus": `mini-${key}` },
+        entryThumb(item),
+        el("span", { class: "m-check" }, icon("check")),
+      );
+      button.addEventListener("click", (event) => pick(key, !s.picked.has(key), event.shiftKey));
+      dragSource(button, key);
+      d.thumbs.set(key, button);
+      return el("li", {}, button);
+    }));
+  });
+  syncPicked();
+}
+
+/** "Zurück": the file loses its target and stays in the basket. */
+function backButton(item, focusKey, after) {
+  return el("button", {
+    class: "btn small", type: "button", "aria-label": t("mDistBackLabel", { name: item.name }), title: t("mDistBackLabel", { name: item.name }), "data-focus": focusKey,
+    onclick: () => {
+      basket.assign([keyOf(item)], null);
+      after();
+    },
+  }, t("mDistBack"));
+}
+
+function pick(key, on, range) {
+  const s = state.dist;
+  const keys = openItems().map(keyOf);
+  const from = range ? keys.indexOf(s.anchor) : -1;
+  const to = keys.indexOf(key);
+  const affected = from < 0 ? [key] : keys.slice(Math.min(from, to), Math.max(from, to) + 1);
+  for (const k of affected) {
+    if (on) s.picked.add(k);
+    else s.picked.delete(k);
+  }
+  s.anchor = key;
+  syncPicked();
+}
+
+function pickAllOpen() {
+  state.dist.picked = new Set(openItems().map(keyOf));
+  syncPicked();
+}
+
+function filesText(items) {
+  const size = items.reduce((sum, item) => sum + (item.size || 0), 0);
+  return t(items.length === 1 ? "mBasketSumOne" : "mBasketSum", { count: formatNumber(items.length), size: formatSize(size) });
+}
+
+/** The selection into everything that shows it, without rebuilding the lists. */
+function syncPicked() {
+  const d = shell.dist;
+  const { picked } = state.dist;
+  const items = openItems().filter((item) => picked.has(keyOf(item)));
+  const count = formatNumber(items.length);
+  for (const [key, { row, box }] of d.rows) {
+    box.checked = picked.has(key);
+    row.classList.toggle("picked", box.checked);
+  }
+  for (const [key, button] of d.thumbs) button.setAttribute("aria-pressed", String(picked.has(key)));
+  d.hint.textContent = items.length ? t("mDistPicked", { files: filesText(items) }) : t("mDistHint");
+  d.smallPicked.textContent = t("mDistPickedShort", { count });
+  d.pickAll.disabled = !d.rows.size;
+  d.pickNone.disabled = !items.length;
+  for (const { button, name } of d.here) {
+    button.hidden = !items.length;
+    button.textContent = t("mDistHere", { count });
+    button.setAttribute("aria-label", t("mDistHereLabel", { files: filesText(items), name }));
+  }
+  if (d.hereBig) {
+    d.hereBig.disabled = !items.length;
+    d.hereBig.textContent = items.length ? t("mDistHereBig", { files: filesText(items) }) : t("mDistHereNone");
+  }
+}
+
+// -- assigning
+function assignTo(path, keys) {
+  const wanted = new Set(keys);
+  const items = openItems().filter((item) => wanted.has(keyOf(item)));
+  if (!items.length) return;
+  basket.assign(items.map(keyOf), path);
+  showToast(t("mDistAssigned", { files: filesText(items), target: path }));
+}
+
+function dragSource(node, key) {
+  node.addEventListener("dragstart", (event) => {
+    const { picked } = state.dist;
+    const dragged = picked.has(key) ? new Set(picked) : new Set([key]);
+    const items = openItems().filter((item) => dragged.has(keyOf(item)));
+    state.dist.drag = [...dragged];
+    event.dataTransfer.effectAllowed = "copy";
+    event.dataTransfer.setData("text/plain", items.map((item) => item.name).join("\n")); // Firefox needs some data
+    const badge = el("div", { class: "m-drag-badge" }, filesText(items));
+    document.body.append(badge);
+    event.dataTransfer.setDragImage(badge, 12, 12);
+    setTimeout(() => badge.remove(), 0);
+  });
+  node.addEventListener("dragend", endDrag);
+}
+
+let hotZone = null;
+
+function setHotZone(node) {
+  if (hotZone === node) return;
+  hotZone?.classList.remove("drop");
+  hotZone = node;
+  hotZone?.classList.add("drop");
+}
+
+function endDrag() {
+  state.dist.drag = null;
+  setHotZone(null);
+}
+
+/** Files of the basket can be dropped on ``node``; nothing from outside is accepted. ``target()`` is its folder. */
+function dropZone(node, target) {
+  node.addEventListener("dragover", (event) => {
+    if (!state.dist.drag || !target()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "copy";
+    setHotZone(node);
+  });
+  node.addEventListener("dragleave", (event) => {
+    if (hotZone === node && !node.contains(event.relatedTarget)) setHotZone(null);
+  });
+  node.addEventListener("drop", (event) => {
+    const keys = state.dist.drag;
+    if (!keys) return;
+    event.preventDefault();
+    event.stopPropagation();
+    endDrag();
+    if (target()) assignTo(target(), keys);
+  });
+}
+
+// -- target folders
+function renderDrives() {
+  const d = shell.dist;
+  const s = state.dist;
+  const current = s.drives.find((x) => s.drive && samePath(x.path, s.drive));
+  d.drive.replaceChildren(...s.drives.map((x) => el("option", { value: x.path }, x.label ? `${x.path} ${x.label}` : x.path)));
+  if (current) d.drive.value = current.path;
+  d.free.textContent = current ? t("mDistFree", { free: formatSize(current.free) }) : "";
+}
+
+function chooseDrive(path) {
+  state.dist.drive = path;
+  renderDrives();
+  if (!path) return;
+  state.dist.open.add(path);
+  renderTargets();
+  loadTargetFolders([path], { again: true });
+}
+
+/** Opens the way to ``path`` in the tree. */
+function revealTarget(path) {
+  const s = state.dist;
+  s.drive = driveOf(path);
+  const chain = pathChain(path);
+  const above = chain.slice(0, Math.max(1, chain.length - 1));
+  for (const p of above) s.open.add(p);
+  loadTargetFolders(above, { reveal: true });
+}
+
+async function loadTargetFolders(paths, { again = false, reveal = false } = {}) {
+  const s = state.dist;
+  await Promise.all(paths.filter((p) => again || !s.children.has(p)).map(async (p) => {
+    try {
+      const data = await api("GET", `/api/media/browse?${query({ path: p, files: "false" })}`);
+      s.children.set(p, data.folders);
+      s.errors.delete(p);
+    } catch (err) {
+      s.errors.set(p, browseError(err));
+    }
+  }));
+  if (!shell?.root.isConnected || shell.dist.root.hidden) return;
+  renderTargets();
+  if (reveal) scrollToTarget();
+}
+
+function toggleTarget(path) {
+  const { open } = state.dist;
+  if (open.has(path)) open.delete(path);
+  else open.add(path);
+  renderTargets();
+  if (open.has(path)) loadTargetFolders([path], { again: true });
+}
+
+/** Listed subfolders plus the ones in use (they may be hidden, then the listing leaves them out). */
+function targetChildren(path, used) {
+  const kids = [...(state.dist.children.get(path) ?? [])];
+  const prefix = path.endsWith("\\") ? path : `${path}\\`;
+  for (const target of used) {
+    if (target.length <= prefix.length || !samePath(target.slice(0, prefix.length), prefix)) continue;
+    const name = target.slice(prefix.length).split("\\")[0];
+    if (!kids.some((k) => samePath(k.name, name))) kids.push({ name, path: prefix + name });
+  }
+  return kids;
+}
+
+/** Target folder -> number of files planned for it. */
+function plannedCounts() {
+  const counts = new Map();
+  for (const { target } of basket.list()) if (target) counts.set(target, (counts.get(target) ?? 0) + 1);
+  return counts;
+}
+
+function renderTargets() {
+  const d = shell.dist;
+  const s = state.dist;
+  const planned = plannedCounts();
+  const used = [...planned.keys()].concat(s.view ?? []);
+  d.here = [];
+  const node = (name, path, symbol) => {
+    const isOpen = s.open.has(path);
+    const kids = targetChildren(path, used);
+    const leaf = s.children.has(path) && !kids.length;
+    const count = planned.get(path);
+    const label = [
+      icon("chevron", `icon m-target-chevron${leaf ? " none" : ""}`),
+      icon(symbol, "icon kind-dir"),
+      el("span", { class: "m-tree-name", title: path }, name),
+      count ? el("span", { class: "m-target-count", title: t("mDistPlanned", { count: formatNumber(count) }) },
+        el("span", { "aria-hidden": "true" }, formatNumber(count)), el("span", { class: "sr-only" }, t("mDistPlanned", { count: formatNumber(count) }))) : null,
+    ];
+    const main = leaf
+      ? el("span", { class: "m-target-name" }, label)
+      : el("button", { class: "m-target-name", type: "button", "aria-expanded": String(isOpen), "data-focus": `tgt-${path}`, onclick: () => toggleTarget(path) }, label);
+    const look = el("a", {
+      class: "btn icon-btn small", href: targetHref(path), title: t("mDistLook", { name }), "aria-label": t("mDistLook", { name }),
+      "aria-current": s.view && samePath(s.view, path) ? "true" : null, "data-focus": `look-${path}`,
+    }, icon("eye"));
+    const here = el("button", { class: "btn small primary m-here", type: "button", hidden: true });
+    here.addEventListener("click", () => {
+      assignTo(path, [...s.picked]);
+      focusIn(d.tree, `look-${path}`); // the button is gone with the selection
+    });
+    d.here.push({ button: here, name });
+    const row = el("div", { class: `m-target-row${s.view && samePath(s.view, path) ? " active" : ""}` }, main, here, look);
+    dropZone(row, () => path);
+    let below = null;
+    if (isOpen && kids.length) below = el("ul", {}, kids.map((k) => node(k.name, k.path, "dir")));
+    else if (isOpen && s.errors.has(path)) below = el("p", { class: "m-status-note" }, s.errors.get(path));
+    else if (isOpen && !s.children.has(path)) below = el("p", { class: "m-status-note" }, t("loading"));
+    else if (isOpen && path === s.drive) below = el("p", { class: "m-status-note" }, t("mDistNoSubfolders"));
+    return el("li", {}, row, below);
+  };
+  keepFocus(d.tree, () => {
+    const drive = s.drives.find((x) => s.drive && samePath(x.path, s.drive));
+    fill(d.tree, s.drive ? node(drive?.label ? `${drive.label} (${s.drive.slice(0, 2)})` : s.drive, s.drive, "drive") : null);
+  });
+  syncPicked();
+}
+
+// -- the content of one target folder
+async function loadTarget(path, { focus = false } = {}) {
+  const s = state.dist;
+  const seq = ++targetSeq;
+  s.dataAt = Date.now();
+  let data = null;
+  let error = null;
+  try {
+    data = await api("GET", `/api/media/browse?${query({ path })}`);
+  } catch (err) {
+    error = browseError(err);
+  }
+  if (seq !== targetSeq || s.view !== path) return;
+  s.data = data;
+  s.dataError = error;
+  if (data) {
+    s.children.set(data.path, data.folders);
+    if (data.path !== path) { // e.g. typed into the address bar
+      s.view = data.path;
+      history.replaceState(null, "", targetHref(data.path));
+    }
+  }
+  if (!shell?.root.isConnected || shell.dist.root.hidden) return;
+  renderTargets();
+  renderTarget();
+  if (focus) {
+    shell.dist.gallery.querySelector("h2")?.focus();
+    scrollToTarget();
+  }
+}
+
+/** Brings the opened folder into view inside the tree column, without moving the page. */
+function scrollToTarget() {
+  const { targets, tree } = shell.dist;
+  const row = tree.querySelector(".m-target-row.active")?.getBoundingClientRect();
+  const box = targets.getBoundingClientRect();
+  if (row && (row.top < box.top || row.bottom > box.bottom)) targets.scrollTop += row.top - box.top - box.height / 3;
+}
+
+function renderTarget() {
+  const d = shell.dist;
+  const s = state.dist;
+  d.gallery.hidden = !s.view;
+  d.hereBig = null;
+  if (!s.view) {
+    d.gallery.replaceChildren();
+    return;
+  }
+  const path = s.data?.path ?? s.view;
+  const chain = pathChain(path);
+  const parent = chain.length > 1 ? chain[chain.length - 2] : null;
+  const head = el(
+    "div",
+    { class: "m-target-head" },
+    el("div", { class: "m-target-title" }, el("h2", { id: "m-target-title", tabindex: "-1" }, path), el("p", { class: "meta" })),
+    el("div", { class: "actions" },
+      parent ? el("a", { class: "btn small", href: targetHref(parent), "aria-label": t("mDistUp", { name: folderName(parent) }), "data-focus": "target-up" }, icon("up"), folderName(parent)) : null,
+      el("a", { class: "btn small", href: targetHref(null), "data-focus": "target-close" }, icon("close"), t("mDistClose"))),
+  );
+  if (!s.data) {
+    d.gallery.replaceChildren(head, el("p", { class: s.dataError ? "warning" : "loading" }, s.dataError ?? t("loading")));
+    return;
+  }
+  const data = s.data;
+  const planned = basket.list().filter((item) => item.target === path);
+  const plannedSize = planned.reduce((sum, item) => sum + (item.size || 0), 0);
+  head.querySelector(".meta").textContent = [
+    t("mDistExisting", { count: formatNumber(data.media), size: formatSize(data.bytes) }),
+    data.folders.length ? t(data.folders.length === 1 ? "mDistSubCountOne" : "mDistSubCount", { count: formatNumber(data.folders.length) }) : null,
+    planned.length ? t("mDistNewCount", { count: formatNumber(planned.length), size: formatSize(plannedSize) }) : null,
+  ].filter(Boolean).join(" · ");
+
+  const here = el("button", { class: "btn primary m-here-big", type: "button", "data-focus": "here-big" });
+  here.addEventListener("click", () => {
+    assignTo(path, [...s.picked]);
+    d.gallery.querySelector("h2")?.focus(); // the button is disabled now
+  });
+  d.hereBig = here;
+
+  const counts = plannedCounts();
+  const subfolders = data.folders.length
+    ? el("ul", { class: "m-subfolders", "aria-label": t("mSubfolders") }, data.folders.map((f) => {
+      const count = counts.get(f.path);
+      const link = el("a", { class: "btn m-subfolder", href: targetHref(f.path), draggable: "false", "data-focus": `sub-${f.path}` },
+        icon("dir", "icon kind-dir"), f.name, count ? el("span", { class: "m-target-count" }, t("mDistPlanned", { count: formatNumber(count) })) : null);
+      dropZone(link, () => f.path);
+      return el("li", {}, link);
+    }))
+    : null;
+
+  const plannedTiles = planned.map((item) => el(
+    "li",
+    { class: "m-tile m-planned" },
+    el("span", { class: "m-thumb" }, entryThumb(item), el("span", { class: "m-badge" }, t("mDistBadge"))),
+    el("div", { class: "m-tile-body" },
+      el("span", { class: "m-name", title: `${item.sourceName} › ${item.path}` }, item.name),
+      entryMarks(item),
+      el("div", { class: "m-tile-row" }, el("span", { class: "m-size" }, formatSize(item.size)),
+        backButton(item, `tile-back-${keyOf(item)}`, () => d.gallery.querySelector("h2")?.focus()))),
+  ));
+  const fileTiles = data.files.map((file) => el(
+    "li",
+    { class: "m-tile" },
+    el("span", { class: "m-thumb" },
+      picture(`/api/media/browse/thumb?${query({ token: file.token })}`, file.kind, { onfail: renewTokens }).box,
+      file.duration != null ? el("span", { class: "m-dur" }, clock(file.duration)) : null),
+    el("div", { class: "m-tile-body" },
+      el("span", { class: "m-name", title: file.name }, file.name),
+      el("div", { class: "m-tile-row" }, el("span", { class: "m-size" }, formatSize(file.size)), el("span", { class: "m-size" }, formatTime(file.mtime)))),
+  ));
+  const tiles = [...plannedTiles, ...fileTiles];
+  keepFocus(d.gallery, () => fill(
+    d.gallery,
+    head,
+    here,
+    subfolders,
+    data.truncated ? el("p", { class: "warning m-note" }, t("mDistTruncated", { count: formatNumber(data.files.length) })) : null,
+    tiles.length ? el("ul", { class: "m-grid" }, tiles) : el("p", { class: "m-basket-empty" }, t("mDistFolderEmpty")),
+  ));
+  syncPicked();
+}
+
+/** Previews of target files are handed out for a limited time: list the folder again after that. */
+function renewTokens() {
+  const s = state.dist;
+  if (s.view && s.data && Date.now() - s.dataAt > TOKENS_FRESH_MS) loadTarget(s.view);
+}
+
+// ------------------------------------------------------------------ step 3: overview
+async function openOverview() {
+  renderOverview();
+  await loadDrives();
+  if (shell?.root.isConnected && !shell.overview.hidden) renderOverview();
+}
+
+function renderOverview() {
+  const all = basket.list();
+  const open = all.filter((item) => !item.target);
+  const groups = new Map();
+  for (const item of all) {
+    if (!item.target) continue;
+    if (!groups.has(item.target)) groups.set(item.target, []);
+    groups.get(item.target).push(item);
+  }
+  const targets = [...groups.keys()].sort((a, b) => a.localeCompare(b, getLang(), { numeric: true }));
+  const offline = new Map();
+  for (const item of all) if (isOffline(item)) offline.set(item.source, [...(offline.get(item.source) ?? []), item]);
+  const missing = all.filter((item) => !isOffline(item) && item.indexed === false);
+
+  const notes = [
+    open.length ? el("p", { class: "warning", role: "note" },
+      t(open.length === 1 ? "mOverNoTargetOne" : "mOverNoTarget", { files: filesText(open) }), " ",
+      el("a", { href: "#/media/distribute", "data-focus": "over-open" }, t("mBackToDistribute"))) : null,
+    offline.size ? el("p", { class: "warning", role: "note" },
+      t("mOverOffline", { sources: [...offline.values()].map((items) => `${items[0].sourceName} (${filesText(items)})`).join(", ") })) : null,
+    missing.length ? el("p", { class: "warning", role: "note" }, t("mOverNotIndexed", { files: filesText(missing) })) : null,
+  ];
+
+  const list = targets.map((target) => {
+    const items = groups.get(target);
+    const body = el("ul", { class: "m-over-files" });
+    const details = el(
+      "details",
+      { class: "m-over-target", open: state.overOpen.has(target) },
+      el("summary", { "data-focus": `over-${target}` }, icon("dir", "icon kind-dir"), el("span", { class: "m-over-path" }, target), el("span", { class: "m-over-sum" }, filesText(items))),
+      body,
+    );
+    const fillBody = () => {
+      if (!details.open || body.childElementCount) return;
+      body.replaceChildren(...items.map((item) => el(
+        "li",
+        { class: "m-pick done" },
+        el("span", { class: "m-thumb small" }, entryThumb(item)),
+        el("span", { class: "m-basket-text" },
+          el("span", { class: "m-name", title: item.name }, item.name),
+          el("small", { title: `${item.sourceName} › ${item.path}` }, `${item.sourceName} › ${item.path}`),
+          entryMarks(item)),
+        el("span", { class: "m-size" }, formatSize(item.size)),
+      )));
+    };
+    details.addEventListener("toggle", () => {
+      if (details.open) state.overOpen.add(target);
+      else state.overOpen.delete(target);
+      fillBody();
+    });
+    fillBody();
+    return details;
+  });
+
+  keepFocus(shell.overview, () => fill(
+    shell.overview,
+    el("h1", {}, t("mOverTitle")),
+    el("p", { class: "intro" }, t(all.length ? "mOverIntro" : "mDistBasketEmpty")),
+    notes,
+    targets.length
+      ? [el("h2", {}, t("mOverTargets")), ...list, el("h2", {}, t("mOverSpace")), ...spaceTable(targets, groups)]
+      : all.length ? el("p", { class: "m-basket-empty" }, t("mOverEmpty")) : null,
+    el("p", { class: "m-over-later", role: "note" }, t("mOverLater")),
+    el("div", { class: "actions" },
+      el("a", { class: "btn", href: all.length ? "#/media/distribute" : "#/media", "data-focus": "over-back" }, t(all.length ? "mBackToDistribute" : "mBackToCollect"))),
+  ));
+}
+
+/** Free space of every target drive before and after the plan. */
+function spaceTable(targets, groups) {
+  const planned = new Map();
+  for (const target of targets) {
+    const size = groups.get(target).reduce((sum, item) => sum + (item.size || 0), 0);
+    planned.set(driveOf(target), (planned.get(driveOf(target)) ?? 0) + size);
+  }
+  const warnings = [];
+  const rows = [...planned].map(([path, size]) => {
+    const drive = state.dist.drives.find((x) => samePath(x.path, path));
+    const name = drive?.label ? `${drive.label} (${path.slice(0, 2)})` : path;
+    const after = drive ? drive.free - size : null;
+    if (after < 0) warnings.push(el("p", { class: "warning", role: "alert" }, t("mOverTooFull", { drive: name, size: formatSize(-after) })));
+    return el(
+      "tr",
+      {},
+      el("th", { scope: "row" }, name),
+      el("td", { class: "num" }, formatSize(size)),
+      drive || !state.dist.drives.length
+        ? [el("td", { class: "num" }, formatSize(drive?.free)), el("td", { class: `num${after < 0 ? " m-negative" : ""}` }, after < 0 ? `−${formatSize(-after)}` : formatSize(after))]
+        : el("td", { class: "num m-negative", colspan: "2" }, t("mOverDriveGone")),
+    );
+  });
+  return [
+    warnings,
+    el("div", { class: "m-table-wrap" }, el(
+      "table",
+      { class: "m-table" },
+      el("thead", {}, el("tr", {},
+        el("th", { scope: "col" }, t("mOverDrive")),
+        ["mOverPlanned", "mOverBefore", "mOverAfter"].map((key) => el("th", { scope: "col", class: "num" }, t(key))))),
+      el("tbody", {}, rows),
+    )),
+  ].flat();
+}
+
+// ------------------------------------------------------------------ basket changes
 basket.onChange(({ type, keys }) => {
   if (!shell?.root.isConnected) return;
-  renderBasket();
-  const changed = type === "clear" ? [...shell.tiles.keys()] : keys;
+  renderBasketViews();
+  const changed = type === "clear" || type === "load" ? [...shell.tiles.keys()] : keys;
   for (const key of changed) {
     const ref = shell.tiles.get(key);
     if (ref) syncTile(ref);
   }
   shell.syncDetailsToggle?.();
 });
+
+/** Another tab may have changed the plan meanwhile. */
+function reloadPlan() {
+  if (document.visibilityState === "visible" && shell?.root.isConnected) basket.load();
+}
+window.addEventListener("focus", reloadPlan);
+document.addEventListener("visibilitychange", reloadPlan);
