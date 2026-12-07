@@ -3,6 +3,7 @@ trouble never counts as a file without a preview. Only with fake phones."""
 
 import sqlite3
 import threading
+import time
 from dataclasses import replace
 
 import pytest
@@ -12,9 +13,11 @@ from sizeseekerweb.media_index import MediaIndexManager
 from sizeseekerweb.media_preview import (
     DB_FILE,
     DEVICE_ERRORS,
+    UNCHECKED_FAILURE,
     DeviceError,
     IndexOutdatedError,
     NoPreviewError,
+    PreviewCache,
 )
 from sizeseekerweb.media_sources import (
     LISTING_AGE,
@@ -449,7 +452,7 @@ def test_single_files_without_a_thumbnail_are_remembered(tmp_path):
     phone = FlakyPhone(broken=[4, 30])
     previews, run = run_tiles(tmp_path, phone)
     assert (run["state"], run["made"], run["errors"], run["no_preview"]) == ("done", 58, 2, 2)
-    assert set(failures(previews).values()) == {media_preview.UNREADABLE_THUMBNAIL}
+    assert set(failures(previews).values()) == {media_preview.UNREADABLE_THUMBNAIL} != {UNCHECKED_FAILURE}
     phone.calls.clear()
     phone.listed.clear()
     previews.start(phone.id)
@@ -593,3 +596,63 @@ def test_a_large_folder_does_not_block_the_status(s, monkeypatch):
         gate.set()
         worker.join()
         s.previews.wait()
+
+
+# ---------------------------------------------------------------- failures recorded by earlier versions
+def test_unchecked_failures_are_tried_again_others_are_not(tmp_path):
+    phone = FlakyPhone()
+    media = MediaIndexManager(tmp_path / "data", phone_registry(tmp_path, [phone]))
+    old = previews_for(media)
+    media.start(phone.id)
+    media.wait()
+    keys = [old._item(phone.id, f"DCIM/p{i:02}.jpg").key("thumb") for i in range(60)]
+    tile = old.thumb(phone.id, "DCIM/p00.jpg")
+    for i, key in enumerate(keys[1:], 1):
+        old.cache.set_failure(key, UNCHECKED_FAILURE if i < 50 else "device has no thumbnail")
+    old.cache.set_failure("other", "unsupported_format")
+    old.cache.set_duration("k", 3.0)
+
+    updated = previews_for(media)  # the next start
+    assert updated.resume() == [phone.id]
+    updated.wait()
+    run = updated.status()["run"]
+    assert (run["state"], run["made"], run["errors"], run["no_preview"]) == ("done", 49, 0, 10)
+    assert failures(updated) == {**{key: "device has no thumbnail" for key in keys[50:]}, "other": "unsupported_format"}
+    assert updated.thumb(phone.id, "DCIM/p00.jpg") == tile and updated.cache.durations(["k"]) == {"k": 3.0}
+
+
+def test_forgetting_unchecked_failures_is_fast_and_needs_no_database(tmp_path):
+    cache = PreviewCache(tmp_path / "cache")
+    assert cache.failures() == set() and not cache.folder.exists()
+    cache.set_failure("x", "y")
+    with sqlite3.connect(cache.folder / DB_FILE) as db:
+        db.executemany("INSERT INTO failures VALUES (?, ?)", ((f"{i:040}", UNCHECKED_FAILURE) for i in range(30_000)))
+    db.close()
+    started = time.perf_counter()
+    cache = PreviewCache(tmp_path / "cache")
+    assert time.perf_counter() - started < 0.05 and len(failures_of(cache)) == 30_001  # the start itself does nothing
+    started = time.perf_counter()
+    assert cache.failures() == {"x"}
+    assert time.perf_counter() - started < 2
+
+
+def failures_of(cache) -> list:
+    db = sqlite3.connect(cache.folder / DB_FILE)
+    try:
+        return db.execute("SELECT key FROM failures").fetchall()
+    finally:
+        db.close()
+
+
+def test_a_database_in_use_does_not_break_the_previews(tmp_path, monkeypatch):
+    cache = PreviewCache(tmp_path / "cache")
+    cache.set_failure("x", UNCHECKED_FAILURE)
+    real = sqlite3.connect
+    monkeypatch.setattr(media_preview.sqlite3, "connect", lambda path, timeout: real(path, timeout=0.05))
+    other = real(cache.folder / DB_FILE, isolation_level=None)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        assert PreviewCache(tmp_path / "cache").failures() == {"x"}
+    finally:
+        other.close()
+    assert PreviewCache(tmp_path / "cache").failures() == set()

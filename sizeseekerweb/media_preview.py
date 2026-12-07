@@ -70,6 +70,7 @@ RETRY_AFTER = (60.0, 300.0, 900.0)   # seconds until such a run is tried again, 
 WITNESSES = 3          # see PreviewRun.witnesses
 NO_THUMBNAIL = "device has no thumbnail"              # reasons of remembered failures
 UNREADABLE_THUMBNAIL = "device thumbnail not readable"
+UNCHECKED_FAILURE = "device gives no thumbnail"       # of earlier versions, also when the phone was the problem
 CREATE_NO_WINDOW = 0x08000000
 DB_FILE = "previews.sqlite"
 TRANSFER_PREFIX = "transfer-"
@@ -300,6 +301,7 @@ class PreviewCache:
         self._size: tuple[float, dict] | None = None
         self.retries = 0  # how often a file was tried again because another program had it open
         self.sleep = time.sleep
+        self._healed = False  # see _heal
 
     # -- files
     def path(self, key: str) -> Path:
@@ -435,10 +437,25 @@ class PreviewCache:
             try:
                 db.execute("CREATE TABLE IF NOT EXISTS durations (key TEXT PRIMARY KEY, seconds REAL NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS failures (key TEXT PRIMARY KEY, reason TEXT NOT NULL)")
+                if not self._healed:
+                    self._heal(db)
                 yield db
                 db.commit()
             finally:
                 db.close()
+
+    def _heal(self, db: sqlite3.Connection) -> None:
+        """Forget the failures earlier versions recorded without checking the phone, once and
+        when the database is needed anyway: these files are tried again."""
+        self._healed = True
+        try:
+            if db.execute("SELECT 1 FROM failures WHERE reason = ? LIMIT 1", (UNCHECKED_FAILURE,)).fetchone():
+                count = db.execute("DELETE FROM failures WHERE reason = ?", (UNCHECKED_FAILURE,)).rowcount
+                db.commit()
+                log.info("%d files without a preview from the phone will be tried again", count)
+        except sqlite3.OperationalError:  # in use by another program: the next start tries again
+            db.rollback()
+            log.warning("could not remove unchecked preview failures", exc_info=True)
 
     def set_duration(self, key: str, seconds: float) -> None:
         with self._db(True) as db:
