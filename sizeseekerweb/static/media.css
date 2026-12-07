@@ -285,6 +285,10 @@ button.m-target-name:hover { background: var(--surface-2); }
 .m-here-big { width: 100%; min-height: 44px; justify-content: center; margin: 12px 0; }
 .m-dist .m-here-big:disabled { background: var(--surface-2); border: 1px dashed var(--border); color: var(--muted); opacity: 1; filter: none; }
 .m-dist-gallery .m-thumb { cursor: default; }
+.m-tile-facts { flex-wrap: wrap; align-items: baseline; row-gap: 0; } /* a marked date may need a line of its own */
+.m-tile-facts .m-date { font-size: 12px; }
+.m-tile-facts .m-date:not(.unreliable) { color: var(--muted); }
+.m-tile-facts .m-date small { display: block; font-size: inherit; }
 .m-tile.m-planned { border-style: dashed; border-color: var(--accent); }
 .m-badge {
   position: absolute; left: 6px; top: 6px; padding: 1px 8px; border-radius: 999px;

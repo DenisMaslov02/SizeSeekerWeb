@@ -33,7 +33,7 @@ from .media_index import (
     UnknownSourceError,
     clean_path,
 )
-from .media_names import media_kind, natural_key, sort_entries
+from .media_names import date_unreliable, media_kind, natural_key, sort_entries
 from .media_sources import FILE_ATTRIBUTE_HIDDEN, SKIPPED_DRIVE_TYPES, drive_type, is_system_dir
 from .scanner import normalize_path
 from .system import PathError, check_path, volume_label
@@ -317,8 +317,11 @@ class TargetBrowser:
             "folders": folders,
         }
         if files:
-            entries = sort_entries(found, "auto")["entries"]
-            shown = [{k: e[k] for k in ("name", "size", "mtime", "kind")} for e in entries[:MAX_FILES]]
+            sorted_ = sort_entries(found, "auto")
+            entries = sorted_["entries"]
+            for entry, unreliable in zip(entries, date_unreliable(entries, sorted_["scheme"])):
+                entry["date_unreliable"] = unreliable
+            shown = [{k: e[k] for k in ("name", "size", "mtime", "kind", "date_unreliable")} for e in entries[:MAX_FILES]]
             stamps = {f["name"]: f["mtime_ns"] for f in found}
             tokens = self._issue([(os.path.join(path, f["name"]), f["size"], stamps[f["name"]]) for f in shown])
             self.previews.annotate_target(path, shown)

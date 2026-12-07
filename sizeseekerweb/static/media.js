@@ -2129,7 +2129,7 @@ function renderTarget() {
       file.duration != null ? el("span", { class: "m-dur" }, clock(file.duration)) : null),
     el("div", { class: "m-tile-body" },
       el("span", { class: "m-name", title: file.name }, file.name),
-      el("div", { class: "m-tile-row" }, el("span", { class: "m-size" }, formatSize(file.size)), el("span", { class: "m-size" }, formatTime(file.mtime)))),
+      el("div", { class: "m-tile-row m-tile-facts" }, el("span", { class: "m-size" }, formatSize(file.size)), dateCell(file))),
   ));
   const tiles = [...plannedTiles, ...fileTiles];
   keepFocus(d.gallery, () => fill(

@@ -325,6 +325,21 @@ def test_browse_limits_the_number_of_files(client, targets, monkeypatch):
     assert [f["name"] for f in data["files"]] == ["a.jpg"] and data["media"] == 2 and data["truncated"] is True
 
 
+def test_browse_marks_unreliable_dates(client, targets, monkeypatch):
+    folder = targets / "Urlaub 2"
+    april = 1_775_000_000  # 2026
+    for name, mtime in (("GX010989.MP4", april), ("GX010990.MP4", april + 600), ("GX020990.MP4", 1_452_000_000),  # 2016
+                        ("GX010991.MP4", april - 86400), ("photo.jpg", 1_452_000_000)):
+        put(folder / name, b"x")
+        os.utime(folder / name, (mtime, mtime))
+    marks = [(f["name"], f["date_unreliable"]) for f in browse(client, folder)["files"]]
+    # 2016 is too early for such a GoPro name, 0991 is older than 0990; other names may be that old
+    assert marks == [("GX010989.MP4", False), ("GX010990.MP4", False), ("GX020990.MP4", True), ("GX010991.MP4", True),
+                     ("photo.jpg", False)]
+    monkeypatch.setattr(media_plan, "MAX_FILES", 4)
+    assert [(f["name"], f["date_unreliable"]) for f in browse(client, folder)["files"]] == marks[:4]
+
+
 # ---------------------------------------------------------------- tiles of target files
 def tile(client, token):
     return client.get("/api/media/browse/thumb", params={"token": token})
