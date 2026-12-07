@@ -622,10 +622,13 @@ function updatePreviewBox(p) {
   let note = "";
   // also a run that stopped early while this page was not open
   if (run && (shell.runNote || (run.source === state.sourceId && run.state !== "done"))) {
-    if (run.state === "done") note = t("mPreviewsDone", { name: name(run.source), done: formatNumber(run.done), total: formatNumber(run.total) });
+    if (run.state === "done") {
+      note = t("mPreviewsDone", { name: name(run.source), done: formatNumber(run.done), total: formatNumber(run.total) });
+      if (run.no_preview > 0) note += ` ${t("mPreviewsNone", { count: formatNumber(run.no_preview) })}`;
+    }
     if (run.state === "cancelled") note = t("mPreviewsCancelled", { done: formatNumber(run.done), total: formatNumber(run.total) });
     if (run.state === "error") {
-      const message = runError(run.error).replace(/\.$/, ""); // a full stop follows in the text
+      const message = runError(run.error).replace(/[^.!?]$/, "$&."); // another sentence follows
       note = t("mPreviewsFailed", { done: formatNumber(run.done), total: formatNumber(run.total), message });
     }
   }
