@@ -680,16 +680,16 @@ function updateIndexBox() {
 
 /** The tiles that are still missing, e.g. after "Abbrechen"; those that are there are not made again. */
 async function resumePreviews() {
-  const source = state.sourceId;
-  const button = shell.status.prevResume;
-  button.disabled = true;
+  const me = shell;
+  if (me.resuming) return; // not disabled meanwhile: the button would lose the focus
+  me.resuming = true;
   try {
-    await api("POST", "/api/media/previews", { source });
-    shell.runBusy = true; // a few tiles may be done before the first poll
+    await api("POST", "/api/media/previews", { source: state.sourceId });
+    me.runBusy = true; // a few tiles may be done before the first poll
   } catch (err) {
     showToast(errorText(err), true);
   }
-  button.disabled = false;
+  me.resuming = false;
   kickPoll();
 }
 
