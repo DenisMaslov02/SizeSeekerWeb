@@ -165,7 +165,7 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     def folder(
         source: str = Query(..., max_length=64),
         path: str = Query("", max_length=4096),
-        sort: str = Query("auto", pattern="^(auto|name|date|size)$"),
+        sort: str = Query("auto", pattern="^(auto|name|oldest|newest|size)$"),
     ):
         try:
             data = media.folder(source, path, sort)

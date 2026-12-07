@@ -269,7 +269,8 @@ function buildShell() {
   const sortSelect = el(
     "select",
     { class: "input", id: "m-sort" },
-    [["auto", "mSortAuto"], ["name", "mSortName"], ["date", "mSortDate"], ["size", "mSortSize"]].map(([value, key]) => el("option", { value }, t(key))),
+    [["auto", "mSortAuto"], ["name", "mSortName"], ["oldest", "mSortOldest"], ["newest", "mSortNewest"], ["size", "mSortSize"]]
+      .map(([value, key]) => el("option", { value }, t(key))),
   );
   sortSelect.addEventListener("change", () => {
     state.sort = sortSelect.value;

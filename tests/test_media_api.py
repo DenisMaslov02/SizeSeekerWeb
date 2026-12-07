@@ -1,3 +1,4 @@
+import os
 import threading
 
 import pytest
@@ -175,6 +176,23 @@ def test_folder_api(client, media_tree):
     assert by_name.json()["chapters_split"] is True and by_name.json()["sort"] == "name"
     root = client.get("/api/media/folder", params={"source": source_id}).json()
     assert root["path"] == "" and [f["name"] for f in root["folders"]] == ["DCIM"]
+
+
+def test_folder_api_sorts_by_date_both_ways(client, media_tree):
+    folder = media_tree / "DCIM" / "100GOPRO"
+    for day, name in enumerate(("GX010142.MP4", "GX010141.MP4", "GX020141.MP4"), 1):
+        os.utime(folder / name, (1_750_000_000 + day * 86400,) * 2)
+    source_id = add_and_index(client, media_tree)
+
+    def listed(sort):
+        params = {"source": source_id, "path": "DCIM/100GOPRO", "sort": sort}
+        data = client.get("/api/media/folder", params=params).json()
+        assert data["sort"] == data["order"] == sort
+        return [f["name"] for f in data["files"]]
+
+    assert listed("oldest") == ["GX010142.MP4", "GX010141.MP4", "GX020141.MP4"]
+    assert listed("newest") == ["GX020141.MP4", "GX010141.MP4", "GX010142.MP4"]
+    assert client.get("/api/media/folder", params={"source": source_id, "sort": "date"}).status_code == 422
 
 
 def test_folder_api_errors(client, media_tree):

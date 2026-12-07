@@ -32,7 +32,7 @@ MEDIA_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".heic", ".heif", "
 MEDIA_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".3gp", ".mkv", ".avi", ".webm"})
 SIDECAR_EXTENSIONS = frozenset({".thm", ".lrv"})
 
-SORT_MODES = ("auto", "name", "date", "size")
+SORT_MODES = ("auto", "name", "oldest", "newest", "size")
 MIN_RELIABLE_YEAR = 2005
 FUTURE_TOLERANCE = 24 * 3600  # time zones, slightly fast camera clocks
 ORDER_TOLERANCE = 60  # seconds a later recording may look older (FAT: 2 s steps)
@@ -182,13 +182,14 @@ def sort_entries(entries, mode: str = "auto") -> dict:
         {"entries": [...],          # copies with scheme/recording/chapter/taken/group/part/parts
          "scheme": "gopro" | ...,   # detected for the folder (None if none)
          "mode": "auto" | ...,      # the requested mode
-         "order": "gopro" | "samsung" | "name" | "date" | "size",  # what was used
+         "order": "gopro" | "samsung" | "name" | "oldest" | "newest" | "size",  # what was used
          "chapters_split": bool,    # chapters of one GoPro recording no longer adjacent
          "groups": [...]}           # GoPro recordings: key, recording, parts, size, names
 
     Modes: auto (GoPro: recording, then chapter; Samsung: capture time; else
-    name), name (natural, case-insensitive), date (oldest first), size
-    (largest first). Ties are broken by name.
+    name), name (natural, case-insensitive), oldest and newest (first, by file
+    date; files without a date come last in both), size (largest first). Ties
+    are broken by name.
     """
     if mode not in SORT_MODES:
         raise ValueError(f"unknown sort mode: {mode}")
@@ -208,10 +209,12 @@ def sort_entries(entries, mode: str = "auto") -> dict:
             if e["taken"] is not None:
                 return (0, e["taken"], natural_key(e["name"]))
             return (1, "", natural_key(e["name"]))
-    elif order == "date":
+    elif order in ("oldest", "newest"):
+        sign = 1 if order == "oldest" else -1
+
         def key(e):
             mtime = e.get("mtime")
-            return (mtime is None, mtime or 0, natural_key(e["name"]))
+            return (mtime is None, sign * (mtime or 0), natural_key(e["name"]))
     elif order == "size":
         def key(e):
             return (-(e.get("size") or 0), natural_key(e["name"]))
@@ -226,7 +229,7 @@ def sort_entries(entries, mode: str = "auto") -> dict:
         "scheme": scheme,
         "mode": mode,
         "order": order,
-        "chapters_split": _chapters_split(items, groups),
+        "chapters_split": _chapters_split(items, groups, backwards=order == "newest"),
         "groups": list(groups.values()),
     }
 
@@ -269,8 +272,11 @@ def _groups(items: list[dict]) -> dict[str, dict]:
     return groups
 
 
-def _chapters_split(items: list[dict], groups: dict[str, dict]) -> bool:
-    """True if a recording with several chapters is not shown as one run in chapter order."""
+def _chapters_split(items: list[dict], groups: dict[str, dict], backwards: bool = False) -> bool:
+    """True if a recording with several chapters is not shown as one run in chapter order.
+
+    ``backwards``: the reverse order is fine, too (newest first: the last chapter leads).
+    """
     position = {id(e): i for i, e in enumerate(items)}
     by_group: dict[str, list[dict]] = {}
     for e in items:
@@ -280,7 +286,9 @@ def _chapters_split(items: list[dict], groups: dict[str, dict]) -> bool:
         places = [position[id(e)] for e in chapters]  # already in list order
         if places[-1] - places[0] != len(places) - 1:
             return True
-        if [e["part"] for e in chapters] != list(range(1, len(chapters) + 1)):
+        parts = [e["part"] for e in chapters]
+        in_order = sorted(parts)
+        if parts != in_order and not (backwards and parts == in_order[::-1]):
             return True
     return False
 

@@ -237,9 +237,37 @@ def test_size_sort_largest_first_and_warns():
 
 
 def test_date_sort_keeps_chapters_together_when_dates_agree():
-    result = sort_entries(GOPRO_FOLDER, "date")
-    assert names(result) == ["GX010141.MP4", "GX020141.MP4", "GX030141.MP4", "GX010142.MP4"]
-    assert result["chapters_split"] is False
+    oldest = sort_entries(GOPRO_FOLDER, "oldest")
+    assert names(oldest) == ["GX010141.MP4", "GX020141.MP4", "GX030141.MP4", "GX010142.MP4"]
+    assert oldest["order"] == "oldest" and oldest["chapters_split"] is False
+    # newest first: the last chapter leads, but the recording stays one run
+    newest = sort_entries(GOPRO_FOLDER, "newest")
+    assert names(newest) == ["GX010142.MP4", "GX030141.MP4", "GX020141.MP4", "GX010141.MP4"]
+    assert newest["order"] == "newest" and newest["chapters_split"] is False
+
+
+def test_date_sort_warns_when_chapters_split():
+    # 0142 was started between the chapters of 0141 (a second camera, a changed clock)
+    folder = [entry("GX010141.MP4", mtime=100.0), entry("GX010142.MP4", mtime=200.0), entry("GX020141.MP4", mtime=300.0)]
+    assert sort_entries(folder, "oldest")["chapters_split"] is True
+    assert sort_entries(folder, "newest")["chapters_split"] is True
+    # together, but the dates run against the chapters or mix them up
+    against = [entry("GX010141.MP4", mtime=300.0), entry("GX020141.MP4", mtime=200.0)]
+    assert sort_entries(against, "oldest")["chapters_split"] is True
+    mixed = [entry("GX010141.MP4", mtime=200.0), entry("GX020141.MP4", mtime=100.0), entry("GX030141.MP4", mtime=300.0)]
+    assert sort_entries(mixed, "newest")["chapters_split"] is True
+
+
+def test_date_sort_does_not_warn_when_all_chapters_have_the_same_date():
+    folder = [entry("GX020141.MP4", mtime=100.0), entry("GX010141.MP4", mtime=100.0)]
+    for mode in ("oldest", "newest"):
+        result = sort_entries(folder, mode)
+        assert names(result) == ["GX010141.MP4", "GX020141.MP4"] and result["chapters_split"] is False
+
+
+def test_other_sorts_still_warn_when_chapters_run_backwards():
+    folder = [entry("GX010141.MP4", 100), entry("GX020141.MP4", 200)]
+    assert sort_entries(folder, "size")["chapters_split"] is True
 
 
 def test_single_chapter_recordings_never_warn():
@@ -271,17 +299,20 @@ def test_iphone_folder_auto_sorts_by_name():
     assert names(result) == ["IMG_0001.JPG", "IMG_0002.HEIC", "IMG_0010.JPG"]
 
 
-def test_date_sort_puts_missing_dates_last():
-    folder = [entry("a.jpg", mtime=None), entry("b.jpg", mtime=5.0), entry("c.jpg", mtime=1.0)]
-    assert names(sort_entries(folder, "date")) == ["c.jpg", "b.jpg", "a.jpg"]
+def test_date_sort_puts_missing_dates_last_and_breaks_ties_by_name():
+    folder = [entry("a10.jpg", mtime=None), entry("a2.jpg", mtime=None), entry("b10.jpg", mtime=5.0),
+              entry("b2.jpg", mtime=5.0), entry("c.jpg", mtime=1.0), entry("d.jpg", mtime=-5.0)]
+    assert names(sort_entries(folder, "oldest")) == ["d.jpg", "c.jpg", "b2.jpg", "b10.jpg", "a2.jpg", "a10.jpg"]
+    assert names(sort_entries(folder, "newest")) == ["b2.jpg", "b10.jpg", "c.jpg", "d.jpg", "a2.jpg", "a10.jpg"]
 
 
 def test_sort_does_not_change_the_input_and_rejects_unknown_modes():
     folder = [entry("b.jpg"), entry("a.jpg")]
     sort_entries(folder, "name")
     assert folder == [entry("b.jpg"), entry("a.jpg")]
-    with pytest.raises(ValueError):
-        sort_entries(folder, "evil")
+    for mode in ("evil", "date"):  # "date" was replaced by oldest and newest
+        with pytest.raises(ValueError):
+            sort_entries(folder, mode)
 
 
 def test_natural_key():
