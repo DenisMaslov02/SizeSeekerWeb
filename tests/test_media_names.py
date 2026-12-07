@@ -1,3 +1,4 @@
+import itertools
 from datetime import datetime
 
 import pytest
@@ -240,22 +241,44 @@ def test_date_sort_keeps_chapters_together_when_dates_agree():
     oldest = sort_entries(GOPRO_FOLDER, "oldest")
     assert names(oldest) == ["GX010141.MP4", "GX020141.MP4", "GX030141.MP4", "GX010142.MP4"]
     assert oldest["order"] == "oldest" and oldest["chapters_split"] is False
-    # newest first: the last chapter leads, but the recording stays one run
+    # newest first: the recordings, not the chapters of one
     newest = sort_entries(GOPRO_FOLDER, "newest")
-    assert names(newest) == ["GX010142.MP4", "GX030141.MP4", "GX020141.MP4", "GX010141.MP4"]
+    assert names(newest) == ["GX010142.MP4", "GX010141.MP4", "GX020141.MP4", "GX030141.MP4"]
     assert newest["order"] == "newest" and newest["chapters_split"] is False
 
 
-def test_date_sort_warns_when_chapters_split():
+def test_oldest_first_warns_when_chapters_split():
     # 0142 was started between the chapters of 0141 (a second camera, a changed clock)
     folder = [entry("GX010141.MP4", mtime=100.0), entry("GX010142.MP4", mtime=200.0), entry("GX020141.MP4", mtime=300.0)]
     assert sort_entries(folder, "oldest")["chapters_split"] is True
-    assert sort_entries(folder, "newest")["chapters_split"] is True
-    # together, but the dates run against the chapters or mix them up
+    # together, but the dates run against the chapters
     against = [entry("GX010141.MP4", mtime=300.0), entry("GX020141.MP4", mtime=200.0)]
     assert sort_entries(against, "oldest")["chapters_split"] is True
-    mixed = [entry("GX010141.MP4", mtime=200.0), entry("GX020141.MP4", mtime=100.0), entry("GX030141.MP4", mtime=300.0)]
-    assert sort_entries(mixed, "newest")["chapters_split"] is True
+
+
+@pytest.mark.parametrize("dates", list(itertools.product((None, 100.0, 200.0, 300.0), repeat=3)))
+def test_newest_first_never_splits_or_turns_a_recording(dates):
+    chapters = ["GX010141.MP4", "GX020141.MP4", "GX030141.MP4"]
+    others = [entry("GX010142.MP4", mtime=200.0), entry("GX011141.MP4", mtime=100.0), entry("A.jpg", mtime=300.0),
+              entry("GX020141.jpg", mtime=200.0), entry("a.jpg"), entry("z.jpg", mtime=150.0), entry("z.mp4")]
+    folder = others[:3] + [entry(n, mtime=d) for n, d in zip(reversed(chapters), dates)] + others[3:]
+    result = sort_entries(folder, "newest")
+    shown = names(result)
+    at = shown.index(chapters[0])
+    assert shown[at:at + 3] == chapters and result["chapters_split"] is False
+    # the recording stands where its latest known date belongs
+    latest = max((d for d in dates if d is not None), default=None)
+    units = [latest if e["name"] == chapters[0] else e["mtime"]
+             for e in result["entries"] if e["name"] not in chapters[1:]]
+    assert units == sorted((d for d in units if d is not None), reverse=True) + [None] * units.count(None)
+
+
+def test_newest_first_with_dates_of_a_real_folder():
+    folder = [entry("GX011040.MP4", mtime=ts(2026, 3, 22, 12, 54)), entry("GX011041.MP4", mtime=ts(2026, 3, 22, 13, 42)),
+              entry("GX011042.MP4", mtime=ts(2026, 3, 22, 14, 2)), entry("GX021040.MP4", mtime=ts(2026, 3, 22, 13, 3)),
+              entry("GX021041.MP4", mtime=ts(2026, 3, 22, 13, 51)), entry("GX031040.MP4", mtime=ts(2026, 3, 22, 13, 12))]
+    assert names(sort_entries(folder, "newest")) == [
+        "GX011042.MP4", "GX011041.MP4", "GX021041.MP4", "GX011040.MP4", "GX021040.MP4", "GX031040.MP4"]
 
 
 def test_date_sort_does_not_warn_when_all_chapters_have_the_same_date():

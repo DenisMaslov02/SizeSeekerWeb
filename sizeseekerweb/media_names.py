@@ -189,7 +189,8 @@ def sort_entries(entries, mode: str = "auto") -> dict:
     Modes: auto (GoPro: recording, then chapter; Samsung: capture time; else
     name), name (natural, case-insensitive), oldest and newest (first, by file
     date; files without a date come last in both), size (largest first). Ties
-    are broken by name.
+    are broken by name. Newest takes a GoPro recording as one: it stands where its
+    latest chapter belongs, with its chapters in their order.
     """
     if mode not in SORT_MODES:
         raise ValueError(f"unknown sort mode: {mode}")
@@ -209,12 +210,21 @@ def sort_entries(entries, mode: str = "auto") -> dict:
             if e["taken"] is not None:
                 return (0, e["taken"], natural_key(e["name"]))
             return (1, "", natural_key(e["name"]))
-    elif order in ("oldest", "newest"):
-        sign = 1 if order == "oldest" else -1
-
+    elif order == "oldest":
         def key(e):
             mtime = e.get("mtime")
-            return (mtime is None, sign * (mtime or 0), natural_key(e["name"]))
+            return (mtime is None, mtime or 0, natural_key(e["name"]))
+    elif order == "newest":
+        recordings: dict[str, tuple] = {}  # group -> what all its chapters are sorted by
+        for group, chapters in _by_group(items).items():
+            dates = [e["mtime"] for e in chapters if e.get("mtime") is not None]
+            recordings[group] = (not dates, -max(dates, default=0), natural_key(chapters[0]["name"]), group)
+
+        def key(e):
+            if e["group"]:
+                return (*recordings[e["group"]], e["chapter"], natural_key(e["name"]))
+            mtime = e.get("mtime")
+            return (mtime is None, -(mtime or 0), natural_key(e["name"]), "", 0, [])
     elif order == "size":
         def key(e):
             return (-(e.get("size") or 0), natural_key(e["name"]))
@@ -229,7 +239,7 @@ def sort_entries(entries, mode: str = "auto") -> dict:
         "scheme": scheme,
         "mode": mode,
         "order": order,
-        "chapters_split": _chapters_split(items, groups, backwards=order == "newest"),
+        "chapters_split": _chapters_split(items, groups),
         "groups": list(groups.values()),
     }
 
@@ -251,15 +261,20 @@ def _annotate(entry: dict) -> dict:
     return item
 
 
-def _groups(items: list[dict]) -> dict[str, dict]:
-    """GoPro recordings (videos only); sets part/parts on the entries."""
+def _by_group(items: list[dict]) -> dict[str, list[dict]]:
+    """The videos of every GoPro recording in chapter order."""
     members: dict[str, list[dict]] = {}
     for e in items:
         if e["group"]:
             members.setdefault(e["group"], []).append(e)
+    return {key: sorted(chapters, key=lambda e: (e["chapter"], natural_key(e["name"])))
+            for key, chapters in members.items()}
+
+
+def _groups(items: list[dict]) -> dict[str, dict]:
+    """GoPro recordings (videos only); sets part/parts on the entries."""
     groups = {}
-    for key, chapters in members.items():
-        ordered = sorted(chapters, key=lambda e: (e["chapter"], natural_key(e["name"])))
+    for key, ordered in _by_group(items).items():
         for n, e in enumerate(ordered, 1):
             e["part"], e["parts"] = n, len(ordered)
         groups[key] = {
@@ -272,11 +287,8 @@ def _groups(items: list[dict]) -> dict[str, dict]:
     return groups
 
 
-def _chapters_split(items: list[dict], groups: dict[str, dict], backwards: bool = False) -> bool:
-    """True if a recording with several chapters is not shown as one run in chapter order.
-
-    ``backwards``: the reverse order is fine, too (newest first: the last chapter leads).
-    """
+def _chapters_split(items: list[dict], groups: dict[str, dict]) -> bool:
+    """True if a recording with several chapters is not shown as one run in chapter order."""
     position = {id(e): i for i, e in enumerate(items)}
     by_group: dict[str, list[dict]] = {}
     for e in items:
@@ -287,8 +299,7 @@ def _chapters_split(items: list[dict], groups: dict[str, dict], backwards: bool 
         if places[-1] - places[0] != len(places) - 1:
             return True
         parts = [e["part"] for e in chapters]
-        in_order = sorted(parts)
-        if parts != in_order and not (backwards and parts == in_order[::-1]):
+        if parts != sorted(parts):
             return True
     return False
 

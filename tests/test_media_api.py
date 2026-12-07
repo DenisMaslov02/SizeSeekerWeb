@@ -191,7 +191,7 @@ def test_folder_api_sorts_by_date_both_ways(client, media_tree):
         return [f["name"] for f in data["files"]]
 
     assert listed("oldest") == ["GX010142.MP4", "GX010141.MP4", "GX020141.MP4"]
-    assert listed("newest") == ["GX020141.MP4", "GX010141.MP4", "GX010142.MP4"]
+    assert listed("newest") == ["GX010141.MP4", "GX020141.MP4", "GX010142.MP4"]  # chapters stay in order
     assert client.get("/api/media/folder", params={"source": source_id, "sort": "date"}).status_code == 422
 
 
