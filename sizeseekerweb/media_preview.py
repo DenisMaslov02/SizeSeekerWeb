@@ -36,6 +36,7 @@ import uuid
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image, ImageOps
 
@@ -60,6 +61,7 @@ SPACE_RESERVE = 512 * 1024 * 1024        # left free on the data drive after a t
 DEVICE_WAIT = 0.5      # on-demand requests wait this long for the phone, then answer "busy"
 SOURCES_TTL = 5.0      # seconds the list of connected sources is reused
 SIZE_TTL = 5.0         # seconds the cache size is reused
+LOOKUP_MISSES = 50     # see PreviewCache.lookup
 WATCH_INTERVAL = 20.0  # seconds between two looks for plugged in sources (opens the phone for a moment)
 UNPLUGGED_AFTER = 2    # looks in a row without a source: one can fail while the phone is busy
 SOURCE_GONE = "source_disconnected"  # error codes of a run or job, translated by the UI
@@ -316,6 +318,21 @@ class PreviewCache:
             return {name[:-4] for name in os.listdir(self.folder) if name.endswith(".jpg")}
         except OSError:
             return set()
+
+    def lookup(self) -> Callable[[str], bool]:
+        """:meth:`has` for many keys in a row: after some misses the folder is read in one go."""
+        misses, keys = 0, None
+
+        def has(key: str) -> bool:
+            nonlocal misses, keys
+            if keys is None and misses >= LOOKUP_MISSES:
+                keys = self.keys()
+            if key in keys if keys is not None else self.has(key):
+                return True
+            misses += 1
+            return False
+
+        return has
 
     def get(self, key: str) -> bytes | None:
         try:
@@ -1132,6 +1149,27 @@ class PreviewManager:
             raise NoPreviewError("not made")
         return key, data
 
+    def folder_cover(self, source_id: str, folder: str) -> tuple[str, bytes]:
+        """(cache key, JPEG) of any tile from ``folder`` or below that is in the cache.
+
+        Only ever reads the index and the cache: no preview is made, neither the source
+        nor a device is asked for anything. NotCachedError if there is none.
+        """
+        has = self.cache.lookup()
+        found = []
+
+        def wanted(path: str, size: int, mtime: float | None) -> bool:
+            key = cache_key(source_id, path, size, mtime, "thumb")
+            data = self.cache.get(key) if has(key) else None  # may be gone by now
+            if data is not None:
+                found.append((key, data))
+            return data is not None
+
+        self.media.first_file(source_id, folder, wanted)
+        if not found:
+            raise NotCachedError("not_cached")
+        return found[0]
+
     def view(self, source_id: str, path: str) -> tuple[str, bytes]:
         """(cache key, JPEG) of an image scaled to at most VIEW_SIZE pixels."""
         item = self._item(source_id, path)
@@ -1280,6 +1318,26 @@ class PreviewManager:
         if data is None:
             raise NoPreviewError(self.cache.failure(key) or "not made")
         return key, data
+
+    def target_cover_keys(self, root: str) -> Callable[[str, os.stat_result], list[str]]:
+        """``keys(path, st)``: where the cache may have a tile of a file below the local folder ``root``.
+
+        Either from looking into its folder as a target, or from an indexed source it belongs to.
+        """
+        def inside(path: str, top: str) -> bool:
+            path, top = os.path.normcase(path), os.path.normcase(top).rstrip(os.sep)
+            return path == top or path.startswith(top + os.sep)
+
+        sources = [(source_id, len(top.rstrip(os.sep)) + 1) for source_id, top in self.media.local_index_roots()
+                   if inside(root, top)]
+
+        def keys(path: str, st: os.stat_result) -> list[str]:
+            folder, name = os.path.split(path)
+            places = [(self._target_source(folder).id, name)]
+            places += [(source_id, path[start:].replace(os.sep, "/")) for source_id, start in sources]
+            return [cache_key(source_id, rel, st.st_size, st.st_mtime, "thumb") for source_id, rel in places]
+
+        return keys
 
     def annotate_target(self, folder: str, files: list[dict]) -> None:
         """:meth:`annotate` for the files of a target folder."""

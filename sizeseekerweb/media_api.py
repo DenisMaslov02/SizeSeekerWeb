@@ -4,7 +4,7 @@ Folder contents come from the media index only; no request parameter ever
 reaches the file system or a device, except folder paths that are checked like
 every other path: the one of ``POST /api/media/sources`` and the target folders
 of ``PUT /api/media/plan`` are only remembered, the one of
-``GET /api/media/browse`` is only listed. Preview endpoints resolve ``source`` +
+``GET /api/media/browse`` (and ``/browse/summary``) is only listed. Preview endpoints resolve ``source`` +
 ``path`` through the index as well: a file that is not indexed is a 404, a path
 that is not plainly relative a 400. Files in target folders are not indexed;
 their tiles are served for tokens issued by ``browse``, never for a path.
@@ -94,7 +94,7 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
         except NoPreviewError as exc:
             raise error(404, "no_preview", f"No preview for this file ({exc.reason})") from None
         except NotCachedError:
-            raise error(404, "not_cached", "Not in the preview cache and the source is not connected") from None
+            raise error(404, "not_cached", "Not in the preview cache") from None
         except IndexOutdatedError:
             raise error(409, "index_outdated", "The file changed since indexing - re-index the source") from None
         except DeviceBusyError:
@@ -185,6 +185,11 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     def thumb(request: Request, source: str = SOURCE, path: str = FILE_PATH):
         return jpeg(request, *call(lambda: previews.thumb(source, path)))
 
+    @router.get("/cover")
+    def cover(request: Request, source: str = SOURCE, path: str = FILE_PATH):
+        """A picture for a folder: any tile of it the cache has already. Never makes one."""
+        return jpeg(request, *call(lambda: previews.folder_cover(source, path)))
+
     @router.get("/view")
     def view(request: Request, source: str = SOURCE, path: str = FILE_PATH):
         return jpeg(request, *call(lambda: previews.view(source, path)))
@@ -256,6 +261,10 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     @router.get("/browse")
     def browse(path: str = Query(..., max_length=4096), files: bool = True):
         return call(lambda: browser.browse(path, checked_dir, files))
+
+    @router.get("/browse/summary")
+    def browse_summary(path: str = Query(..., max_length=4096)):
+        return call(lambda: browser.summary(path, checked_dir))
 
     @router.get("/browse/thumb")
     def browse_thumb(request: Request, token: str = Query(..., max_length=64)):

@@ -499,6 +499,45 @@ class MediaIndexManager:
             raise FolderNotFoundError(path)
         return dict(zip(self._FILE_COLUMNS, rows[0]), path=path)
 
+    def first_file(self, source_id: str, folder: str, wanted: Callable[[str, int, float | None], bool]) -> None:
+        """Calls ``wanted(path, size, mtime)`` for the media below ``folder`` until it returns True.
+
+        The folder's own files come first. Reads the index and nothing else: unlike the other
+        methods it does not even ask which sources are there. FolderNotFoundError if the folder
+        (or the source) is not indexed.
+        """
+        folder = clean_path(folder)
+        index_file = self._index_file(source_id)
+        if not index_file.exists():
+            raise FolderNotFoundError(folder)
+        with self._read_lock:
+            db = _open_read_only(index_file)
+            try:
+                row = db.execute("SELECT id FROM folders WHERE path = ?", (folder,)).fetchone()
+                if row is None:
+                    raise FolderNotFoundError(folder)
+                # rows are fetched one by one, in the order of two database indexes: nothing to sort
+                below = (folder + "/", folder + "0") if folder else ("", "\U0010ffff")  # "0" follows "/"
+                for sql, args in (
+                    ("SELECT ?, name, size, mtime FROM files WHERE folder = ? ORDER BY id", (folder, row[0])),
+                    ("SELECT d.path, f.name, f.size, f.mtime FROM folders d CROSS JOIN files f ON f.folder = d.id"
+                     " WHERE d.path > ? AND d.path < ? ORDER BY d.path, f.id", below),
+                ):
+                    for path, name, size, mtime in db.execute(sql, args):
+                        if wanted(f"{path}/{name}" if path else name, size, mtime):
+                            return
+            finally:
+                db.close()
+
+    def local_index_roots(self) -> list[tuple[str, str]]:
+        """(source id, absolute path) of the indexed drives and folders, as they were when indexed."""
+        roots = []
+        for source_id in self.indexed_ids():
+            info = self._stored_info(source_id)
+            if info is not None and info["source"].get("type") == "local" and info["source"].get("path"):
+                roots.append((source_id, info["source"]["path"]))
+        return roots
+
     def media_files(self, source_id: str) -> list[dict]:
         """All indexed media files of a source in folder order (as walked), then by name."""
         rows = self._query(

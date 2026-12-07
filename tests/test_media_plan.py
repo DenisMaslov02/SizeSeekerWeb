@@ -453,7 +453,7 @@ def test_there_is_no_way_to_execute_a_plan(client):
                if path.startswith(("/api/media/plan", "/api/media/browse"))}
     assert methods == {
         ("GET", "/api/media/plan"), ("PUT", "/api/media/plan"), ("GET", "/api/media/browse"),
-        ("GET", "/api/media/browse/thumb")}
+        ("GET", "/api/media/browse/summary"), ("GET", "/api/media/browse/thumb")}
 
 
 def test_removed_source_keeps_its_plan_entries(client, gallery):

@@ -41,6 +41,7 @@ ENDPOINTS = {
     "reveal": lambda c, p: c.post("/api/reveal", json={"path": p}, headers=WRITE_HEADERS),
     "add source": lambda c, p: c.post("/api/media/sources", json={"path": p}, headers=WRITE_HEADERS),
     "browse": lambda c, p: c.get("/api/media/browse", params={"path": p}),
+    "summary": lambda c, p: c.get("/api/media/browse/summary", params={"path": p}),
     "plan": lambda c, p: c.put("/api/media/plan", headers=WRITE_HEADERS, json={"entries": [{
         "source": "vol-deadbeef", "path": "a.jpg", "name": "a.jpg", "size": 1, "kind": "image",
         "source_name": "Card", "target": p}]}),

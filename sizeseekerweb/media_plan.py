@@ -21,7 +21,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +34,7 @@ from .media_index import (
     clean_path,
 )
 from .media_names import date_unreliable, media_kind, natural_key, sort_entries
+from .media_preview import NotCachedError
 from .media_sources import FILE_ATTRIBUTE_HIDDEN, SKIPPED_DRIVE_TYPES, drive_type, is_system_dir
 from .scanner import normalize_path
 from .system import PathError, check_path, volume_label
@@ -49,6 +50,8 @@ MAX_SIZE = 2**53 - 1           # largest integer JavaScript keeps exact
 TOKEN_TTL = 30 * 60            # seconds a preview token is valid
 MAX_TOKENS = 20_000            # all tokens together, the oldest go first
 MAX_FILES = 5_000              # media files listed per target folder
+SUMMARY_SECONDS = 1.5          # a summary counts no longer than this ...
+SUMMARY_ENTRIES = 20_000       # ... and no more files and folders than this
 
 REQUIRED = {"source", "path", "name", "size", "kind", "source_name"}
 OPTIONAL = {"added_at", "target"}
@@ -246,6 +249,7 @@ class TargetFile:
     size: int
     mtime_ns: int
     expires: float
+    cover: str | None = None  # cache key: this tile from the cache or none, the file is not looked at
 
 
 class TargetBrowser:
@@ -258,13 +262,13 @@ class TargetBrowser:
         self._tokens: OrderedDict[str, TargetFile] = OrderedDict()  # oldest first = expires first
 
     # -- tokens
-    def _issue(self, found: list[tuple[str, int, int]]) -> list[str]:
+    def _issue(self, found: list[tuple[str, int, int]], cover: str | None = None) -> list[str]:
         expires = self._clock() + TOKEN_TTL
         tokens = []
         with self._lock:
             for path, size, mtime_ns in found:
                 token = secrets.token_urlsafe(24)
-                self._tokens[token] = TargetFile(path, size, mtime_ns, expires)
+                self._tokens[token] = TargetFile(path, size, mtime_ns, expires, cover)
                 tokens.append(token)
             self._drop_old()
         return tokens
@@ -284,6 +288,11 @@ class TargetBrowser:
             file = self._tokens.get(token)
         if file is None:
             raise PlanError("unknown_token", "Unknown or expired preview", 404)
+        if file.cover is not None:
+            data = self.previews.cache.get(file.cover)
+            if data is None:
+                raise NotCachedError("not_cached")
+            return file.cover, data
         try:
             st = os.stat(file.path, follow_symlinks=False)
         except OSError:
@@ -328,33 +337,86 @@ class TargetBrowser:
             for f, token in zip(shown, tokens):
                 f["token"] = token
             result.update(files=shown, media=len(found), bytes=sum(f["size"] for f in found),
-                          truncated=len(found) > len(shown))
+                          truncated=len(found) > len(shown), sort=sorted_["mode"], scheme=sorted_["scheme"])
         return result
 
+    def summary(self, path: str, checked_dir) -> dict:
+        """Media below ``path``, subfolders included: how many, how large, and a token for a picture.
+
+        Counted live, as :meth:`browse` would list them, but only within SUMMARY_SECONDS and
+        SUMMARY_ENTRIES: ``complete`` is False if there may be more (also because a subfolder
+        could not be read). The picture (``cover``) is one the cache has already, or None.
+        """
+        path = checked_dir(path)
+        check_local_drive(path)
+        deadline = self._clock() + SUMMARY_SECONDS
+        keys, has = self.previews.target_cover_keys(path), self.previews.cache.lookup()
+        media = size = seen = 0
+        complete, cover = True, None
+        waiting = deque([path])
+        while waiting:
+            folder = waiting.popleft()
+            try:
+                for entry, kind, st in self._entries(folder):
+                    seen += 1
+                    if seen > SUMMARY_ENTRIES or self._clock() > deadline:
+                        complete = False
+                        waiting.clear()
+                        break
+                    if entry is None:
+                        complete = False  # could not be read
+                    elif kind == "dir":
+                        waiting.append(entry.path)
+                    elif kind is not None:
+                        media += 1
+                        size += st.st_size
+                        if cover is None and (key := next(filter(has, keys(entry.path, st)), None)) is not None:
+                            [cover] = self._issue([(entry.path, st.st_size, st.st_mtime_ns)], cover=key)
+            except PlanError:
+                if folder == path:
+                    raise
+                complete = False
+        return {"path": path, "media": media, "bytes": size, "complete": complete, "cover": cover}
+
     @staticmethod
-    def _scan(path: str, files: bool) -> tuple[list[dict], list[dict]]:
-        folders, found = [], []
+    def _entries(path: str, files: bool = True):
+        """What target folders show of ``path``: (entry, kind, stat) with the kind "dir", "image", "video"
+        or None (any other file). Hidden and system entries and links are left out; (None, None, None)
+        stands for an entry that could not be read."""
         try:
             with os.scandir(path) as it:
                 for entry in it:
                     try:
                         if entry.is_symlink() or entry.is_junction() or not _encodable(entry.name):
                             continue
-                        attributes = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
-                        if attributes & FILE_ATTRIBUTE_HIDDEN:
+                        st = entry.stat(follow_symlinks=False)
+                        if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_HIDDEN:
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if not is_system_dir(entry):
-                                folders.append({"name": entry.name, "path": os.path.join(path, entry.name)})
-                        elif files and (kind := media_kind(entry.name)) is not None:
-                            # not entry.stat(): its values can lag behind for hard links
-                            st = os.stat(entry.path, follow_symlinks=False)
-                            found.append({"name": entry.name, "size": st.st_size, "mtime": st.st_mtime,
-                                          "mtime_ns": st.st_mtime_ns, "kind": kind})
+                            if is_system_dir(entry):
+                                continue
+                            kind = "dir"
+                        else:
+                            kind = media_kind(entry.name) if files else None
+                            if kind is not None:
+                                # not entry.stat(): its values can lag behind for hard links
+                                st = os.stat(entry.path, follow_symlinks=False)
+                        found = (entry, kind, st)
                     except OSError:
-                        continue
+                        found = (None, None, None)
+                    yield found
         except PermissionError:
             raise PlanError("access_denied", "Access denied", 403) from None
         except OSError:
             raise PlanError("read_error", "The folder could not be read", 500) from None
+
+    @classmethod
+    def _scan(cls, path: str, files: bool) -> tuple[list[dict], list[dict]]:
+        folders, found = [], []
+        for entry, kind, st in cls._entries(path, files):
+            if kind == "dir":
+                folders.append({"name": entry.name, "path": os.path.join(path, entry.name)})
+            elif kind is not None:
+                found.append({"name": entry.name, "size": st.st_size, "mtime": st.st_mtime,
+                              "mtime_ns": st.st_mtime_ns, "kind": kind})
         return folders, found
