@@ -51,6 +51,12 @@ def test_adding_a_source_says_that_nothing_is_created():
     assert '"aria-describedby": "m-add-hint"' in MEDIA_JS and 'id: "m-add-hint" }, t("mAddFolderHint")' in MEDIA_JS
 
 
+def test_the_order_is_only_explained_by_the_name_where_it_comes_from_it():
+    assert all(text.count(".") == 1 for text in texts("mDateUnreliableHint") + texts("mOrderFromName"))
+    assert 'const byName = data?.sort === "auto" && data.scheme;' in MEDIA_JS
+    assert MEDIA_JS.count('t("mOrderFromName")') == 1 and MEDIA_JS.count('t("mDateUnreliableHint")') == 2  # dateHint only
+
+
 def test_texts_of_folder_tiles():
     for key in ("mParentFolder", "mMediaCount", "mMediaCountOne", "mCounting", "mAtLeast", "mAtLeastHint", "crumbsHidden"):
         assert texts(key)

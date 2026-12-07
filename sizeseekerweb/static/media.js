@@ -999,6 +999,7 @@ function renderGallery(data) {
   const ctx = { data, source, offline: !source?.connected };
   keepFocus(shell.galleryBody, () => shell.galleryBody.replaceChildren(state.mode === "grid" ? gridView(ctx) : listView(ctx)));
   syncSelected();
+  syncDateHint();
 }
 
 // -- folders among the files
@@ -1270,13 +1271,19 @@ function tile(ctx, file) {
   return ref.li;
 }
 
-function dateCell(file) {
+/** Why a date is marked; ``data``: the listing the file is shown in. */
+function dateHint(data) {
+  const byName = data?.sort === "auto" && data.scheme;
+  return byName ? `${t("mDateUnreliableHint")} ${t("mOrderFromName")}` : t("mDateUnreliableHint");
+}
+
+function dateCell(file, data) {
   if (file.mtime == null) return el("span", { class: "m-date" }, "–");
   const text = formatTime(file.mtime);
   if (!file.date_unreliable) return el("span", { class: "m-date" }, text);
   return el(
     "span",
-    { class: "m-date unreliable", title: t("mDateUnreliableHint") },
+    { class: "m-date unreliable", title: dateHint(data) },
     `⚠ ${text}`,
     el("small", {}, ` (${t("mDateUnreliable")})`),
   );
@@ -1301,7 +1308,7 @@ function listView(ctx) {
       el("td", { class: "m-cell-name" }, nameButton, file.kind === "video" ? el("small", { class: "m-list-dur" }, ref.dur) : null),
       el("td", { class: "m-cell-group" }, recordingText(file).split(" · ").map((part) => el("span", {}, part))),
       el("td", { class: "num" }, formatSize(file.size)),
-      el("td", {}, dateCell(file)),
+      el("td", {}, dateCell(file, ctx.data)),
       el("td", { class: "m-cell-add" }, ref.add),
     );
     syncTile(ref);
@@ -1449,7 +1456,7 @@ function renderDetails() {
   const rows = [
     [t("size"), formatSize(file.size)],
     file.kind === "video" ? [t("mInfoDuration"), el("span", { "data-info": "duration" }, file.duration != null ? clock(file.duration) : "–")] : null,
-    [t("mColDate"), dateCell(file)],
+    [t("mColDate"), dateCell(file, state.folder)],
     file.taken ? [t("mInfoTaken"), formatTime(Date.parse(file.taken) / 1000)] : null,
     file.group ? [t("mColGroup"), recordingText(file)] : null,
     [t("mInfoPlace"), `${source?.name ?? entry.source} › ${sel.folderPath || "/"}`],
@@ -1476,12 +1483,20 @@ function renderDetails() {
     el("div", { class: "m-col-head" }, el("h2", { id: "m-details-title", tabindex: "-1", title: entry.name }, entry.name), closeButton),
     media,
     el("dl", { class: "m-info" }, rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
-    file.date_unreliable ? el("p", { class: "warning m-note", role: "note" }, t("mDateUnreliableHint")) : null,
+    file.date_unreliable ? el("p", { class: "warning m-note m-date-hint", role: "note" }, dateHint(state.folder)) : null,
     el("div", { class: "actions" }, actions),
   );
   shell.details.hidden = false;
   if (file.kind === "video") loadFrames(sel, media, seq);
   else showImage(sel, media);
+}
+
+/** The open details after the files were sorted in another way. */
+function syncDateHint() {
+  const note = shell.details.querySelector(".m-date-hint");
+  if (!note) return;
+  note.textContent = dateHint(state.folder);
+  shell.details.querySelector(".m-date.unreliable").title = note.textContent;
 }
 
 function showImage(sel, box) {
@@ -2332,7 +2347,7 @@ function renderTarget() {
       file.duration != null ? el("span", { class: "m-dur" }, clock(file.duration)) : null),
     el("div", { class: "m-tile-body" },
       el("span", { class: "m-name", title: file.name }, file.name),
-      el("div", { class: "m-tile-row m-tile-facts" }, el("span", { class: "m-size" }, formatSize(file.size)), dateCell(file))),
+      el("div", { class: "m-tile-row m-tile-facts" }, el("span", { class: "m-size" }, formatSize(file.size)), dateCell(file, data))),
   ));
   const tiles = [...folderTiles, ...plannedTiles, ...fileTiles];
   keepFocus(d.gallery, () => fill(
