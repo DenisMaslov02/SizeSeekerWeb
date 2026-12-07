@@ -50,14 +50,41 @@ export function icon(name, cls = "icon") {
   return span;
 }
 
+let crumbParts = []; // [text, href, the nodes that show it]
+let crumbMore = null; // "…" for the folders in front that do not fit
+
 /** The path below the active section as [text, href] pairs; the last one is the current page. */
 export function showCrumbs(items = []) {
   const last = items.length - 1;
-  crumbs.replaceChildren(...items.flatMap(([text, href], i) => [
-    ...(i ? [el("span", { class: "sep", "aria-hidden": "true" }, "›")] : []),
-    i === last ? el("span", { "aria-current": "page" }, text) : el("a", { href }, text),
-  ]));
+  const sep = () => el("span", { class: "sep", "aria-hidden": "true" }, "›");
+  crumbParts = items.map(([text, href], i) => [text, href, i === last
+    ? [el("span", { "aria-current": "page" }, text)]
+    : [el("a", { href }, text), sep()]]);
+  crumbMore = [el("a", {}, "…"), sep()];
+  crumbs.replaceChildren(...(items.length ? crumbMore : []), ...crumbParts.flatMap(([, , nodes]) => nodes));
+  if (items.length) crumbs.title = items.map(([text]) => text).join(" › ");
+  else crumbs.removeAttribute("title");
+  fitCrumbs();
 }
+
+/** Leaves out folders from the front until the rest fits; the current one always stays (style.css shortens it if need be). */
+function fitCrumbs() {
+  if (!crumbParts.length) return;
+  const show = (nodes, visible) => nodes.forEach((node) => (node.hidden = !visible));
+  crumbs.classList.add("measuring"); // the current folder in its full width
+  let hidden = 0;
+  for (; hidden < crumbParts.length; hidden++) {
+    show(crumbMore, hidden > 0);
+    crumbParts.forEach(([, , nodes], i) => show(nodes, i >= hidden));
+    if (hidden === crumbParts.length - 1 || crumbs.scrollWidth <= crumbs.clientWidth) break;
+  }
+  crumbs.classList.remove("measuring");
+  if (!hidden) return;
+  crumbMore[0].href = crumbParts[hidden - 1][1]; // one step further up than what is shown
+  crumbMore[0].setAttribute("aria-label", t("crumbsHidden", { path: crumbParts.slice(0, hidden).map(([text]) => text).join(" › ") }));
+}
+
+new ResizeObserver(fitCrumbs).observe(crumbs);
 
 export class ApiError extends Error {
   constructor(message, status, code) {

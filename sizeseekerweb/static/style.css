@@ -91,13 +91,16 @@ a { color: var(--accent); }
 .sections a[aria-current] { color: var(--text); font-weight: 600; background: var(--surface-2); }
 .crumbs {
   flex: 1; min-width: 0;
-  display: flex; align-items: center; gap: 6px; overflow-x: auto;
+  display: flex; align-items: center; gap: 6px; overflow: hidden;
   white-space: nowrap; color: var(--muted);
 }
+.crumbs > * { flex: none; }
 .crumbs:empty { display: none; } /* no landmark and, in small windows, no row without a path */
 .crumbs a { color: var(--muted); text-decoration: none; padding: 2px 4px; border-radius: 4px; }
 .crumbs a:hover { color: var(--text); background: var(--surface-2); }
-.crumbs [aria-current] { color: var(--text); font-weight: 600; }
+.crumbs a:focus-visible { outline-offset: -3px; }
+.crumbs [aria-current] { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 600; }
+.crumbs.measuring [aria-current] { flex: none; } /* see fitCrumbs in ui.js */
 .lang { display: flex; margin-left: auto; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .lang button {
   border: 0; background: transparent; color: var(--muted);
