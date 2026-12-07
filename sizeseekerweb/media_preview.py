@@ -34,7 +34,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-from . import wpd
+from . import child_job, wpd
 from .media_index import MediaIndexManager, SourceDisconnectedError, UnknownSourceError
 from .media_sources import LocalSource
 
@@ -181,12 +181,26 @@ def ffmpeg_version(ffmpeg: str) -> tuple[str, str] | None:
 
 
 def run_tool(args: list[str], timeout: float) -> subprocess.CompletedProcess | None:
-    """Run ffmpeg/ffprobe without a shell or window; None on timeout or start failure."""
+    """Run ffmpeg/ffprobe without a shell or window; None on timeout or start failure.
+
+    Like ``subprocess.run``, but the process also ends when the app is killed.
+    """
     try:
-        return subprocess.run(
-            args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False,
+        with subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
+        ) as process:
+            try:
+                child_job.tie(process)
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()  # ends the threads that read the output
+                raise
+            except BaseException:
+                process.kill()
+                raise
+            return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
         log.warning("%s timed out after %s s", Path(args[0]).name, timeout)
     except OSError as exc:

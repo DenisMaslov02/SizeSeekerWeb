@@ -166,30 +166,27 @@ def test_probe_command():
 
 
 def test_run_tool_has_no_window_and_a_time_limit(monkeypatch):
-    seen = {}
+    started = []
 
-    def fake_run(args, **kwargs):
-        seen.update(kwargs, args=args)
-        return subprocess.CompletedProcess(args, 0, b"", b"")
+    class Recorded(subprocess.Popen):
+        def __init__(self, args, **kwargs):
+            started.append((self, kwargs))
+            super().__init__(args, **kwargs)
 
-    monkeypatch.setattr(media_preview.subprocess, "run", fake_run)
-    assert media_preview.run_tool(["ffmpeg", "-version"], 7).returncode == 0
-    assert seen["args"] == ["ffmpeg", "-version"] and seen["timeout"] == 7
-    assert seen.get("shell", False) is False and seen["stdin"] == subprocess.DEVNULL
+    monkeypatch.setattr(media_preview.subprocess, "Popen", Recorded)
+    python = sys._base_executable  # not the launcher of a venv, which starts a second process
+    result = media_preview.run_tool(
+        [python, "-c", "import sys; print(1); print(sys.stdin.read(), file=sys.stderr); sys.exit(3)"], 30)
+    assert (result.returncode, result.stdout.strip(), result.stderr.strip()) == (3, b"1", b"")
+    [(_process, options)] = started
+    assert options.get("shell", False) is False and options["stdin"] == subprocess.DEVNULL
     if os.name == "nt":
-        assert seen["creationflags"] & media_preview.CREATE_NO_WINDOW
+        assert options["creationflags"] & media_preview.CREATE_NO_WINDOW
 
-    def timing_out(args, **kwargs):
-        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+    assert media_preview.run_tool([python, "-c", "import time; time.sleep(60)"], 0.3) is None
+    assert started[1][0].returncode is not None  # ended, not left behind
 
-    monkeypatch.setattr(media_preview.subprocess, "run", timing_out)
-    assert media_preview.run_tool(["ffmpeg"], 1) is None
-
-    def missing(args, **kwargs):
-        raise FileNotFoundError(args[0])
-
-    monkeypatch.setattr(media_preview.subprocess, "run", missing)
-    assert media_preview.run_tool(["ffmpeg"], 1) is None
+    assert media_preview.run_tool(["no-such-program-sizeseeker"], 1) is None
 
 
 def test_cache_key_depends_on_the_content():
