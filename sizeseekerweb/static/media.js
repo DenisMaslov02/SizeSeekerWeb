@@ -1448,7 +1448,7 @@ function buildLightbox() {
   const prev = el("button", { class: "btn icon-btn m-lb-prev", type: "button", "aria-label": t("mPrevFrame"), title: t("mPrevFrame") }, icon("prev"));
   const next = el("button", { class: "btn icon-btn m-lb-next", type: "button", "aria-label": t("mNextFrame"), title: t("mNextFrame") }, icon("next"));
   const close = el("button", { class: "btn icon-btn m-lb-close", type: "button", "aria-label": t("mCloseZoom"), title: t("mCloseZoom") }, icon("close"));
-  const stage = el("div", { class: "m-lb-stage" }, prev, el("figure", { class: "m-lb-figure" }, img, caption), next);
+  const stage = el("div", { class: "m-lb-stage" }, prev, el("figure", { class: "m-lb-figure" }, el("div", { class: "m-lb-frame" }, img), caption), next);
   const dialog = el("dialog", { class: "m-lightbox", "aria-label": t("mLightbox"), "aria-describedby": "m-lb-caption" }, close, stage);
   const lb = { dialog, img, caption, prev, next, items: [], index: 0, opener: null };
   const show = (index) => {
@@ -1467,8 +1467,10 @@ function buildLightbox() {
   prev.addEventListener("click", () => show(lb.index - 1));
   next.addEventListener("click", () => show(lb.index + 1));
   close.addEventListener("click", () => dialog.close());
+  // the picture fills the frame in its own shape (media.css), so everything beside it is empty space
+  img.addEventListener("load", () => img.style.setProperty("--ratio", img.naturalWidth / img.naturalHeight));
   dialog.addEventListener("click", (event) => {
-    if (event.target === dialog || event.target === stage) dialog.close();
+    if (event.target !== img && event.target !== caption && !event.target.closest("button")) dialog.close();
   });
   dialog.addEventListener("keydown", (event) => {
     if (event.key === "ArrowLeft") {
@@ -1481,6 +1483,7 @@ function buildLightbox() {
   });
   dialog.addEventListener("close", () => {
     img.removeAttribute("src");
+    img.style.removeProperty("--ratio");
     if (lb.opener?.isConnected) lb.opener.focus();
   });
   return lb;
