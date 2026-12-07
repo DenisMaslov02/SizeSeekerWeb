@@ -4,8 +4,10 @@ No test here may ever contact a network: every function that could is replaced
 first (``disk``), and answers "does not exist" should the check be missing.
 """
 
+import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from urllib.parse import quote
@@ -16,7 +18,7 @@ from fastapi.testclient import TestClient
 from sizeseekerweb import media_plan, media_sources, system
 from sizeseekerweb.media_plan import PlanError, check_target_format
 
-from .conftest import BASE_URL, WRITE_HEADERS
+from .conftest import BASE_URL, WRITE_HEADERS, write
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows paths")
 
@@ -131,3 +133,90 @@ def test_connected_network_drives_stay_usable(client, tree, monkeypatch):
     assert client.get("/api/folder", params={"path": str(tree)}).status_code == 200
     assert client.post("/api/media/sources", json={"path": str(tree)}, headers=WRITE_HEADERS).status_code == 201
     assert client.get("/api/media/browse", params={"path": str(tree)}).status_code == 400  # targets: local only
+
+
+# ---------------------------------------------------------------- folders added before network paths were refused
+def remember(media, source_id: str, path: str) -> None:
+    """The list of added folders as an earlier version left it."""
+    media.provider.store.parent.mkdir(parents=True, exist_ok=True)
+    media.provider.store.write_text(json.dumps([{"id": source_id, "path": path, "serial": 1, "name": "share"}]),
+                                    encoding="utf-8")
+
+
+@pytest.fixture
+def indexed(client, media, tmp_path):
+    """Id of an added folder with an index, whose path the tests replace by a network path."""
+    write(tmp_path / "share" / "a.jpg", 10)
+    write(tmp_path / "share" / "b.mp4", 10)
+    source_id = media.add_folder(str(tmp_path / "share"))["id"]
+    media.start(source_id)
+    media.wait(30)
+    media.previews.wait(30)
+    media.previews.cache.clear()  # so that a preview would need the file
+    return source_id
+
+
+def move_to_network(media, source_id: str, path: str) -> None:
+    remember(media, source_id, path)
+    db = sqlite3.connect(media.base / source_id / "index.sqlite")
+    info = json.loads(db.execute("SELECT value FROM meta WHERE key = 'info'").fetchone()[0])
+    info["source"]["path"] = path
+    db.execute("UPDATE meta SET value = ? WHERE key = 'info'", (json.dumps(info),))
+    db.commit()
+    db.close()
+    media.previews._sources = (-1e9, {})  # no remembered list of sources
+
+
+@pytest.mark.parametrize("path", NETWORK_PATHS + NOT_ON_A_DRIVE)
+def test_remembered_network_folder_is_listed_and_removed_without_looking(client, media, disk, path):
+    remember(media, "dir-0123456789abcdef", path)
+    [source] = client.get("/api/media/sources").json()
+    assert (source["name"], source["path"], source["added"]) == ("share", path, True)
+    assert (source["allowed"], source["connected"], source["total"], source["index"]) == (False, False, None, None)
+    r = client.post("/api/media/index", json={"source": source["id"]}, headers=WRITE_HEADERS)
+    assert (r.status_code, r.json()["detail"]["code"]) == (409, "source_disconnected")
+    assert client.delete(f"/api/media/sources/{source['id']}", headers=WRITE_HEADERS).status_code == 200
+    assert client.get("/api/media/sources").json() == []
+    assert json.loads(media.provider.store.read_text(encoding="utf-8")) == []
+    assert disk == []
+
+
+@pytest.mark.parametrize("path", NETWORK_PATHS)
+def test_nothing_looks_at_a_remembered_network_folder_with_an_index(client, media, indexed, disk, path):
+    move_to_network(media, indexed, path)
+    [source] = client.get("/api/media/sources").json()
+    assert source["allowed"] is False and source["index"]["files"] == 2
+
+    r = client.put("/api/media/plan", headers=WRITE_HEADERS, json={"entries": [{
+        "source": indexed, "path": "a.jpg", "name": "a.jpg", "size": 10, "kind": "image",
+        "source_name": "share", "target": None}]})
+    assert r.status_code == 200, r.text
+    [entry] = client.get("/api/media/plan").json()["entries"]
+    assert entry["connected"] is False
+    assert len(client.get("/api/media/folder", params={"source": indexed}).json()["files"]) == 2
+    for url, name in (("thumb", "a.jpg"), ("thumb", "b.mp4"), ("view", "a.jpg"), ("frames", "b.mp4")):
+        r = client.get(f"/api/media/{url}", params={"source": indexed, "path": name})
+        assert (r.status_code, r.json()["detail"]["code"]) == (404, "not_cached"), url
+    for url in ("index", "previews"):
+        r = client.post(f"/api/media/{url}", json={"source": indexed}, headers=WRITE_HEADERS)
+        assert (r.status_code, r.json()["detail"]["code"]) == (409, "source_disconnected"), url
+    r = client.post("/api/media/frames", json={"source": indexed, "path": "b.mp4"}, headers=WRITE_HEADERS)
+    assert r.status_code == 409
+    media.previews._resumed.clear()
+    assert media.previews.resume() == []
+    assert disk == []
+
+
+def test_removing_a_network_folder_removes_only_its_entry(client, media, indexed, disk):
+    move_to_network(media, indexed, NETWORK_PATHS[0])
+    assert client.delete(f"/api/media/sources/{indexed}", headers=WRITE_HEADERS).status_code == 200
+    assert json.loads(media.provider.store.read_text(encoding="utf-8")) == []
+    assert (media.base / indexed / "index.sqlite").exists()
+    assert client.get("/api/media/sources").json() == []  # the index does not bring it back
+    assert disk == []
+
+
+def test_allowed_folders_say_so(client, media, indexed):
+    assert [s["allowed"] for s in client.get("/api/media/sources").json()] == [True]
+    media.provider.remove_folder(indexed)  # known from its index only, like an unplugged drive
+    assert [(s["allowed"], s["connected"]) for s in client.get("/api/media/sources").json()] == [(True, False)]

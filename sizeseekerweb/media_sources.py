@@ -16,7 +16,9 @@ Every source has a stable id that survives unplugging and re-plugging:
 
 Sources are only ever read: ``os.scandir``/``stat`` locally, :mod:`wpd` for
 phones. The only file written here is the list of added folders
-(``<data dir>/media/sources.json``).
+(``<data dir>/media/sources.json``). A folder in it that :func:`system.check_path`
+refuses (added by an earlier version, e.g. ``\\\\server\\share``) is listed as not
+``allowed`` and not connected, without ever looking at it.
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
-from .system import one_line
+from .system import PathError, check_path, one_line
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +76,15 @@ class FolderListing:
 
 def _hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def path_allowed(path: str) -> bool:
+    """May this remembered path be looked at? Decided by its spelling alone."""
+    try:
+        check_path(path)
+    except PathError:
+        return False
+    return True
 
 
 # ---------------------------------------------------------------- volumes
@@ -119,6 +130,7 @@ class MediaSource:
     path: str | None = None
     connected: bool = True
     added: bool = False     # user-added folder (can be removed from the list)
+    allowed: bool = True    # False: a network path, never looked at (and never connected)
 
     def space(self) -> tuple[int | None, int | None]:
         return None, None
@@ -127,7 +139,7 @@ class MediaSource:
         total, free = self.space() if self.connected else (None, None)
         return {"id": self.id, "name": self.name, "type": self.type, "kind": self.kind,
                 "drive_type": self.drive_type, "path": self.path, "connected": self.connected,
-                "added": self.added, "total": total, "free": free}
+                "added": self.added, "allowed": self.allowed, "total": total, "free": free}
 
     def walk(self, cancel: threading.Event | None = None, progress: Callable[[str], None] | None = None,
              want: Callable[[str], bool] | None = None) -> Iterator[FolderListing]:
@@ -147,9 +159,9 @@ class LocalSource(MediaSource):
     type = "local"
 
     def __init__(self, source_id: str, name: str, path: str, kind: str, drive_type: str | None,
-                 connected: bool = True, added: bool = False) -> None:
+                 connected: bool = True, added: bool = False, allowed: bool = True) -> None:
         self.id, self.name, self.path, self.kind = source_id, name, path, kind
-        self.drive_type, self.connected, self.added = drive_type, connected, added
+        self.drive_type, self.connected, self.added, self.allowed = drive_type, connected, added, allowed
 
     def space(self):
         try:
@@ -464,10 +476,11 @@ class SourceRegistry:
     @staticmethod
     def _folder_source(entry: dict) -> LocalSource:
         path = entry["path"]
-        connected = os.path.isdir(path) and volume_serial(path) == entry.get("serial")
+        allowed = path_allowed(path)  # first: only asking whether a network path exists contacts its server
+        connected = allowed and os.path.isdir(path) and volume_serial(path) == entry.get("serial")
         name = entry.get("name") or os.path.basename(path.rstrip("\\/")) or path
         return LocalSource(entry["id"], name, path, "folder", drive_type(path) if connected else None,
-                           connected=connected, added=True)
+                           connected=connected, added=True, allowed=allowed)
 
     def folders(self) -> list[LocalSource]:
         with self._lock:

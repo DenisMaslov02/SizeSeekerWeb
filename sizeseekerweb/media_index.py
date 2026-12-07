@@ -35,7 +35,7 @@ from .media_names import (
     sidecar_info,
     sort_entries,
 )
-from .media_sources import FolderListing, MediaSource, SourceRegistry
+from .media_sources import FolderListing, MediaSource, SourceRegistry, path_allowed
 
 log = logging.getLogger(__name__)
 
@@ -307,7 +307,9 @@ class MediaIndexManager:
             if source_id in live:
                 item = live[source_id].describe()
             elif info is not None:
-                item = dict(info["source"], connected=False, total=None, free=None)
+                if info["source"].get("path") and not path_allowed(info["source"]["path"]):
+                    continue  # a network folder the user removed from the list: its index stayed
+                item = dict(info["source"], connected=False, allowed=True, total=None, free=None)
             else:
                 continue
             item["index"] = None if info is None else {
@@ -328,9 +330,13 @@ class MediaIndexManager:
         return item
 
     def remove_folder(self, source_id: str) -> None:
-        """Forget an added folder and its index (data folder only, never the source)."""
+        """Forget an added folder and its index (data folder only, never the source).
+
+        Of a folder that is not allowed (network path) only the entry in ``sources.json`` goes.
+        """
         index_file = self._index_file(source_id)  # validates the id
-        if not any(f.id == source_id for f in self.provider.folders()):
+        source = next((f for f in self.provider.folders() if f.id == source_id), None)
+        if source is None:
             if index_file.exists() or any(s.id == source_id for s in self.provider.sources()):
                 raise ValueError("only added folders can be removed")
             raise UnknownSourceError(source_id)
@@ -339,6 +345,8 @@ class MediaIndexManager:
             if build is not None and not build.finished and build.description["id"] == source_id:
                 raise MediaIndexBusyError()
             self.provider.remove_folder(source_id)
+            if not source.allowed:
+                return
             folder = self.base / source_id
             with self._read_lock:
                 shutil.rmtree(folder, ignore_errors=True)  # <data dir>/media/<id> only
