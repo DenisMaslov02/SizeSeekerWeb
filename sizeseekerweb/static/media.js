@@ -343,7 +343,7 @@ function buildShell() {
     failed: new Map(), // basket key -> tile refs whose picture was given up for now
     noCover: new Map(), // <img> of a folder without a picture so far -> its address
     heads: new Map(), // recording key -> info line of its heading
-    pollTimer: null, polls: 0, retriedAt: 0,
+    pollTimer: null, pollSeq: 0, polls: 0, retriedAt: 0,
     sourcesReady: null,
   };
   view.replaceChildren(root);
@@ -437,6 +437,7 @@ async function loadSources(force = false) {
   renderCrumbs();
   if (state.sourceId && !shell.collect.hidden) syncTitle();
   updateIndexBox();
+  if (state.previews) updatePreviewBox(state.previews);
   syncOffline();
   if (plugged) renderBasketViews(); // "Quelle nicht verbunden"
 }
@@ -605,6 +606,7 @@ function buildStatus() {
   const prevCancel = el("button", { class: "btn small", type: "button", "data-focus": "prev-cancel", onclick: () => api("DELETE", "/api/media/previews").catch(() => {}).then(kickPoll) }, t("cancel"));
   const prevLine = el("div", { class: "index-line m-prev-line", hidden: true }, prevSpin, prevText, prevBar.node, prevCancel);
   const prevNote = el("p", { class: "m-status-note", role: "status", hidden: true });
+  const prevResume = el("button", { class: "btn small m-prev-resume", type: "button", hidden: true, onclick: resumePreviews }, icon("refresh"), t("mPreviewsResume"));
   const idxLine = el("div", { class: "index-line" }, idxSpin, idxText, idxStart, idxCancel);
   const root = el(
     "div",
@@ -614,8 +616,9 @@ function buildStatus() {
     idxNote,
     prevLine,
     prevNote,
+    prevResume,
   );
-  return { root, idxLine, idxSpin, idxText, idxStart, idxCancel, idxCurrent, idxNote, prevSpin, prevText, prevBar, prevCancel, prevLine, prevNote };
+  return { root, idxLine, idxSpin, idxText, idxStart, idxCancel, idxCurrent, idxNote, prevSpin, prevText, prevBar, prevCancel, prevLine, prevNote, prevResume };
 }
 
 async function startIndex() {
@@ -677,7 +680,34 @@ function updateIndexBox() {
   s.idxNote.hidden = !notes.length;
 }
 
+/** The tiles that are still missing, e.g. after "Abbrechen"; those that are there are not made again. */
+async function resumePreviews() {
+  const source = state.sourceId;
+  const button = shell.status.prevResume;
+  button.disabled = true;
+  try {
+    await api("POST", "/api/media/previews", { source });
+    shell.runBusy = true; // a few tiles may be done before the first poll
+  } catch (err) {
+    showToast(errorText(err), true);
+  }
+  button.disabled = false;
+  kickPoll();
+}
+
 function updatePreviewBox(p) {
+  const { prevResume, prevCancel, prevLine } = shell.status;
+  const active = document.activeElement;
+  const source = sourceById(state.sourceId);
+  // the server counts nothing while a run is going on or waiting, or the source is being indexed
+  prevResume.hidden = !(source?.connected && source.index && p.missing?.source === source.id && p.missing.count > 0);
+  showRun(p);
+  // "Abbrechen" and "Vorschauen fortsetzen" take turns: so does the focus
+  if (active === prevCancel && prevLine.hidden && !prevResume.hidden) prevResume.focus({ preventScroll: true });
+  if (active === prevResume && prevResume.hidden && !prevLine.hidden) prevCancel.focus({ preventScroll: true });
+}
+
+function showRun(p) {
   const s = shell.status;
   const run = p.run;
   const name = (id) => sourceById(id)?.name ?? id;
@@ -719,6 +749,7 @@ async function clearCache() {
     const r = await api("DELETE", "/api/media/cache");
     shell.cacheText.textContent = t("mCache", { size: formatSize(r.cache.bytes), files: formatNumber(r.cache.files) });
     showToast(t("mCacheCleared"));
+    kickPoll();
   } catch (err) {
     showToast(errorText(err), true);
   }
@@ -734,15 +765,17 @@ async function poll() {
   const me = shell;
   if (!me?.root.isConnected) return;
   clearTimeout(me.pollTimer);
+  const seq = ++me.pollSeq;
+  const ofSource = state.sourceId ? `?${query({ source: state.sourceId })}` : "";
   let idx;
   let prev;
   try {
-    [idx, prev] = await Promise.all([api("GET", "/api/media/index"), api("GET", "/api/media/previews")]);
+    [idx, prev] = await Promise.all([api("GET", "/api/media/index"), api("GET", `/api/media/previews${ofSource}`)]);
   } catch {
-    me.pollTimer = setTimeout(poll, POLL_IDLE_MS);
+    if (seq === me.pollSeq) me.pollTimer = setTimeout(poll, POLL_IDLE_MS);
     return;
   }
-  if (me !== shell || !me.root.isConnected) return;
+  if (me !== shell || !me.root.isConnected || seq !== me.pollSeq) return; // a later poll is on its way
 
   // index build
   const b = idx.build;
@@ -888,6 +921,7 @@ function openFolder(sourceId, path) {
   syncTitle();
   if (changedSource) {
     if (state.previews) updatePreviewBox(state.previews);
+    kickPoll(); // are previews of this source missing?
     shell.sourcesAside.scrollTop = 0;
     shell.tree.replaceChildren(); // of the source before
   }

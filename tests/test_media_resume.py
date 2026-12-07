@@ -418,6 +418,107 @@ def test_cancelling_during_a_look_counts(setup, monkeypatch):
     assert s.previews.resume() == [] and s.previews.run is None and s.previews.pending == []
 
 
+# ---------------------------------------------------------------- "Vorschauen fortsetzen"
+def cancel_after(s, phone, count) -> None:
+    """The user cancels the run of ``phone`` after ``count`` tiles."""
+    real = s.previews._ensure_thumb
+
+    def ensure(*args):
+        if len([c for c in phone.calls if c[0] == "thumbnail"]) == count:
+            s.previews.cancel()
+            return "cancelled"
+        return real(*args)
+
+    s.previews._ensure_thumb = ensure
+    s.previews.start(phone.id)
+    s.previews.wait()
+    s.previews._ensure_thumb = real
+    assert s.previews.status()["run"]["state"] == "cancelled" and tiles(s, phone) == count
+
+
+def test_a_cancelled_run_is_continued_without_making_tiles_again(setup, manager, index, settings, scan_roots):
+    s = setup
+    client = TestClient(create_app(PORT, manager, index, settings, scan_roots, s.media), base_url=BASE_URL)
+
+    def missing(source_id):
+        return client.get("/api/media/previews", params={"source": source_id}).json()["missing"]
+
+    assert missing(s.a.id) == {"source": s.a.id, "count": 60}
+    cancel_after(s, s.a, 25)
+    assert missing(s.a.id) == {"source": s.a.id, "count": 35} and missing(s.b.id)["count"] == 60
+    stamps = {f.name: f.stat().st_mtime_ns for f in s.previews.cache.folder.glob("*.jpg")}
+    s.a.calls.clear()
+    r = client.post("/api/media/previews", json={"source": s.a.id}, headers=WRITE_HEADERS)
+    assert r.status_code == 202
+    s.previews.wait()
+    assert len([c for c in s.a.calls if c[0] == "thumbnail"]) == 35
+    assert len(stamps) == 25 and all((s.previews.cache.folder / n).stat().st_mtime_ns == t for n, t in stamps.items())
+    assert missing(s.a.id) == {"source": s.a.id, "count": 0}
+    assert client.get("/api/media/previews").json()["missing"] is None  # nobody asked
+
+
+def test_nothing_is_offered_while_something_is_going_on(setup):
+    s = setup
+    gate = hold(s.a)
+    s.previews.start(s.a.id)
+    assert s.previews.missing(s.a.id) is None and s.previews.missing(s.b.id) is None
+    gate.set()
+    s.previews.wait()
+    s.previews.pending.append(s.b.id)
+    assert s.previews.missing(s.b.id) is None
+    s.previews.pending.clear()
+    s.media.build = SimpleNamespace(finished=False, description={"id": s.b.id})
+    assert s.previews.missing(s.b.id) is None and s.previews.missing(s.a.id) == 0
+    s.media.build = None
+    assert s.previews.missing(s.b.id) == 60
+    for source_id in ("vol-deadbeef", "../evil", "mtp-" + "f" * 16):
+        assert s.previews.missing(source_id) is None
+
+
+def test_what_is_missing_follows_every_change(setup):
+    s = setup
+    assert s.previews.missing(s.a.id) == 60
+    s.previews.thumb(s.a.id, "DCIM/p00.jpg")  # made by looking at it
+    assert s.previews.missing(s.a.id) == 59
+    s.previews.cache.set_failure(s.previews._item(s.a.id, "DCIM/p01.jpg").key("thumb"), "none")
+    assert s.previews.missing(s.a.id) == 58
+    s.previews.clear_cache()
+    assert s.previews.missing(s.a.id) == 60
+    s.a.listings[1].files.pop()
+    s.media.start(s.a.id)
+    s.media.wait()
+    assert s.previews.missing(s.a.id) == 59
+
+
+def test_asking_again_costs_nothing_and_never_opens_the_phone(setup, monkeypatch):
+    s = setup
+    for phone in (s.a, s.b):
+        monkeypatch.setattr(phone, "open", lambda: pytest.fail("opened the phone"))
+        monkeypatch.setattr(phone, "space", lambda: pytest.fail("asked the phone"))
+    monkeypatch.setattr(s.media.provider, "sources", lambda: pytest.fail("looked for sources"))
+    read, listed = [], []
+    files, keys = s.media.media_files, s.previews.cache.keys
+    monkeypatch.setattr(s.media, "media_files", lambda source_id: read.append(source_id) or files(source_id))
+    monkeypatch.setattr(s.previews.cache, "keys", lambda: listed.append(1) or keys())
+    for _ in range(5):
+        assert s.previews.missing(s.a.id) == 60 and s.previews.missing(s.b.id) == 60
+    assert read == [s.a.id, s.b.id] and len(listed) == 2
+    s.previews.cache.set_failure("of another file", "none")
+    for _ in range(5):
+        assert s.previews.missing(s.a.id) == 60
+    assert len(read) == 2 and len(listed) == 3  # the cache again, the index not
+
+
+def test_files_without_a_possible_preview_are_not_offered(media, gallery):  # noqa: F811
+    previews = previews_for(media)
+    source_id = index_folder(media, gallery)
+    assert previews.missing(source_id) == 3  # two videos need ffmpeg
+    previews.start(source_id)
+    previews.wait()
+    assert previews.missing(source_id) == 0  # the heic failed
+    assert previews_for(media, FAKE_TOOLS, FakeRunner()).missing(source_id) == 2
+
+
 # ---------------------------------------------------------------- clearing the cache, other work
 def test_clearing_the_cache_does_not_fill_it_again(setup):
     s = setup

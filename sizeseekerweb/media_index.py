@@ -529,6 +529,19 @@ class MediaIndexManager:
             finally:
                 db.close()
 
+    def index_stamp(self, source_id: str) -> tuple[int, int] | None:
+        """Changes whenever the source is indexed again; None without an index."""
+        try:
+            st = self._index_file(source_id).stat()
+        except (OSError, UnknownSourceError):
+            return None
+        return st.st_mtime_ns, st.st_size
+
+    def indexed_type(self, source_id: str) -> str | None:
+        """"local" or "mtp" as the index says, without looking for the source."""
+        info = self._stored_info(source_id)
+        return info["source"].get("type") if info is not None else None
+
     def local_index_roots(self) -> list[tuple[str, str]]:
         """(source id, absolute path) of the indexed drives and folders, as they were when indexed."""
         roots = []

@@ -68,3 +68,8 @@ def test_network_folders_are_shown_as_not_allowed():
     assert texts("mNotAllowed") == ["nicht erlaubt (Netzwerkpfad)", "not allowed (network path)"]
     assert 'if (s.allowed === false) return t("mNotAllowed");' in MEDIA_JS
     assert all("{name}" in text for text in texts("mRemoveNotAllowed"))
+
+
+def test_missing_previews_can_be_continued():
+    assert texts("mPreviewsResume") == ["Vorschauen fortsetzen", "Continue previews"]
+    assert re.search(r"prevResume\.hidden = !\(source\?\.connected && source\.index && .*p\.missing\.count > 0\);", MEDIA_JS)

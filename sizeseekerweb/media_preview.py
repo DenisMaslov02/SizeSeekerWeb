@@ -304,6 +304,7 @@ class PreviewCache:
         self.retries = 0  # how often a file was tried again because another program had it open
         self.sleep = time.sleep
         self._healed = False  # see _heal
+        self.changes = self.clears = 0  # new files and failures or a cleared cache; the latter only
 
     # -- files
     def path(self, key: str) -> Path:
@@ -382,8 +383,14 @@ class PreviewCache:
                             getattr(exc, "winerror", None))
                 raise CacheLockedError("cache_locked") from None
             self._size = None
+            self._changed()
         finally:
             self.discard(part)
+
+    def _changed(self, cleared: bool = False) -> None:
+        with self._lock:
+            self.changes += 1
+            self.clears += cleared
 
     def temp_file(self, suffix: str) -> Path:
         self.ensure()
@@ -421,6 +428,7 @@ class PreviewCache:
             for folder in (self.folder, self.tmp):
                 shutil.rmtree(folder, ignore_errors=True)  # <data dir>/media/cache and /tmp only
             self._size = None
+        self._changed(cleared=True)
 
     def size(self) -> dict:
         now = time.monotonic()
@@ -492,6 +500,7 @@ class PreviewCache:
     def set_failure(self, key: str, reason: str) -> None:
         with self._db(True) as db:
             db.execute("INSERT OR REPLACE INTO failures VALUES (?, ?)", (key, reason[:200]))
+        self._changed()
 
     def failure(self, key: str) -> str | None:
         with self._db(False) as db:
@@ -782,6 +791,8 @@ class PreviewManager:
         self._epoch = 0                       # changes whenever the user or a run changes the situation
         self._retries: dict[str, tuple[int, float | None]] = {}  # after DEVICE_FAILED: (how many so far, next one)
         self.clock = time.monotonic
+        self._open_tiles: dict[str, tuple] = {}  # source id -> what missing() found out last
+        self._open_lock = threading.Lock()
         self._phone_files: dict[str, PhoneFiles] = {}
         self._delivered: dict[str, dict[str, Item]] = {}  # source id -> kind -> last file a phone gave a thumbnail of
         media.previews = self
@@ -1572,19 +1583,45 @@ class PreviewManager:
 
     def _missing(self, source, cached: set[str], failed: set[str]) -> int:
         """How many tiles of ``source`` are neither cached nor known to fail, and can be made."""
+        return len(self._tile_keys(source.id, source.type) - cached - failed)
+
+    def _tile_keys(self, source_id: str, source_type: str) -> set[str]:
+        """The keys of all tiles that can be made, from the index alone."""
         try:
-            entries = self.media.media_files(source.id)
+            entries = self.media.media_files(source_id)
         except (sqlite3.Error, UnknownSourceError, NotIndexedError):
-            log.warning("unreadable media index of %s", source.id)
-            return 0
-        no_ffmpeg = source.type != "mtp" and not self.tools.available
-        count = 0
-        for e in entries:
-            if no_ffmpeg and e["kind"] == "video" and not e["thm"]:
-                continue
-            key = cache_key(source.id, e["path"], e["size"], e["mtime"], "thumb")
-            count += key not in cached and key not in failed
-        return count
+            log.warning("unreadable media index of %s", source_id)
+            return set()
+        no_ffmpeg = source_type != "mtp" and not self.tools.available
+        return {cache_key(source_id, e["path"], e["size"], e["mtime"], "thumb") for e in entries
+                if not (no_ffmpeg and e["kind"] == "video" and not e["thm"])}
+
+    def missing(self, source_id: str) -> int | None:
+        """How many tiles the user could have made by :meth:`start`; None while a run is going on
+        or waiting, and for a source that is being indexed or has no index.
+
+        Asked for all the time by the open page: the whole index is only read when it is new or
+        the cache was cleared, the cache only when something was added to it. Never looks for
+        the source itself, so whether it is connected is for the caller to know.
+        """
+        if self.pending or self._running() or self.media.indexing == source_id:  # in this order, see _start
+            return None
+        with self._open_lock:
+            index = self.media.index_stamp(source_id)
+            if index is None:
+                self._open_tiles.pop(source_id, None)
+                return None
+            clears, changes = self.cache.clears, self.cache.changes  # before looking
+            known = self._open_tiles.get(source_id)
+            if known is not None and known[0] == (index, clears):
+                _, seen, keys = known
+            else:
+                seen, source_type = None, self.media.indexed_type(source_id)
+                keys = self._tile_keys(source_id, source_type) if source_type else set()
+            if keys and seen != changes:
+                keys = keys - self.cache.keys() - self.cache.failures()
+            self._open_tiles[source_id] = ((index, clears), changes, keys)
+            return len(keys)
 
     def wait(self, timeout: float = 60) -> None:
         """Until no run or job is going on (tests)."""
@@ -1604,10 +1641,13 @@ class PreviewManager:
             self._retries.clear()
             self.cache.clear()
 
-    def status(self) -> dict:
+    def status(self, source_id: str | None = None) -> dict:
+        """``source_id``: also how many tiles this source is ``missing`` (see there)."""
         tools = self.tools
+        count = self.missing(source_id) if source_id else None
         run, job = self.run, self.job
         return {
+            "missing": None if count is None else {"source": source_id, "count": count},
             "run": run.status() if run else None,
             "pending": list(self.pending),
             "job": job.status() if job else None,

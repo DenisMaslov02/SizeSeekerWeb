@@ -222,8 +222,8 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
         return {"cancelled": previews.cancel_frames_job()}
 
     @router.get("/previews")
-    def previews_status():
-        return previews.status()
+    def previews_status(source: str | None = Query(None, max_length=64)):
+        return previews.status(source)
 
     @router.post("/previews", status_code=202)
     def start_previews(body: SourceBody):

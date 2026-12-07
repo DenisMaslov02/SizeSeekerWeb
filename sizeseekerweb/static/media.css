@@ -74,7 +74,7 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 .m-status .index-line { font-size: 13px; padding: 8px 10px; }
 .m-status .index-text { min-width: 0; flex-basis: 100%; }
 .m-status .mini-spinner + .index-text { flex-basis: 0; min-width: 200px; }
-.m-prev-line { margin-top: 8px; }
+.m-prev-line, .m-prev-resume { margin-top: 8px; }
 .m-prev-line .bar, .m-job .bar { flex-basis: 100%; height: 8px; }
 .m-job { font-size: 13px; }
 
