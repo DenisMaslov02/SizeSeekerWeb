@@ -74,32 +74,54 @@ async function renderDrives(token) {
   if (token !== renderToken) return;
   const badges = new Map();
   const cards = drives.map((d) => {
-    const percent = d.total ? (d.used * 100) / d.total : 0;
     const badge = el("span", { class: "scanned-badge", hidden: true }, t("scannedBadge"));
     badges.set(d.path.toLowerCase(), badge);
-    return el(
-      "li",
-      {},
-      el(
-        "a",
-        { class: "drive", href: folderHref(d.path) },
-        icon("drive", "icon drive-icon"),
-        el("span", { class: "drive-name" }, d.path.replace(/\\$/, ""), d.label ? el("small", {}, d.label) : null),
-        bar(percent, t("used", { percent: formatPercent(percent) })),
-        el("span", { class: "drive-meta" }, t("free", { free: formatSize(d.free), total: formatSize(d.total) }), el("span", {}, t("used", { percent: formatPercent(percent) }))),
-        badge,
-      ),
-    );
+    return driveCard(folderHref(d.path), "drive", d.path.replace(/\\$/, ""), d.label, driveSpace(d.used, d.free, d.total), badge);
   });
   const markScanned = (roots) => {
     const done = new Set(roots.map((r) => r.toLowerCase()));
     for (const [path, badge] of badges) badge.hidden = !done.has(path);
   };
-  setView(
-    searchPanel(token),
-    drivesHeader(token, markScanned),
-    drives.length ? el("ul", { class: "drives" }, cards) : message(t("noDrives")),
+  const list = el("ul", { class: "drives" }, cards);
+  const none = drives.length ? null : message(t("noDrives"));
+  setView(searchPanel(token), drivesHeader(token, markScanned), none ?? list);
+
+  // Asking a phone takes a moment or fails: the drives do not wait for it.
+  const sources = await api("GET", "/api/media/sources").catch(() => []);
+  if (token !== renderToken) return;
+  const phones = sources.filter((s) => s.type === "mtp" && s.connected);
+  if (!phones.length) return;
+  list.append(...phones.map(phoneCard));
+  none?.replaceWith(list);
+}
+
+function driveCard(href, iconName, name, label, ...details) {
+  return el(
+    "li",
+    {},
+    el(
+      "a",
+      { class: "drive", href },
+      icon(iconName, "icon drive-icon"),
+      el("span", { class: "drive-name" }, name, label ? el("small", {}, label) : null),
+      ...details,
+    ),
   );
+}
+
+function driveSpace(used, free, total) {
+  const percent = total ? (used * 100) / total : 0;
+  const usedText = t("used", { percent: formatPercent(percent) });
+  return [
+    bar(percent, usedText),
+    el("span", { class: "drive-meta" }, t("free", { free: formatSize(free), total: formatSize(total) }), el("span", {}, usedText)),
+  ];
+}
+
+/** Phones have no drive letter and are never scanned: they open in the media gallery. */
+function phoneCard({ id, name, free, total }) {
+  const known = total && free != null; // not while the phone is locked
+  return driveCard(`#/media/${encodeURIComponent(id)}`, "phone", name, t("mTypePhone"), known ? driveSpace(total - free, free, total) : null);
 }
 
 function drivesHeader(token, markScanned) {
