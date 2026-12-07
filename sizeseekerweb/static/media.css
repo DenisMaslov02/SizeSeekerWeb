@@ -150,7 +150,7 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 .m-thumb-box { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .m-thumb-icon { width: 32px; height: 32px; color: var(--muted); }
 .m-thumb-box img, .m-zoomable img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.m-thumb-box img.failed { opacity: 0; }
+.m-thumb-box img.failed, .m-thumb-box img:not([src]) { opacity: 0; } /* waiting for its turn: browsers draw a frame around it */
 /* folders: the mark in the corner tells them from files where a picture covers the symbol */
 .m-tile.m-folder { background: var(--surface-2); }
 .m-folder-link { flex: 1; display: flex; flex-direction: column; color: inherit; text-decoration: none; }
