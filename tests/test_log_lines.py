@@ -116,13 +116,18 @@ def test_folder_names_cannot_add_log_lines(monkeypatch, caplog):
 
 
 # ---------------------------------------------------------------- files of a phone
-def fail_thumbnails(monkeypatch, error, readable=True):
-    def thumbnail(self, object_id):
-        raise error
+def fail_thumbnails(s, monkeypatch, error, only=None):
+    """``only`` this object, after the phone has delivered another one, or all of them."""
+    real = FakeDevice.thumbnail
 
+    def thumbnail(self, object_id):
+        if only is None or object_id == only:
+            raise error
+        return real(self, object_id)
+
+    if only:
+        s.previews.thumb(s.phone.id, "Phone/DCIM/Camera/20240101_080000.mp4")
     monkeypatch.setattr(FakeDevice, "thumbnail", thumbnail)
-    if not readable:
-        monkeypatch.setattr(FakeDevice, "object_info", thumbnail)
 
 
 def test_file_without_device_thumbnail_is_one_line(phone_setup, monkeypatch, caplog):  # noqa: F811
@@ -137,20 +142,32 @@ def test_file_without_device_thumbnail_is_one_line(phone_setup, monkeypatch, cap
     assert lines(caplog) == []
 
 
-@pytest.mark.parametrize("code, readable, text, error", [
-    (E_FAIL, True, "0x80004005", NoPreviewError), (LOCKED, False, "0x80042009", DeviceError)])
-def test_known_thumbnail_errors_are_one_line(phone_setup, monkeypatch, caplog, code, readable, text, error):  # noqa: F811
+@pytest.mark.parametrize("code, only, text, error", [
+    (E_FAIL, "o1", "0x80004005", NoPreviewError), (LOCKED, None, "0x80042009", DeviceError)])
+def test_known_thumbnail_errors_are_one_line(phone_setup, monkeypatch, caplog, code, only, text, error):  # noqa: F811
     s = phone_setup
-    fail_thumbnails(monkeypatch, ComError(code), readable)
+    fail_thumbnails(s, monkeypatch, ComError(code), only)
     with pytest.raises(error):
         s.previews.thumb(s.phone.id, PHOTO_PATH)
     assert lines(caplog) == [f"no preview from the device for {PHOTO_PATH} ({text})"]
 
 
+def test_a_phone_that_lists_nothing_is_one_line(phone_setup, monkeypatch, caplog):  # noqa: F811
+    s = phone_setup
+
+    def object_info(self, object_id):
+        raise ComError(LOCKED)
+
+    monkeypatch.setattr(FakeDevice, "object_info", object_info)
+    with pytest.raises(DeviceError):
+        s.previews.thumb(s.phone.id, PHOTO_PATH)
+    assert lines(caplog) == [f"no preview from the device for {PHOTO_PATH} (the phone shows no storage)"]
+
+
 def test_unknown_thumbnail_errors_keep_their_traceback(phone_setup, monkeypatch, caplog):  # noqa: F811
     s = phone_setup
     error = ComError(OTHER)
-    fail_thumbnails(monkeypatch, error)
+    fail_thumbnails(s, monkeypatch, error, "o1")
     with pytest.raises(NoPreviewError):
         s.previews.thumb(s.phone.id, PHOTO_PATH)
     [record] = caplog.records

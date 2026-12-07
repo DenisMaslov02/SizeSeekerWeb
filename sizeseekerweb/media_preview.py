@@ -5,7 +5,9 @@ video stills go to ``<data dir>/media/tmp`` and are deleted right after use.
 Sources are only read: Pillow opens images, ffmpeg/ffprobe get source files
 as their only inputs (output is always a temp file in the cache folder that is
 then moved into place), MTP phones are read through :mod:`wpd` (thumbnail
-resource, or a whole file when that is explicitly asked for).
+resource, or a whole file when that is explicitly asked for). Which object on
+the phone belongs to an indexed file is looked up in every session
+(:class:`media_sources.PhoneFiles`).
 
 ffmpeg/ffprobe are looked up bundled (PyInstaller), in ``packaging/ffmpeg``
 (development, see ``packaging/build.ps1``) and on PATH. Without them the app
@@ -31,7 +33,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -39,7 +41,7 @@ from PIL import Image, ImageOps
 
 from . import child_job, wpd
 from .media_index import MediaIndexManager, NotIndexedError, SourceDisconnectedError, UnknownSourceError
-from .media_sources import LocalSource
+from .media_sources import LocalSource, NotOnPhoneError, PhoneFiles, PhoneListingError
 from .system import one_line
 
 log = logging.getLogger(__name__)
@@ -60,7 +62,13 @@ SOURCES_TTL = 5.0      # seconds the list of connected sources is reused
 SIZE_TTL = 5.0         # seconds the cache size is reused
 WATCH_INTERVAL = 20.0  # seconds between two looks for plugged in sources (opens the phone for a moment)
 UNPLUGGED_AFTER = 2    # looks in a row without a source: one can fail while the phone is busy
-SOURCE_GONE = "source_disconnected"  # error code of a run, translated by the UI
+SOURCE_GONE = "source_disconnected"  # error codes of a run or job, translated by the UI
+DEVICE_FAILED = "device_error"
+INDEX_OUTDATED = "index_outdated"
+DEVICE_ERRORS = 20     # files in a row the phone fails to deliver: the run ends, it is not about the files
+WITNESSES = 3          # see PreviewRun.witnesses
+NO_THUMBNAIL = "device has no thumbnail"              # reasons of remembered failures
+UNREADABLE_THUMBNAIL = "device thumbnail not readable"
 CREATE_NO_WINDOW = 0x08000000
 DB_FILE = "previews.sqlite"
 TRANSFER_PREFIX = "transfer-"
@@ -95,7 +103,7 @@ class SourceGoneError(NotCachedError):
 
 
 class IndexOutdatedError(PreviewError):
-    """The local file changed or vanished since it was indexed."""
+    """The file changed or vanished since it was indexed."""
 
 
 class WrongKindError(PreviewError):
@@ -491,6 +499,39 @@ class Item:
         return cache_key(self.source_id, self.path, self.entry["size"], self.entry["mtime"], kind)
 
 
+class PhoneSession:
+    """A phone opened read-only for one request or a whole run (context manager).
+
+    ``listed``: find files in the listing of their folder, which is best for many
+    of them, instead of trying the object id from the index first. ``witnesses``:
+    see :meth:`PreviewRun.witnesses`.
+    """
+
+    def __init__(self, source, listed: bool = False, witnesses=None) -> None:
+        self.source, self.listed, self.witnesses = source, listed, witnesses
+        self.dev = None
+        self._opened = ExitStack()
+
+    def __enter__(self) -> "PhoneSession":
+        self.dev = self._opened.enter_context(self.source.open())
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.dev = None
+        try:
+            self._opened.close()
+        except Exception:  # noqa: BLE001 - an unplugged phone cannot be closed either
+            log.debug("closing %s failed", one_line(self.source.name), exc_info=True)
+
+    def reopen(self) -> None:
+        """A fresh session instead of one that may have stopped working; SourceGoneError if unplugged."""
+        self.__exit__()
+        try:
+            self.__enter__()
+        except Exception:  # noqa: BLE001 - COM errors
+            raise SourceGoneError(SOURCE_GONE) from None
+
+
 # ---------------------------------------------------------------- background run
 class PreviewRun:
     """Tiles for all media files of one source, in folder order."""
@@ -503,6 +544,7 @@ class PreviewRun:
         self.error_message: str | None = None
         self.total = len(entries)
         self.done = self.made = self.errors = 0
+        self.no_preview = 0  # files known to have none (this run does not try them again, or just found out)
         self.current = ""
         self.started_at: float | None = None
         self.finished_at: float | None = None
@@ -523,64 +565,97 @@ class PreviewRun:
         outcome = message = None
         try:
             if self.source.type == "mtp":
-                with self.source.open() as dev:
+                with PhoneSession(self.source, listed=True, witnesses=self.witnesses) as phone:
                     opened = True
-                    outcome = self._loop(dev)
+                    outcome = self._loop(phone)
             else:
                 outcome = self._loop(None)
         except Exception as exc:  # noqa: BLE001 - reported in the status
-            log.warning("preview run: %s could not be opened or closed", one_line(self.source.name), exc_info=True)
-            if outcome is None:  # closing an unplugged phone may fail too: the loop's outcome stays
-                outcome = "error"
-                message = (str(exc) or type(exc).__name__) if opened else SOURCE_GONE
-        if outcome == "gone":
-            outcome, message = "error", SOURCE_GONE
+            log.warning("preview run: %s could not be opened", one_line(self.source.name), exc_info=True)
+            outcome = "error"
+            message = (str(exc) or type(exc).__name__) if opened else SOURCE_GONE
+        if outcome in (SOURCE_GONE, DEVICE_FAILED):
+            outcome, message = "error", outcome
         self.error_message = message
         self.finished_at = time.time()
-        log.info("previews of %s (%s): %s, %d of %d files, %d made, %d errors, %d retries of locked files",
+        log.info("previews of %s (%s): %s, %d of %d files, %d made, %d errors, %d without preview,"
+                 " %d retries of locked files",
                  one_line(self.source.name), self.source.id, one_line(f"{outcome} ({message})" if message else outcome),
-                 self.done, self.total, self.made, self.errors, self.manager.cache.retries - retries)
+                 self.done, self.total, self.made, self.errors, self.no_preview,
+                 self.manager.cache.retries - retries)
         if message == SOURCE_GONE and self.made:
             self.manager._unplugged(self.source.id)
         self.state = outcome
 
-    def _loop(self, dev) -> str:
-        """"done", "cancelled" or "gone". Errors of single files never end the run,
-        only a source that is known to be disconnected does."""
+    def _loop(self, phone: PhoneSession | None) -> str:
+        """"done", "cancelled", SOURCE_GONE or DEVICE_FAILED. Errors of single files never
+        end the run, only a source that is known to be disconnected or a phone that does
+        not deliver anything for many files in a row."""
+        failing = 0
         for entry in self.entries:
             if self._cancel.is_set():
                 return "cancelled"
             self.current = entry["path"]
             try:
-                if self.manager._ensure_thumb(self.source, Item(self.source.id, entry), dev, self._cancel):
+                result = self.manager._ensure_thumb(self.source, Item(self.source.id, entry), phone, self._cancel)
+                if result == "made":
                     self.made += 1
+                    failing = 0
+                elif result == "failed":
+                    self.no_preview += 1
             except SourceGoneError:
-                return "gone"
+                return SOURCE_GONE
+            except NoPreviewError:
+                self.errors += 1
+                self.no_preview += 1
+                failing = 0
+            except DeviceError:
+                self.errors += 1
+                failing += 1
             except PreviewError:
                 self.errors += 1
             except Exception:  # noqa: BLE001 - counted, the next file may work
                 log.info("tile of %s failed", one_line(entry["path"]), exc_info=True)
                 self.errors += 1
             self.done += 1
+            if failing >= DEVICE_ERRORS and not self._cancel.is_set():
+                return DEVICE_FAILED
         return "cancelled" if self._cancel.is_set() else "done"
+
+    def witnesses(self) -> tuple[list[Item], list[Item]]:
+        """Files that may show that the phone delivers previews, while it has not delivered
+        any: (later files of this run, files that already have a tile), a few of each."""
+        cached, failed = self.manager.cache.keys(), self.manager.cache.failures()
+        missing, made = [], []
+        for number, entry in enumerate(self.entries):
+            item = Item(self.source.id, entry)
+            key = item.key("thumb")
+            if key in cached:
+                made.append(item)
+            elif number > self.done and key not in failed:
+                missing.append(item)
+        picked = [[items[len(items) * (2 * i + 1) // (2 * WITNESSES)] for i in range(min(WITNESSES, len(items)))]
+                  for items in (missing, made)]  # spread evenly
+        return picked[0], picked[1]
 
     def status(self) -> dict:
         return {
             "state": self.state, "error": self.error_message, "source": self.source.id,
             "done": self.done, "total": self.total, "made": self.made, "errors": self.errors,
+            "no_preview": self.no_preview,
             "current": self.current, "started_at": self.started_at, "finished_at": self.finished_at,
         }
 
 
 # ---------------------------------------------------------------- MTP stills
 class FramesJob:
-    """Transfers one MTP video (its LRV if there is one) into ``<data>/media/tmp``,
-    renders the stills and deletes the transfer file again - also on error/cancel."""
+    """Transfers one MTP video (or its ``lrv``) into ``<data>/media/tmp``, renders
+    the stills and deletes the transfer file again - also on error/cancel."""
 
-    def __init__(self, manager: "PreviewManager", source, item: Item, object_id: str, size: int,
+    def __init__(self, manager: "PreviewManager", source, item: Item, lrv: bool, size: int,
                  suffix: str) -> None:
         self.manager, self.source, self.item = manager, source, item
-        self.object_id, self.total, self.suffix = object_id, size, suffix
+        self.lrv, self.total, self.suffix = lrv, size, suffix
         self.state = "pending"  # pending | transferring | rendering | done | cancelled | error
         self.error_message: str | None = None
         self.bytes = 0
@@ -606,8 +681,13 @@ class FramesJob:
             self.manager._check_space(self.total)
             target = cache.temp_file(self.suffix)
             self.state = "transferring"
-            with self.manager._device(self.source, None, self.item.path) as dev:
-                with open(target, "xb") as out, closing(dev.read(self.object_id)) as blocks:
+            with self.manager._device(self.source, None, self.item.path) as phone:
+                found = self.manager._locate(phone, self.item)
+                if self.lrv:
+                    found = self.manager._beside(phone, self.item, self.item.entry["lrv"])
+                    if found is None:
+                        raise IndexOutdatedError("file_missing")
+                with open(target, "xb") as out, closing(phone.dev.read(found.id)) as blocks:
                     for block in blocks:
                         if self._cancel.is_set():
                             self.state = "cancelled"
@@ -624,7 +704,8 @@ class FramesJob:
             if not isinstance(exc, CacheLockedError):  # PreviewCache.store has logged that one
                 log.warning("stills of %s failed", one_line(self.item.path), exc_info=True)
             self.state = "error"
-            self.error_message = getattr(exc, "reason", "") or str(exc) or type(exc).__name__
+            self.error_message = (INDEX_OUTDATED if isinstance(exc, IndexOutdatedError)
+                                  else getattr(exc, "reason", "") or str(exc) or type(exc).__name__)
         finally:
             if target is not None:
                 cache.discard(target)
@@ -665,6 +746,8 @@ class PreviewManager:
         self._absent: dict[str, int] = {}     # resumed sources: looks in a row without them
         self._cleared = False                 # the cache was emptied: do not fill it again at once
         self._epoch = 0                       # changes whenever the user or a run changes the situation
+        self._phone_files: dict[str, PhoneFiles] = {}
+        self._delivered: dict[str, dict[str, Item]] = {}  # source id -> kind -> last file a phone gave a thumbnail of
         media.previews = self
         media.on_indexed = self._indexed
         self.cache.discard_leftovers()
@@ -693,21 +776,41 @@ class PreviewManager:
 
     @contextmanager
     def _device(self, source, wait: float | None, path: str):
-        """The phone, opened read-only, with the WPD lock held throughout. ``path``: what for (log)."""
+        """A PhoneSession with the WPD lock held throughout. ``path``: what for (log)."""
         if wait is None:
             wpd.LOCK.acquire()
         elif not wpd.LOCK.acquire(timeout=wait):
             raise DeviceBusyError("device_busy")
         try:
-            with source.open() as dev:
-                yield dev
+            with PhoneSession(source) as phone:
+                yield phone
         except (PreviewError, _Failed):
             raise
         except Exception as exc:  # noqa: BLE001 - COM errors of a locked or unplugged phone
             log.info("device access for %s failed", one_line(path), exc_info=True)
-            raise DeviceError("device_error") from exc
+            raise DeviceError(DEVICE_FAILED) from exc
         finally:
             wpd.LOCK.release()
+
+    def _files(self, source_id: str) -> PhoneFiles:
+        return self._phone_files.setdefault(source_id, PhoneFiles())  # without _lock: the WPD lock is held here
+
+    def _locate(self, phone: PhoneSession, item: Item):
+        """The wpd.ObjectInfo of an indexed file in this session, checked against the index.
+
+        The only way to an object id, together with :meth:`_beside`. IndexOutdatedError if the
+        phone has no such file any more.
+        """
+        entry = item.entry
+        try:
+            return self._files(item.source_id).find(phone.dev, item.path, entry["size"], entry["mtime"],
+                                                    None if phone.listed else entry["object_id"])
+        except NotOnPhoneError as exc:
+            raise IndexOutdatedError(str(exc)) from None
+
+    def _beside(self, phone: PhoneSession, item: Item, name: str):
+        """The wpd.ObjectInfo of the THM or LRV next to an indexed file, None if there is none."""
+        return self._files(item.source_id).beside(phone.dev, item.path, item.entry["size"], item.entry["mtime"], name)
 
     @staticmethod
     def _local_path(source, item: Item, name: str | None = None) -> str:
@@ -781,24 +884,27 @@ class PreviewManager:
         return duration
 
     # -- tiles
-    def _ensure_thumb(self, source, item: Item, dev=None, cancel: threading.Event | None = None) -> bool:
-        """Make the tile unless cached or known to fail. True if one was made."""
+    def _ensure_thumb(self, source, item: Item, phone: PhoneSession | None = None,
+                      cancel: threading.Event | None = None) -> str:
+        """Make the tile: "made", unless it is "cached", known to have "failed" or "cancelled"."""
         key = item.key("thumb")
-        if self.cache.has(key) or self.cache.failure(key) is not None:
-            return False
+        if self.cache.has(key):
+            return "cached"
+        if self.cache.failure(key) is not None:
+            return "failed"
         try:
             if source.type == "mtp":
-                if dev is not None:
+                if phone is not None:
                     while not wpd.LOCK.acquire(timeout=0.5):  # a transfer may hold the phone
                         if cancel is not None and cancel.is_set():
-                            return False
+                            return "cancelled"
                     try:
-                        self._mtp_thumb(source, item, dev)
+                        self._mtp_thumb(phone, item)
                     finally:
                         wpd.LOCK.release()
                 else:
                     with self._device(source, DEVICE_WAIT, item.path) as opened:
-                        self._mtp_thumb(source, item, opened)
+                        self._mtp_thumb(opened, item)
             else:
                 try:
                     self._local_thumb(source, item)
@@ -809,7 +915,7 @@ class PreviewManager:
         except _Failed as exc:
             self.cache.set_failure(key, str(exc))
             raise NoPreviewError(str(exc)) from None
-        return True
+        return "made"
 
     def _local_thumb(self, source, item: Item) -> None:
         entry = item.entry
@@ -845,71 +951,147 @@ class PreviewManager:
                 raise
             self._frame(item, "thumb", path, 0.0, THUMB_SIZE)  # e.g. wrong duration: the very first frame
 
-    @staticmethod
-    def _read_device(source, dev, object_id: str, path: str, read):
-        """``read(dev)``; if that raises, once more in a fresh session to tell apart:
+    def _read_phone(self, phone: PhoneSession, item: Item, path: str, read):
+        """``read()``, which looks the file up and reads it in ``phone.dev``.
+
+        If that raises, it is tried again in a fresh session, which stays the one of
+        ``phone``. If it fails again, the question is whose fault it is:
 
         * the phone cannot be opened any more: SourceGoneError;
-        * it opens, the object is there, but reading fails again: _Failed, so the
-          file is remembered (phones answer E_FAIL for images without a thumbnail);
-        * the object itself is not readable (deleted, storage locked): DeviceError,
-          an error of this run only.
+        * it delivers the thumbnail of another file right now, but this one still not:
+          _Failed, so the file is remembered (phones answer E_FAIL for images without
+          a thumbnail);
+        * anything else: DeviceError. The phone may be in trouble, locked or busy, which
+          says nothing about the file.
 
         ``path`` is the file as shown in the log.
         """
         try:
-            return read(dev)
+            return read()
+        except IndexOutdatedError:
+            raise
         except Exception as exc:  # noqa: BLE001 - COM errors
             log.debug("device read failed, trying a fresh session: %s", exc)
+        phone.reopen()
         try:
-            with source.open() as fresh:
-                return read(fresh)
+            return read()
+        except IndexOutdatedError:
+            raise
         except Exception as exc:  # noqa: BLE001
             failure = exc
-        opened = readable = False
-        try:
-            with source.open() as fresh:  # opened after the failure: still connected?
-                opened = True
-                readable = fresh.object_info(object_id).size is not None
-        except Exception:  # noqa: BLE001
-            if not opened:
-                raise SourceGoneError(SOURCE_GONE) from None
+        delivers = self._delivers(phone, item)
+        if delivers:
+            try:
+                return read()  # the phone may have recovered just before the counter-check
+            except IndexOutdatedError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                failure = exc
+        else:
+            phone.reopen()  # still connected?
         code = wpd.hresult(failure)
         if code in wpd.UNREADABLE_OBJECT:
             log.info("no preview from the device for %s (0x%08X)", one_line(path), code)
+        elif isinstance(failure, PhoneListingError):
+            log.info("no preview from the device for %s (%s)", one_line(path), failure)
         else:
             log.info("no preview from the device for %s", one_line(path), exc_info=failure)
-        if not readable:
-            raise DeviceError("object_not_readable")
-        raise _Failed("device gives no thumbnail")
+        if not delivers:
+            raise DeviceError(DEVICE_FAILED)
+        raise _Failed(UNREADABLE_THUMBNAIL)
 
-    def _mtp_thumb(self, source, item: Item, dev) -> None:
+    def _delivers(self, phone: PhoneSession, item: Item) -> bool:
+        """Counter-check: does the phone deliver the thumbnail of another file right now?
+
+        That is one it delivered before, of the same kind if possible. A run that has none
+        yet may find one among its witnesses: it could begin with many files without a
+        thumbnail. Their folders are only listed if the run has to list them anyway.
+        """
+        delivered = self._delivered.setdefault(item.source_id, {})
+        kind = item.entry["kind"] if item.entry["kind"] in delivered else next(iter(delivered), None)
+        if kind is not None:
+            later, made = [delivered[kind]], []
+        elif phone.witnesses is not None:
+            later, made = phone.witnesses()
+        else:
+            return False
+        files = self._files(item.source_id)
+        for other in later + made:
+            entry = other.entry
+            try:
+                found = self._locate(phone, other) if other in later else files.recall(
+                    phone.dev, other.path, entry["size"], entry["mtime"], entry["object_id"])
+                if found is not None and phone.dev.thumbnail(found.id):
+                    delivered[entry["kind"]] = other
+                    return True
+            except IndexOutdatedError:
+                if kind is not None:
+                    del delivered[kind]  # deleted meanwhile: the next one delivered takes its place
+            except Exception as exc:  # noqa: BLE001 - COM errors
+                log.debug("counter-check with %s failed: %s", one_line(other.path), exc)
+        return False
+
+    def _mtp_thumb(self, phone: PhoneSession, item: Item) -> None:
         """Tile from the THM file or the device's thumbnail resource - never the whole file."""
         entry = item.entry
         key = item.key("thumb")
-        data = None
-        if entry["kind"] == "video":
-            seconds = dev.duration(entry["object_id"])
+        seconds = None
+
+        def locate():
+            nonlocal seconds
+            found = self._locate(phone, item)
+            if entry["kind"] == "video" and seconds is None:
+                seconds = phone.dev.duration(found.id)
+            return found
+
+        def read_thm():
+            locate()
+            thm = self._beside(phone, item, entry["thm"])
+            if thm is None:
+                return None
+            with closing(phone.dev.read(thm.id, limit=MTP_IN_MEMORY)) as blocks:
+                return b"".join(blocks)
+
+        def read_thumbnail():
+            data = phone.dev.thumbnail(locate().id)
+            if data is not None and not data:
+                raise OSError("empty thumbnail")
+            return data
+
+        def store(data):
+            self.cache.store(key, lambda out: render_image(io.BytesIO(data), THUMB_SIZE, out), item.path)
+
+        thm_unread = False
+        try:
+            if entry["kind"] == "video" and entry["thm"]:
+                try:
+                    data = self._read_phone(phone, item, item.path.removesuffix(entry["name"]) + entry["thm"], read_thm)
+                    if data is not None:
+                        store(data)
+                        return
+                except _Failed:
+                    pass
+                except DeviceError:
+                    thm_unread = True
+                log.info("unusable THM next to %s", one_line(item.path))
+            data = self._read_phone(phone, item, item.path, read_thumbnail)
+            if data is None:
+                log.info("no preview from the device for %s (no_thumbnail)", one_line(item.path))
+                raise _Failed(NO_THUMBNAIL)
+            try:
+                store(data)
+            except _Failed:
+                if not self._delivers(phone, item):  # no image at all: the phone may be in trouble
+                    raise DeviceError(DEVICE_FAILED) from None
+                raise
+            self._delivered.setdefault(item.source_id, {})[entry["kind"]] = item
+        except _Failed:
+            if thm_unread:  # the THM may still give a tile another time
+                raise DeviceError(DEVICE_FAILED) from None
+            raise
+        finally:
             if seconds:
                 self.cache.set_duration(item.key("media"), seconds)
-            if entry["thm_object_id"]:
-                def read_thm(device):
-                    with closing(device.read(entry["thm_object_id"], limit=MTP_IN_MEMORY)) as blocks:
-                        return b"".join(blocks)
-
-                try:
-                    thm = item.path.removesuffix(entry["name"]) + entry["thm"]
-                    data = self._read_device(source, dev, entry["thm_object_id"], thm, read_thm)
-                    self.cache.store(key, lambda out: render_image(io.BytesIO(data), THUMB_SIZE, out), item.path)
-                    return
-                except (_Failed, DeviceError):
-                    log.info("unusable THM next to %s", one_line(item.path))
-        data = self._read_device(source, dev, entry["object_id"], item.path,
-                                 lambda d: d.thumbnail(entry["object_id"]))
-        if not data:
-            log.info("no preview from the device for %s (no_thumbnail)", one_line(item.path))
-            raise _Failed("device has no thumbnail")
-        self.cache.store(key, lambda out: render_image(io.BytesIO(data), THUMB_SIZE, out), item.path)
 
     # -- public: single previews
     def thumb(self, source_id: str, path: str) -> tuple[str, bytes]:
@@ -963,21 +1145,31 @@ class PreviewManager:
 
     def _mtp_view(self, source, item: Item, key: str) -> None:
         size = item.entry["size"]
-        object_id = item.entry["object_id"]
+
+        def store(picture, received: int) -> None:
+            try:
+                self.cache.store(key, lambda out: render_image(picture, VIEW_SIZE, out), item.path)
+            except _Failed:
+                if received != size:  # the transfer broke off: says nothing about the file
+                    raise DeviceError(DEVICE_FAILED) from None
+                raise
+
         if size <= MTP_IN_MEMORY:
-            with self._device(source, DEVICE_WAIT, item.path) as dev:
-                with closing(dev.read(object_id, limit=MTP_IN_MEMORY + 1)) as blocks:
+            with self._device(source, DEVICE_WAIT, item.path) as phone:
+                found = self._locate(phone, item)
+                with closing(phone.dev.read(found.id, limit=MTP_IN_MEMORY + 1)) as blocks:
                     data = b"".join(blocks)
-            self.cache.store(key, lambda out: render_image(io.BytesIO(data), VIEW_SIZE, out), item.path)
+            store(io.BytesIO(data), len(data))
             return
         self._check_space(size)
         target = self.cache.temp_file(os.path.splitext(item.entry["name"])[1])
         try:
-            with self._device(source, DEVICE_WAIT, item.path) as dev:
-                with open(target, "xb") as out, closing(dev.read(object_id)) as blocks:
+            with self._device(source, DEVICE_WAIT, item.path) as phone:
+                found = self._locate(phone, item)
+                with open(target, "xb") as out, closing(phone.dev.read(found.id)) as blocks:
                     for block in blocks:
                         out.write(block)
-            self.cache.store(key, lambda out: render_image(str(target), VIEW_SIZE, out), item.path)
+            store(str(target), target.stat().st_size)
         finally:
             self.cache.discard(target)
 
@@ -995,7 +1187,7 @@ class PreviewManager:
             if not self.tools.available:  # before offering a transfer that could not be used
                 raise FfmpegMissingError("ffmpeg_missing")
             if source.type == "mtp":
-                _object_id, size, _suffix = self._transfer_target(source, item)
+                _lrv, size, _suffix = self._transfer_target(source, item)
                 result.update(needs_transfer=True, size=size,
                               estimated_seconds=round(size / MTP_BYTES_PER_SECOND, 1))
                 return result
@@ -1013,20 +1205,24 @@ class PreviewManager:
     def _frames_cached(self, item: Item) -> bool:
         return all(self.cache.has(item.key(f"frame-{i}")) for i in range(FRAME_COUNT))
 
-    def _transfer_target(self, source, item: Item) -> tuple[str, int, str]:
-        """(object id, size, suffix) of what a transfer would copy: the LRV if there is one."""
+    def _transfer_target(self, source, item: Item) -> tuple[bool, int, str]:
+        """(is it the LRV?, size, suffix) of what a transfer would copy: the LRV if there is one.
+
+        Which object that is, is looked up again in the session of the transfer.
+        """
         entry = item.entry
-        if entry["lrv_object_id"]:
+        if entry["lrv"]:
             try:
-                with self._device(source, DEVICE_WAIT, item.path) as dev:
-                    size = dev.object_info(entry["lrv_object_id"]).size
-                if size:
-                    return entry["lrv_object_id"], int(size), ".mp4"
-            except DeviceBusyError:
+                with self._device(source, DEVICE_WAIT, item.path) as phone:
+                    self._locate(phone, item)
+                    lrv = self._beside(phone, item, entry["lrv"])
+                if lrv is not None and lrv.size:
+                    return True, int(lrv.size), ".mp4"
+            except (DeviceBusyError, IndexOutdatedError):
                 raise
             except Exception:  # noqa: BLE001 - fall back to the video itself
                 log.info("size of the LRV next to %s not readable", one_line(item.path), exc_info=True)
-        return entry["object_id"], int(entry["size"]), os.path.splitext(entry["name"])[1] or ".mp4"
+        return False, int(entry["size"]), os.path.splitext(entry["name"])[1] or ".mp4"
 
     def frame(self, source_id: str, path: str, index: int) -> tuple[str, bytes]:
         item = self._item(source_id, path)
@@ -1082,15 +1278,19 @@ class PreviewManager:
             raise WrongKindError("not_a_phone")
         if not self.tools.available:
             raise FfmpegMissingError("ffmpeg_missing")
+        self._check_no_job()
+        lrv, size, suffix = self._transfer_target(source, item)  # may list a large folder: not under the lock
+        self._check_space(size)
         with self._lock:
-            if self.job is not None and not self.job.finished:
-                raise FramesJobBusyError("frames_job_running")
-            object_id, size, suffix = self._transfer_target(source, item)
-            self._check_space(size)
-            job = FramesJob(self, source, item, object_id, size, suffix)
+            self._check_no_job()
+            job = FramesJob(self, source, item, lrv, size, suffix)
             self.job = job
         threading.Thread(target=job.run, daemon=True, name="sizeseeker-frames").start()
         return job
+
+    def _check_no_job(self) -> None:
+        if self.job is not None and not self.job.finished:
+            raise FramesJobBusyError("frames_job_running")
 
     def cancel_frames_job(self) -> bool:
         job = self.job
@@ -1103,6 +1303,7 @@ class PreviewManager:
     def _indexed(self, source_id: str) -> None:
         with self._lock:
             self._declined.discard(source_id)  # indexed again by the user: that includes the tiles
+            self._phone_files.pop(source_id, None)  # older than the index
             if not self.auto:
                 return
             if source_id not in self.pending:

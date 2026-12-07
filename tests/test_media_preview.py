@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -555,7 +556,8 @@ def test_a_run_goes_on_after_locked_files_and_reports_the_retries(media, tmp_pat
     assert (run["state"], run["done"], run["made"], run["errors"]) == ("done", 3, 2, 1)
     assert locked.calls == 5 + 3 + 1 and all(r.exc_info is None for r in caplog.records)
     summary = [r.getMessage() for r in caplog.records if r.getMessage().startswith("previews of")]
-    assert summary == [f"previews of pics ({source_id}): done, 3 of 3 files, 2 made, 1 errors, 6 retries of locked files"]
+    assert summary == [f"previews of pics ({source_id}): done, 3 of 3 files, 2 made, 1 errors, 0 without preview,"
+                       " 6 retries of locked files"]
 
 
 # ---------------------------------------------------------------- background tiles
@@ -626,16 +628,25 @@ DEVICE_THUMB = jpeg_bytes((160, 120), (0, 0, 255))
 
 
 class FakeDevice:
+    """A session with a FakePhone. It ends when the phone is plugged in again."""
+
+    last_failures = 0
+
     def __init__(self, phone):
-        self.phone = phone
+        self.phone, self.plugged = phone, phone.plugged
+
+    def object(self, object_id):
+        if self.plugged != self.phone.plugged:
+            raise OSError("session of an unplugged device")
+        return self.phone.object(object_id)
 
     def thumbnail(self, object_id):
-        self.phone.calls.append(("thumbnail", object_id))
-        return self.phone.thumbs.get(object_id)
+        self.phone.calls.append(("thumbnail", self.object(object_id)))
+        return self.phone.thumbs.get(self.object(object_id))
 
     def read(self, object_id, chunk=1024, limit=None):
-        self.phone.calls.append(("read", object_id))
-        data = self.phone.contents[object_id]
+        self.phone.calls.append(("read", self.object(object_id)))
+        data = self.phone.contents[self.object(object_id)]
         for start in range(0, len(data), self.phone.chunk):
             if self.phone.read_gate is not None:
                 self.phone.reading.set()
@@ -645,20 +656,85 @@ class FakeDevice:
             yield data[start:start + self.phone.chunk]
 
     def object_info(self, object_id):
-        return SimpleNamespace(size=len(self.phone.contents[object_id]))
+        return replace(self.phone.tree[self.object(object_id)][0], id=object_id)
+
+    def children(self, object_id):
+        self.phone.listed.append(self.object(object_id))
+        self.last_failures, found = 0, []
+        for child in self.phone.tree[self.object(object_id)][1]:
+            try:
+                found.append(self.object_info(self.phone.number(child)))
+            except Exception:  # noqa: BLE001 - like wpd.Device
+                self.last_failures += 1
+        return found
 
     def duration(self, object_id):
-        return self.phone.durations.get(object_id)
+        return self.phone.durations.get(self.object(object_id))
 
 
 class FakePhone(FakeMtpSource):
+    """A phone with the files of ``listings``. Their object ids only name the objects in the
+    tests (``calls``, ``listed``, ``contents``, ...): the ids the app gets to see are the same
+    at first, but :meth:`replug` gives every one of them to another file or folder."""
+
     def __init__(self, listings):
         super().__init__(listings)
-        self.calls, self.chunk, self.read_gate, self.fail_at = [], 1024, None, None
+        self.plugged, self.numbers, self.listed = 0, {}, []  # listed: the folders, once per listing
+        self.original_names = {}  # objects whose name on the phone is not the one in the index
+        self._tree, self._tree_of, self._objects = None, None, (None, None, {})
         self.reading = threading.Event()
         self.contents = {"o1": PHOTO, "o3": VIDEO, "g1": VIDEO, "g2": THM, "g3": LRV}
         self.thumbs = {"o1": DEVICE_THUMB, "o3": DEVICE_THUMB, "g1": DEVICE_THUMB}
         self.durations = {"o3": 61.0}
+        self.calls, self.chunk, self.read_gate, self.fail_at = [], 1024, None, None
+
+    @property
+    def tree(self) -> dict:
+        """object -> (wpd.ObjectInfo, [its children]), made from the listings whenever these are replaced."""
+        if self._tree_of is not self.listings:
+            self._tree_of = self.listings
+            self._tree = tree = {wpd.ROOT: (wpd.ObjectInfo("", "", None, None, True), [])}
+            folders = {"": wpd.ROOT}
+            for listing in self.listings:
+                path = ""
+                for part in listing.path.split("/") if listing.path else ():
+                    parent, path = path, f"{path}/{part}" if path else part
+                    last = path == listing.path
+                    if path in folders and not (last and listing.object_id not in (None, folders[path])):
+                        continue
+                    folder = (listing.object_id if last else None) or f"folder {path}"
+                    folders.setdefault(path, folder)
+                    tree[folder] = (wpd.ObjectInfo("", part, None, None, True), [])
+                    tree[folders[parent]][1].append(folder)
+                target = listing.object_id if listing.object_id in tree else folders[listing.path]
+                for f in listing.files:
+                    name = self.original_names.get(f.object_id, f.name)
+                    tree[f.object_id] = (wpd.ObjectInfo("", name, f.size, f.mtime, False), [])
+                    tree[target][1].append(f.object_id)
+        return self._tree
+
+    def number(self, name):
+        return self.numbers.get(name, name)
+
+    def object(self, object_id):
+        if self._objects[0] is not self.tree or self._objects[1] is not self.numbers:
+            self._objects = self.tree, self.numbers, {self.number(name): name for name in self.tree}
+        if object_id not in self._objects[2]:
+            raise OSError("no such object")
+        return self._objects[2][object_id]
+
+    def replug(self, shift=1):
+        """Unplugged and plugged in: new ids, every old one now belongs to something else."""
+        self.plugged += 1
+        names = [name for name in self.tree if name != wpd.ROOT]
+        old = [self.number(name) for name in names]
+        self.numbers = dict(zip(names, old[shift:] + old[:shift]))
+        assert all(self.number(name) != before for name, before in zip(names, old))
+
+    def walk(self, cancel=None, progress=None, want=None):
+        for listing in super().walk(cancel, progress, want):
+            yield FolderListing(listing.path, self.number(listing.object_id), [
+                FileItem(f.name, f.size, f.mtime, self.number(f.object_id)) for f in listing.files], listing.error)
 
     @contextmanager
     def _opened(self):
@@ -741,16 +817,18 @@ def test_mtp_background_tiles(phone_setup):
 
 class FlakyPhone(FakePhone):
     """60 photos. Reading the thumbnail of ``broken`` ones raises like a COMError
-    E_FAIL. ``unplug_at``: the phone is gone from that photo on. ``stale_at``:
-    unplugged and plugged in again there, only sessions opened later still work."""
+    E_FAIL. ``unplug_at``: the phone is gone from that photo on. ``replug_at``:
+    unplugged and plugged in again there, only sessions opened later still work.
+    ``dead``: no thumbnails at all, but everything else answers. ``dead_at``: from
+    that photo on."""
 
-    def __init__(self, broken=(), unplug_at=None, stale_at=None):
-        files = [FileItem(f"p{i:02}.jpg", len(PHOTO), MTIME, f"p{i:02}") for i in range(60)]
+    def __init__(self, broken=(), unplug_at=None, replug_at=None, dead_at=None):
+        files = [FileItem(f"p{i:02}.jpg", len(PHOTO), MTIME + i, f"p{i:02}") for i in range(60)]
         super().__init__([FolderListing("", None, []), FolderListing("DCIM", "d", files)])
         self.contents = {f.object_id: PHOTO for f in files}
         self.broken = {f"p{i:02}" for i in broken}
-        self.unplug_at, self.stale_at = unplug_at, stale_at
-        self.unplugged, self.generation, self.hidden = False, 0, False
+        self.unplug_at, self.replug_at, self.dead_at = unplug_at, replug_at, dead_at
+        self.unplugged, self.dead, self.hidden = False, False, False
 
     @contextmanager
     def _opened(self):
@@ -761,21 +839,31 @@ class FlakyPhone(FakePhone):
             raise OSError("closing an unplugged device fails too")
 
 
-class FlakyDevice(FakeDevice):
-    def __init__(self, phone):
-        super().__init__(phone)
-        self.generation = phone.generation
+def shade(i: int) -> tuple[int, int, int]:
+    """The colour of the device thumbnail of photo ``i``."""
+    return 4 * i, 255 - 4 * i, 128
 
+
+SHADES = {f"p{i:02}": jpeg_bytes((16, 12), shade(i)) for i in range(60)}
+
+
+class FlakyDevice(FakeDevice):
     def thumbnail(self, object_id):
         phone = self.phone
-        phone.calls.append(("thumbnail", object_id))
-        if phone.unplug_at is not None and object_id == f"p{phone.unplug_at:02}":
+        name = self.object(object_id)
+        phone.calls.append(("thumbnail", name))
+        number = int(name[1:])
+        if number == phone.unplug_at:
             phone.unplugged = True
-        if phone.stale_at is not None and object_id == f"p{phone.stale_at:02}" and phone.generation == 0:
-            phone.generation = 1
-        if phone.unplugged or self.generation != phone.generation or object_id in phone.broken:
+        if number == phone.dead_at:
+            phone.dead, phone.dead_at = True, None
+        if number == phone.replug_at:
+            phone.replug_at = None
+            phone.replug()
+            raise RuntimeError("COMError 0x8007001F")
+        if phone.unplugged or phone.dead or name in phone.broken:
             raise RuntimeError("COMError 0x80004005")
-        return DEVICE_THUMB
+        return SHADES[name]
 
     def object_info(self, object_id):
         if self.phone.hidden:
@@ -804,6 +892,7 @@ def test_files_without_device_thumbnail_never_end_the_run_and_are_remembered(tmp
     previews.wait()
     again = previews.status()["run"]
     assert (again["state"], again["done"], again["made"], again["errors"]) == ("done", 60, 0, 0)
+    assert run["no_preview"] == again["no_preview"] == 50
     with pytest.raises(NoPreviewError):  # placeholder at once
         previews.thumb(phone.id, "DCIM/p05.jpg")
     assert phone.calls == []
@@ -829,17 +918,12 @@ def test_phone_unplugged_during_the_run(tmp_path):
     assert (run["state"], run["done"], run["made"], run["errors"]) == ("done", 60, 30, 0)
 
 
-def test_stale_phone_session_does_not_mark_files_as_failed(tmp_path):
-    _previews, run = run_tiles(tmp_path, FlakyPhone(stale_at=10))
-    assert (run["state"], run["made"], run["errors"]) == ("done", 60, 0)
-
-
 def test_unreadable_phone_objects_are_errors_but_not_remembered(tmp_path):
-    phone = FlakyPhone(broken=range(60))
+    phone = FlakyPhone()
     phone.hidden = True  # e.g. the storage is locked: says nothing about the files
     previews, run = run_tiles(tmp_path, phone)
-    assert (run["state"], run["done"], run["errors"]) == ("done", 60, 60)
-    phone.hidden, phone.broken = False, set()
+    assert (run["state"], run["error"], run["done"], run["errors"]) == ("error", "device_error", 20, 20)
+    phone.hidden = False
     previews.start(phone.id)
     previews.wait()
     assert previews.status()["run"]["made"] == 60

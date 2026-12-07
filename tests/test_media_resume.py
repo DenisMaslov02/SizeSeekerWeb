@@ -3,6 +3,7 @@
 import logging
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -63,7 +64,8 @@ def setup(tmp_path):
         return run
 
     previews._start = start
-    yield SimpleNamespace(a=phones[0], b=phones[1], plugged=plugged, media=media, previews=previews, runs=runs)
+    s = SimpleNamespace(a=phones[0], b=phones[1], plugged=plugged, media=media, previews=previews, runs=runs)
+    yield s
     for phone in phones:
         if phone.gate_run is not None:
             phone.gate_run.set()
@@ -163,12 +165,18 @@ def test_an_unreadable_index_does_not_stop_the_others(setup):
 
 
 # ---------------------------------------------------------------- no endless runs
+def delete(phone, *numbers) -> None:
+    """Photos deleted on the phone since it was indexed: errors that are not remembered."""
+    phone.listings = [replace(listing, files=[f for f in listing.files if int(f.object_id[1:]) not in numbers])
+                      for listing in phone.listings]
+
+
 def test_temporary_errors_do_not_start_the_run_again(setup):
     s = setup
-    s.a.broken, s.a.hidden = {f"p{i:02}" for i in range(60)}, True  # errors that are not remembered
-    s.b.broken, s.b.hidden = {"p07"}, True
+    delete(s.a, *range(5, 60))
+    delete(s.b, 7)
     assert look(s) == [s.a.id, s.b.id]
-    assert tiles(s, s.a) == 0 and tiles(s, s.b) == 59
+    assert tiles(s, s.a) == 5 and tiles(s, s.b) == 59
     assert look(s, 10) == []
     replug(s, s.a)
     assert look(s, 5) == [s.a.id]  # once more for plugging in, for this one only
