@@ -32,6 +32,7 @@ const state = {
   expanded: new Map(), // source id -> Set of open folder paths
   selected: null, // { source, path, folderPath, file } shown in the details panel
   previews: null, // last /api/media/previews answer
+  basketOpen: false, // in small windows, where the basket is a bar at the bottom
   build: null, // last build status of /api/media/index
   lastBuild: null, // finished build worth a note
   dist: {
@@ -310,13 +311,24 @@ function buildShell() {
   const basketSum = el("p", { class: "m-basket-sum" });
   const toDistribute = el("button", { class: "btn primary", type: "button", onclick: () => (location.hash = "#/media/distribute") }, t("mToDistribute"));
   const clearBasket = el("button", { class: "btn", type: "button", onclick: confirmClearBasket }, t("mBasketClear"));
+  // small windows only: the basket is a bar at the bottom that opens upwards (see media.css)
+  const basketBarSum = el("span", { class: "m-basket-bar-sum" });
+  const basketToggle = el(
+    "button",
+    { class: "btn icon-btn small m-basket-toggle", type: "button", "aria-controls": "m-basket-body", "aria-label": t("mBasketShow"), title: t("mBasketShow"), onclick: () => setBasketOpen(!state.basketOpen) },
+    icon("chevron"),
+  );
   const basketAside = el(
     "aside",
     { class: "m-col m-basket", "aria-labelledby": "m-basket-title" },
-    el("div", { class: "m-col-head" }, basketTitle, basketCount),
-    basketEmpty,
-    basketList,
-    el("div", { class: "m-basket-foot" }, basketSum, toDistribute, clearBasket),
+    el("div", { class: "m-col-head" }, basketTitle, basketCount, basketBarSum, basketToggle),
+    el(
+      "div",
+      { class: "m-basket-body", id: "m-basket-body" },
+      basketEmpty,
+      basketList,
+      el("div", { class: "m-basket-foot" }, basketSum, toDistribute, clearBasket),
+    ),
   );
 
   const collect = el("div", { class: "m-layout" }, sourcesAside, gallery, details, basketAside);
@@ -329,7 +341,7 @@ function buildShell() {
   shell = {
     root, lang: getLang(), steps, collect, dist, overview, sourcesAside, sourceList, sourceBody, status, tree, addInput, ffmpegNote, cacheText, cacheButton,
     title, meta, offline, gridButton, listButton, sortSelect, addAll, chip, subfolders, galleryBody,
-    details, basketCount, basketEmpty, basketList, basketSum, toDistribute, clearBasket, basketTitle, lightbox,
+    details, basketAside, basketCount, basketBarSum, basketToggle, basketEmpty, basketList, basketSum, toDistribute, clearBasket, basketTitle, lightbox,
     tiles: new Map(), // basket key -> tile refs of the shown folder
     failed: new Map(), // basket key -> tile refs whose picture was given up for now
     heads: new Map(), // recording key -> info line of its heading
@@ -341,6 +353,7 @@ function buildShell() {
 
   sortSelect.value = state.sort;
   syncMode();
+  setBasketOpen(state.basketOpen);
   renderSources();
   renderStepCounts();
   shell.sourcesReady = loadSources(true);
@@ -1246,6 +1259,7 @@ function openDetails(ref, opener) {
   state.selected = { entry: ref.entry, file: ref.file, folderPath: ref.folderPath };
   shell.detailsOpener = opener;
   shell.detailsKey = ref.key;
+  setBasketOpen(false); // in small windows it would cover them
   renderDetails();
   syncSelected();
   shell.details.querySelector("h2")?.focus();
@@ -1504,11 +1518,17 @@ function basketSumText() {
   return t(basket.count === 1 ? "mBasketSumOne" : "mBasketSum", { count: formatNumber(basket.count), size: formatSize(basket.totalSize) });
 }
 
+function setBasketOpen(open) {
+  state.basketOpen = open;
+  shell.basketAside.classList.toggle("open", open);
+  shell.basketToggle.setAttribute("aria-expanded", String(open));
+}
+
 function renderBasket() {
   const items = basket.list();
   shell.basketCount.textContent = formatNumber(items.length);
   shell.basketEmpty.hidden = items.length > 0;
-  shell.basketSum.textContent = basketSumText();
+  shell.basketSum.textContent = shell.basketBarSum.textContent = basketSumText();
   shell.toDistribute.disabled = !items.length;
   shell.clearBasket.disabled = !items.length;
   shell.basketList.replaceChildren(...items.map((item) => {
@@ -2270,6 +2290,25 @@ basket.onChange(({ type, keys }) => {
     if (ref) syncTile(ref);
   }
   shell.syncDetailsToggle?.();
+});
+
+// ------------------------------------------------------------------ small windows
+// There the details lie over the gallery, below the top bar (whose height depends on the width).
+const smallWindow = window.matchMedia("(max-width: 1150px)"); // as in media.css
+const topbar = document.querySelector(".topbar");
+new ResizeObserver(() => document.documentElement.style.setProperty("--topbar-height", `${topbar.offsetHeight}px`)).observe(topbar);
+
+/** Escape closes what lies on top: the opened basket, then the details. */
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.repeat || event.defaultPrevented || !smallWindow.matches || !shell?.root.isConnected || shell.collect.hidden) return;
+  if (document.querySelector("dialog[open]") || event.target.closest?.("select")) return; // they close themselves
+  if (state.basketOpen) {
+    const focused = shell.basketAside.contains(document.activeElement);
+    setBasketOpen(false);
+    if (focused) shell.basketToggle.focus();
+  } else if (state.selected) {
+    closeDetails();
+  }
 });
 
 /** Another tab may have changed the plan meanwhile. */

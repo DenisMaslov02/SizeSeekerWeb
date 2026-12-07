@@ -202,6 +202,8 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 .m-details .m-note { margin: 0 0 12px; }
 
 /* ---------------------------------------------------------------- basket */
+.m-basket-body { display: contents; }
+.m-basket-bar-sum, .m-basket-toggle { display: none; } /* small windows only */
 .m-basket-count { padding: 0 10px; border-radius: 999px; background: var(--surface-2); font-size: 13px; font-variant-numeric: tabular-nums; }
 .m-basket-empty { margin: 0 0 10px; padding: 14px; border: 1px dashed var(--border); border-radius: 8px; color: var(--muted); font-size: 13px; }
 .m-basket-list { min-height: 0; overflow-y: auto; list-style: none; margin: 0 -4px; padding: 4px; display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
@@ -349,8 +351,39 @@ button.m-target-name:hover { background: var(--surface-2); }
   .m-col { position: static; max-height: none; }
   .m-sources { flex: 1 1 260px; }
   .m-gallery { flex: 999 1 420px; }
-  .m-details, .m-basket { flex: 1 1 300px; }
   .m-dist.viewing .m-dist-basket, .m-dist.viewing .m-dist-targets { flex: 1 1 340px; }
   .m-dist .m-col { max-height: 70vh; }
-  .m-basket-list { max-height: 60vh; }
+
+  /* the details slide in from the right over the gallery */
+  .m-details {
+    position: fixed; z-index: 3; top: var(--topbar-height, 57px); right: 0; bottom: var(--basket-bar); width: min(380px, 100%);
+    border-width: 0 0 0 1px; border-radius: 0; box-shadow: -8px 0 30px rgb(0 0 0 / 25%); animation: m-slide-in 0.18s ease-out;
+  }
+
+  /* the basket is a bar at the bottom that opens upwards */
+  :root { --basket-bar: 50px; }
+  .m-basket {
+    position: fixed; z-index: 4; inset: auto 0 0; max-height: min(60vh, 100vh - var(--topbar-height, 57px));
+    padding: 0 20px; border-width: 1px 0 0; border-radius: 0; box-shadow: 0 -4px 16px rgb(0 0 0 / 12%);
+  }
+  .m-basket .m-col-head { position: relative; flex: none; height: calc(var(--basket-bar) - 1px); margin: 0; justify-content: flex-start; gap: 12px; }
+  .m-basket-count, .m-basket-sum { display: none; }
+  .m-basket-bar-sum { display: inline; font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .m-basket-toggle { display: inline-flex; margin-left: auto; }
+  .m-basket-toggle::after { content: ""; position: absolute; inset: 0; } /* the whole bar is the button */
+  .m-basket-toggle .icon { transform: rotate(-90deg); }
+  .m-basket-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
+  .m-basket-body { display: none; }
+  .m-basket.open .m-basket-body { display: flex; flex-direction: column; min-height: 0; padding: 4px 0 14px; }
+  .m-basket-list { grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); }
+  .m-basket-empty { margin: 0; }
+  .m-basket-foot { flex-direction: row; flex-wrap: wrap; }
+
+  /* nothing stays behind the bar */
+  .m-layout:not(.m-dist) { padding-bottom: var(--basket-bar); }
+  html:has(.m-layout:not([hidden]) > .m-basket) { scroll-padding-bottom: calc(var(--basket-bar) + 8px); }
+  body:has(.m-layout:not([hidden]) > .m-basket) .toast { z-index: 6; bottom: calc(var(--basket-bar) + 12px); }
 }
+@media (max-width: 750px) { .m-sources { max-height: 36vh; } } /* above the gallery now, which stays in sight */
+@keyframes m-slide-in { from { transform: translateX(100%); } }
+@media (prefers-reduced-motion: reduce) { .m-details { animation: none; } }
