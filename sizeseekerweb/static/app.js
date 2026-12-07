@@ -1,12 +1,13 @@
 import { formatDuration, formatNumber, formatPercent, formatSize, formatTime, getLang, setLang, t } from "./i18n.js";
 import { squarify } from "./treemap.js";
-import { api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
+import { POLL_IDLE_MS, SOURCES_EVERY, api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
 import { renderMedia } from "./media.js";
 
 const view = document.getElementById("view");
 
 const TREEMAP_MAX = 120;
 const POLL_MS = 400;
+const PHONES_MS = POLL_IDLE_MS * SOURCES_EVERY; // as often as the media area looks for sources
 
 // UI state that survives navigation between folders.
 const ui = { filter: "", sort: "size-desc", tab: "contents", query: "", searchKind: "all", dupQuery: "", dupKind: "all" };
@@ -85,14 +86,47 @@ async function renderDrives(token) {
   const list = el("ul", { class: "drives" }, cards);
   const none = drives.length ? null : message(t("noDrives"));
   setView(searchPanel(token), drivesHeader(token, markScanned), none ?? list);
+  watchPhones(token, list, none); // asking a phone takes a moment or fails: the drives do not wait for it
+}
 
-  // Asking a phone takes a moment or fails: the drives do not wait for it.
-  const sources = await api("GET", "/api/media/sources").catch(() => []);
-  if (token !== renderToken) return;
-  const phones = sources.filter((s) => s.type === "mtp" && s.connected);
-  if (!phones.length) return;
-  list.append(...phones.map(phoneCard));
-  none?.replaceWith(list);
+let sourcesRequest = null; // the one going on; a page opened again meanwhile waits for it, too
+
+/** Keeps the phones behind the drives up to date while the page is shown; everything else stays as it is. */
+async function watchPhones(token, list, none) {
+  const cards = new Map(); // source id -> { li, facts }
+  while (token === renderToken) {
+    sourcesRequest ??= api("GET", "/api/media/sources").catch(() => null).finally(() => (sourcesRequest = null));
+    const sources = await sourcesRequest;
+    if (token !== renderToken) return;
+    if (sources) showPhones(sources.filter((s) => s.type === "mtp" && s.connected), cards, list, none);
+    await new Promise((resolve) => setTimeout(resolve, PHONES_MS));
+  }
+}
+
+function showPhones(phones, cards, list, none) {
+  const ids = new Set(phones.map((p) => p.id));
+  for (const [id, { li }] of cards) {
+    if (ids.has(id)) continue;
+    if (li.contains(document.activeElement)) view.focus({ preventScroll: true });
+    li.remove();
+    cards.delete(id);
+  }
+  for (const phone of phones) {
+    const facts = JSON.stringify([phone.name, phone.free, phone.total]);
+    const known = cards.get(phone.id);
+    if (known?.facts === facts) continue;
+    const li = phoneCard(phone);
+    if (known) {
+      known.li.firstChild.replaceChildren(...li.firstChild.childNodes); // the link stays, and the focus with it
+      known.facts = facts;
+    } else {
+      list.append(li);
+      cards.set(phone.id, { li, facts });
+    }
+  }
+  if (!none) return;
+  if (cards.size) none.replaceWith(list);
+  else list.replaceWith(none);
 }
 
 function driveCard(href, iconName, name, label, ...details) {

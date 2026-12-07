@@ -1,6 +1,9 @@
 // Small helpers shared by the views (app.js, media.js).
 import { t } from "./i18n.js";
 
+export const POLL_IDLE_MS = 4000; // the media area asks this often while nothing is going on ...
+export const SOURCES_EVERY = 4; // ... and every so many times for the sources, too (device plugged in?)
+
 const crumbs = document.getElementById("crumbs");
 const toast = document.getElementById("toast");
 

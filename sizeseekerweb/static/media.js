@@ -3,14 +3,12 @@
 // "Verteilen" - a target folder for each collected file; step 3 "Übersicht" -
 // the plan at a glance. The plan is only shown and remembered, never executed.
 import { formatDuration, formatNumber, formatSize, formatTime, getLang, t } from "./i18n.js";
-import { api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
+import { POLL_IDLE_MS, SOURCES_EVERY, api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
 import { basket, basketKey } from "./basket.js";
 
 const view = document.getElementById("view");
 
 const POLL_BUSY_MS = 1000;
-const POLL_IDLE_MS = 4000;
-const SOURCES_EVERY = 4; // idle polls between two reloads of the source list (device plugged in?)
 const RETRY_GIVEN_UP_MS = 30000; // while previews are being made, given up tiles get one more try this often
 const RETRY_DELAYS = [1000, 2000, 4000, 8000, 16000]; // before each new try of a picture that failed for now
 const RETRY_TICK_MS = 500;

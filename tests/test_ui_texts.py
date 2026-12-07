@@ -8,6 +8,7 @@ from sizeseekerweb.app import STATIC_DIR
 from sizeseekerweb.media_preview import DEVICE_FAILED, INDEX_OUTDATED, SOURCE_GONE
 
 MEDIA_JS = (STATIC_DIR / "media.js").read_text(encoding="utf-8")
+APP_JS = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
 I18N_JS = (STATIC_DIR / "i18n.js").read_text(encoding="utf-8")
 
 
@@ -73,3 +74,10 @@ def test_network_folders_are_shown_as_not_allowed():
 def test_missing_previews_can_be_continued():
     assert texts("mPreviewsResume") == ["Vorschauen fortsetzen", "Continue previews"]
     assert re.search(r"prevResume\.hidden = !\(source\?\.connected && source\.index && .*p\.missing\.count > 0\);", MEDIA_JS)
+
+
+def test_drives_look_for_phones_as_often_as_the_media_area():
+    assert "const PHONES_MS = POLL_IDLE_MS * SOURCES_EVERY;" in APP_JS and "setTimeout(resolve, PHONES_MS)" in APP_JS
+    for script in (APP_JS, MEDIA_JS):  # one place for both numbers: ui.js
+        assert re.search(r"^import \{ POLL_IDLE_MS, SOURCES_EVERY, .*\./ui\.js", script, re.MULTILINE)
+        assert not re.search(r"const (POLL_IDLE_MS|SOURCES_EVERY)\b", script)
