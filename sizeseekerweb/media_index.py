@@ -261,6 +261,12 @@ class MediaIndexManager:
             raise UnknownSourceError(source_id)
         return self.base / source_id / INDEX_FILE
 
+    @property
+    def indexing(self) -> str | None:
+        """Id of the source being indexed right now."""
+        build = self.build
+        return build.description["id"] if build is not None and not build.finished else None
+
     # -- sources
     def _stored_info(self, source_id: str) -> dict | None:
         path = self._index_file(source_id)
@@ -281,7 +287,7 @@ class MediaIndexManager:
         info = json.loads(row[0])
         return info if info.get("version") == FORMAT_VERSION else None
 
-    def _indexed_ids(self) -> list[str]:
+    def indexed_ids(self) -> list[str]:
         try:
             names = os.listdir(self.base)
         except OSError:
@@ -290,10 +296,9 @@ class MediaIndexManager:
 
     def sources(self) -> list[dict]:
         live = {s.id: s for s in self.provider.sources()}
-        build = self.build
-        running = build.description["id"] if build is not None and not build.finished else None
+        running = self.indexing
         result = []
-        for source_id in list(live) + [i for i in self._indexed_ids() if i not in live]:
+        for source_id in list(live) + [i for i in self.indexed_ids() if i not in live]:
             info = self._stored_info(source_id)
             if source_id in live:
                 item = live[source_id].describe()

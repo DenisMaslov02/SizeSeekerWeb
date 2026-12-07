@@ -66,6 +66,7 @@ LOCK = threading.RLock()
 around several steps, e.g. a whole transfer)."""
 LIST_WAIT = 1.0  # list_devices() waits this long for LOCK, then answers from the last list
 _last_devices: list = []
+_reported: dict[str, str] = {}  # device id ("" = the list itself) -> error in the log
 
 
 def _locked(method):
@@ -253,7 +254,8 @@ def list_devices() -> list[DeviceInfo]:
     """All WPD devices with protocol and storage space (opened read-only).
 
     While another WPD access holds :data:`LOCK` (e.g. a file transfer) the
-    devices found last time are returned instead of waiting for it.
+    devices found last time are returned instead of waiting for it. A list that
+    failed is empty, but not remembered as "nothing connected".
     """
     if _api() is None:
         return []
@@ -261,13 +263,23 @@ def list_devices() -> list[DeviceInfo]:
         return list(_last_devices)
     try:
         devices = _list_devices()
+        if devices is None:
+            return []
         _last_devices[:] = devices
         return devices
     finally:
         LOCK.release()
 
 
-def _list_devices() -> list[DeviceInfo]:
+def _report(key: str, level: int, text: str, exc: Exception) -> None:
+    """Log an error once until it changes: the devices are listed every few seconds."""
+    if _reported.get(key) != repr(exc):
+        _reported[key] = repr(exc)
+        log.log(level, text, exc_info=exc)
+
+
+def _list_devices() -> list[DeviceInfo] | None:
+    """None if Windows could not list the devices."""
     _init_thread()
     _comtypes, _cc, api, _types = _api()
     try:
@@ -277,9 +289,11 @@ def _list_devices() -> list[DeviceInfo]:
         except Exception:  # noqa: BLE001 - only refreshes the cached list
             pass
         ids = _device_ids(mgr)
-    except Exception:  # noqa: BLE001
-        log.warning("could not list WPD devices", exc_info=True)
-        return []
+    except Exception as exc:  # noqa: BLE001
+        _report("", logging.WARNING, "could not list WPD devices", exc)
+        return None
+    _reported.pop("", None)
+    known = {d.id: d for d in _last_devices if d.protocol}
     devices = []
     for dev_id in ids:
         info = DeviceInfo(dev_id, "", "", "", "", "", None, None)
@@ -296,8 +310,10 @@ def _list_devices() -> list[DeviceInfo]:
                 info.serial = props.get("serial") or ""
                 info.name = info.name or props.get("name") or ""
                 info.total, info.free = dev.space()
-        except Exception:  # noqa: BLE001 - locked phone, unplugged meanwhile, ...
-            log.info("could not open WPD device", exc_info=True)
+            _reported.pop(dev_id, None)
+        except Exception as exc:  # noqa: BLE001 - locked phone, unplugged meanwhile, ...
+            _report(dev_id, logging.INFO, "could not open WPD device", exc)
+            info = known.get(dev_id, info)  # still plugged in, only busy: what it said before
         devices.append(info)
     return devices
 

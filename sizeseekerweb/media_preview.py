@@ -10,6 +10,9 @@ resource, or a whole file when that is explicitly asked for).
 ffmpeg/ffprobe are looked up bundled (PyInstaller), in ``packaging/ffmpeg``
 (development, see ``packaging/build.ps1``) and on PATH. Without them the app
 works as before, only videos get no previews.
+
+Tiles are made in the background after a source was indexed. The running app
+also goes on by itself where tiles are missing (:meth:`PreviewManager.watch`).
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from . import child_job, wpd
-from .media_index import MediaIndexManager, SourceDisconnectedError, UnknownSourceError
+from .media_index import MediaIndexManager, NotIndexedError, SourceDisconnectedError, UnknownSourceError
 from .media_sources import LocalSource
 from .system import one_line
 
@@ -55,6 +58,8 @@ SPACE_RESERVE = 512 * 1024 * 1024        # left free on the data drive after a t
 DEVICE_WAIT = 0.5      # on-demand requests wait this long for the phone, then answer "busy"
 SOURCES_TTL = 5.0      # seconds the list of connected sources is reused
 SIZE_TTL = 5.0         # seconds the cache size is reused
+WATCH_INTERVAL = 20.0  # seconds between two looks for plugged in sources (opens the phone for a moment)
+UNPLUGGED_AFTER = 2    # looks in a row without a source: one can fail while the phone is busy
 SOURCE_GONE = "source_disconnected"  # error code of a run, translated by the UI
 CREATE_NO_WINDOW = 0x08000000
 DB_FILE = "previews.sqlite"
@@ -294,6 +299,13 @@ class PreviewCache:
     def has(self, key: str) -> bool:
         return self.path(key).is_file()
 
+    def keys(self) -> set[str]:
+        """The keys of all cached files, read in one go."""
+        try:
+            return {name[:-4] for name in os.listdir(self.folder) if name.endswith(".jpg")}
+        except OSError:
+            return set()
+
     def get(self, key: str) -> bytes | None:
         try:
             return self.path(key).read_bytes()
@@ -445,6 +457,11 @@ class PreviewCache:
             row = db.execute("SELECT reason FROM failures WHERE key = ?", (key,)).fetchone()
         return row[0] if row else None
 
+    def failures(self) -> set[str]:
+        """The keys of all failed previews, read in one go."""
+        with self._db(False) as db:
+            return set() if db is None else {row[0] for row in db.execute("SELECT key FROM failures")}
+
 
 def _check_jpeg(path: Path) -> None:
     try:
@@ -523,6 +540,8 @@ class PreviewRun:
         log.info("previews of %s (%s): %s, %d of %d files, %d made, %d errors, %d retries of locked files",
                  one_line(self.source.name), self.source.id, one_line(f"{outcome} ({message})" if message else outcome),
                  self.done, self.total, self.made, self.errors, self.manager.cache.retries - retries)
+        if message == SOURCE_GONE and self.made:
+            self.manager._unplugged(self.source.id)
         self.state = outcome
 
     def _loop(self, dev) -> str:
@@ -620,6 +639,11 @@ class FramesJob:
 
 
 # ---------------------------------------------------------------- manager
+def _ready(source) -> bool:
+    """Connected and readable: a phone shows no storage until it is unlocked."""
+    return source.connected and (source.type != "mtp" or source.space()[0] is not None)
+
+
 class PreviewManager:
     """Previews of all media sources; registers itself as ``media.previews``."""
 
@@ -635,6 +659,12 @@ class PreviewManager:
         self.pending: list[str] = []
         self._lock = threading.RLock()
         self._sources: tuple[float, dict] = (-1e9, {})
+        self._stop: threading.Event | None = None  # of the watcher
+        self._resumed: set[str] = set()       # had their run since they were plugged in (or the app started)
+        self._declined: set[str] = set()      # cancelled by the user: no run on its own until the next start
+        self._absent: dict[str, int] = {}     # resumed sources: looks in a row without them
+        self._cleared = False                 # the cache was emptied: do not fill it again at once
+        self._epoch = 0                       # changes whenever the user or a run changes the situation
         media.previews = self
         media.on_indexed = self._indexed
         self.cache.discard_leftovers()
@@ -1071,68 +1101,202 @@ class PreviewManager:
 
     # -- background tiles
     def _indexed(self, source_id: str) -> None:
-        if not self.auto:
-            return
-        try:
-            self.start(source_id)
-        except PreviewsBusyError:
-            with self._lock:
-                if source_id not in self.pending:
-                    self.pending.append(source_id)
-        except (SourceDisconnectedError, UnknownSourceError):
-            pass
+        with self._lock:
+            self._declined.discard(source_id)  # indexed again by the user: that includes the tiles
+            if not self.auto:
+                return
+            if source_id not in self.pending:
+                self.pending.append(source_id)
+            self._start_next()
 
     def start(self, source_id: str) -> PreviewRun:
+        """A run the user asked for."""
         with self._lock:
-            if self.run is not None and not self.run.finished:
+            run = self._start(source_id)
+            self._declined.discard(source_id)
+        return run
+
+    def _start(self, source_id: str) -> PreviewRun:
+        with self._lock:
+            if self._running():
                 raise PreviewsBusyError("previews_running")
             self._sources = (-1e9, {})  # fresh list: the source was just indexed / chosen
             source = self._source(source_id)
             entries = self.media.media_files(source_id)  # raises for unknown / not indexed
             if source is None or not source.connected:
                 raise SourceDisconnectedError(source_id)
-            if source_id in self.pending:
-                self.pending.remove(source_id)
             run = PreviewRun(self, source, entries)
             self.run = run
+            if source_id in self.pending:
+                self.pending.remove(source_id)
+            self._resumed.add(source_id)
+            self._absent.pop(source_id, None)
+            self._epoch += 1
         threading.Thread(target=self._run, args=(run,), daemon=True, name="sizeseeker-previews").start()
         return run
 
     def _run(self, run: PreviewRun) -> None:
         run.run()
-        while True:
-            with self._lock:
-                if run.state == "cancelled" or not self.pending:
-                    return
-                source_id = self.pending.pop(0)
-            try:
-                self.start(source_id)
-                return
-            except Exception:  # noqa: BLE001 - next one
-                log.info("queued preview run not started", exc_info=True)
+        self._start_next()
+
+    def _running(self) -> bool:
+        return self.run is not None and not self.run.finished
+
+    def _start_next(self) -> None:
+        """The first waiting source that can be started, unless a run is going on.
+
+        A source leaves the queue when its run is there, all under the lock, so
+        that neither :meth:`cancel` nor the status can miss it.
+        """
+        with self._lock:
+            while self.pending and not self._running():
+                source_id = self.pending[0]
+                try:
+                    if self.media.indexing == source_id:  # queued again when that is done
+                        self._unplugged(source_id)
+                    else:
+                        self._start(source_id)
+                except SourceDisconnectedError:
+                    log.info("previews of %s not started: not connected", source_id)
+                    self._unplugged(source_id)
+                except (UnknownSourceError, NotIndexedError):
+                    log.info("previews of %s not started: no longer indexed", source_id)
+                except Exception:  # noqa: BLE001 - next one
+                    log.info("previews of %s not started", source_id, exc_info=True)
+                if source_id in self.pending:
+                    self.pending.remove(source_id)
 
     def cancel(self) -> bool:
+        """End the run and the queue; none of these sources starts by itself again (see ``_declined``)."""
         with self._lock:
+            self._epoch += 1
+            stopped = list(self.pending)
             self.pending.clear()
-            run = self.run
-        if run is None or run.finished:
-            return False
-        run.cancel()
-        return True
+            if self._running():
+                self.run.cancel()
+                stopped.append(self.run.source.id)
+            self._declined.update(stopped)
+        return bool(stopped)
+
+    # -- going on by itself
+    def watch(self, interval: float = WATCH_INTERVAL) -> None:
+        """From now on make missing tiles: at once, and whenever an indexed source is plugged in.
+
+        Called by the app only. Creating a manager never looks at drives or phones.
+        """
+        with self._lock:
+            if self._stop is not None:
+                return
+            self._stop = stop = threading.Event()
+        threading.Thread(target=self._watch, args=(stop, interval), daemon=True,
+                         name="sizeseeker-preview-watch").start()
+
+    def stop_watching(self) -> None:
+        with self._lock:
+            stop, self._stop = self._stop, None
+        if stop is not None:
+            stop.set()
+
+    def _watch(self, stop: threading.Event, interval: float) -> None:
+        reported = None
+        while not stop.is_set():
+            try:
+                self.resume()
+                reported = None
+            except Exception as exc:  # noqa: BLE001 - the next look may work
+                if repr(exc) != reported:  # not the same traceback every few seconds
+                    log.warning("could not look for missing previews", exc_info=True)
+                reported = repr(exc)
+            stop.wait(interval)
+
+    def resume(self) -> list[str]:
+        """One look of the watcher: queues connected, indexed sources without all their tiles.
+
+        Every source gets one such run per start of the app and per plugging in,
+        not more: files that fail only for now would start it over and over.
+        """
+        with self._lock:
+            if self._occupied():
+                return []
+            epoch = self._epoch
+            indexed = set(self.media.indexed_ids()) - self._declined
+        if not indexed:
+            return []
+        ready = {s.id: s for s in self.media.provider.sources() if _ready(s)}
+        with self._lock:
+            if epoch != self._epoch:
+                return []
+            self._note_absent(ready)
+            if self._cleared:
+                self._cleared = False
+                self._resumed.update(ready)
+            new = [s for s in ready.values() if s.id in indexed and s.id not in self._resumed]
+        if not new:
+            return []
+        cached, failed = self.cache.keys(), self.cache.failures()
+        missing = {s.id: self._missing(s, cached, failed) for s in new}
+        with self._lock:
+            if epoch != self._epoch or self._occupied():
+                return []  # something happened meanwhile: the next look decides
+            self._resumed.update(missing)
+            found = [source_id for source_id, count in missing.items() if count]
+            for source_id in found:
+                log.info("%d previews of %s (%s) are missing: going on", missing[source_id],
+                         one_line(ready[source_id].name), source_id)
+            self.pending.extend(found)
+            self._start_next()
+        return found
+
+    def _occupied(self) -> bool:
+        return (self._running() or bool(self.pending) or self.media.indexing is not None
+                or (self.job is not None and not self.job.finished))
+
+    def _unplugged(self, source_id: str) -> None:
+        """The next time the source is seen counts as plugged in."""
+        with self._lock:
+            self._resumed.discard(source_id)
+            self._absent.pop(source_id, None)
+
+    def _note_absent(self, ready: dict) -> None:
+        for source_id in list(self._resumed):
+            if source_id in ready:
+                self._absent.pop(source_id, None)
+                continue
+            self._absent[source_id] = self._absent.get(source_id, 0) + 1
+            if self._absent[source_id] >= UNPLUGGED_AFTER:
+                self._unplugged(source_id)
+
+    def _missing(self, source, cached: set[str], failed: set[str]) -> int:
+        """How many tiles of ``source`` are neither cached nor known to fail, and can be made."""
+        try:
+            entries = self.media.media_files(source.id)
+        except (sqlite3.Error, UnknownSourceError, NotIndexedError):
+            log.warning("unreadable media index of %s", source.id)
+            return 0
+        no_ffmpeg = source.type != "mtp" and not self.tools.available
+        count = 0
+        for e in entries:
+            if no_ffmpeg and e["kind"] == "video" and not e["thm"]:
+                continue
+            key = cache_key(source.id, e["path"], e["size"], e["mtime"], "thumb")
+            count += key not in cached and key not in failed
+        return count
 
     def wait(self, timeout: float = 60) -> None:
         """Until no run or job is going on (tests)."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            run, job = self.run, self.job
-            if (run is None or run.finished) and (job is None or job.finished) and not self.pending:
-                return
+            with self._lock:
+                if not self._running() and not self.pending and (self.job is None or self.job.finished):
+                    return
             time.sleep(0.02)
 
     def clear_cache(self) -> None:
         with self._lock:
-            if (self.run is not None and not self.run.finished) or (self.job is not None and not self.job.finished):
+            if self._running() or (self.job is not None and not self.job.finished):
                 raise PreviewsBusyError("previews_running")
+            self._epoch += 1
+            self._cleared = True
             self.cache.clear()
 
     def status(self) -> dict:

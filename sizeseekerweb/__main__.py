@@ -105,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     log.info("SizeSeekerWeb %s listening on %s", __version__, url)
     if scan_on_start(app):
         log.info("scanning all drives on start")
+    app.state.media.previews.watch()  # goes on with missing previews
 
     if not args.no_browser:
         webbrowser.open(url)
@@ -120,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
 
         run_tray(url)  # blocks until "Quit"
 
+    app.state.media.previews.stop_watching()
     server.should_exit = True
     thread.join(10)
     log.info("stopped")
