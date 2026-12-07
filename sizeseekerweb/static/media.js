@@ -787,6 +787,7 @@ function openFolder(sourceId, path) {
   const sameFolder = sourceId === state.sourceId && path === state.path && state.folder?.source === sourceId && state.folder?.path === path;
   state.sourceId = sourceId;
   state.path = path;
+  if (state.selected && (state.selected.entry.source !== sourceId || state.selected.folderPath !== path)) leaveDetails();
   renderSources();
   renderCrumbs();
   updateIndexBox();
@@ -1249,14 +1250,27 @@ function openDetails(ref, opener) {
   shell.details.querySelector("h2")?.focus();
 }
 
-function closeDetails() {
+function emptyDetails() {
   state.selected = null;
-  detailsSeq++;
+  detailsSeq++; // late answers no longer count
   shell.details.hidden = true;
   shell.details.replaceChildren();
   syncSelected();
+}
+
+function closeDetails() {
+  emptyDetails();
   const opener = shell.detailsOpener?.isConnected ? shell.detailsOpener : shell.tiles.get(shell.detailsKey)?.open;
   opener?.focus();
+}
+
+/** Another folder or source is opened: its files have nothing to do with the open details. */
+function leaveDetails() {
+  const { details, lightbox } = shell;
+  if (lightbox.dialog.open) lightbox.dialog.close(); // gives the focus back to the details
+  const focused = details.contains(document.activeElement);
+  emptyDetails();
+  if (focused) view.focus({ preventScroll: true }); // the tile it was opened from is going away, too
 }
 
 function renderDetails() {
