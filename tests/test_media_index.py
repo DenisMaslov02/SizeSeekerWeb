@@ -188,6 +188,7 @@ def test_reindex_replaces_the_index(media, media_tree):
 
 
 def test_index_stays_readable_when_the_folder_is_gone(media, media_tree):
+    media.previews.auto = False  # previews made in the background would keep files open that are deleted here
     source_id = index_folder(media, media_tree)
     shutil.rmtree(media_tree)  # "unplugged" (inside tmp_path)
     [listed] = [s for s in media.sources() if s["id"] == source_id]
