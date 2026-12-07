@@ -94,10 +94,11 @@ a { color: var(--accent); }
   display: flex; align-items: center; gap: 6px; overflow-x: auto;
   white-space: nowrap; color: var(--muted);
 }
+.crumbs:empty { display: none; } /* no landmark and, in small windows, no row without a path */
 .crumbs a { color: var(--muted); text-decoration: none; padding: 2px 4px; border-radius: 4px; }
 .crumbs a:hover { color: var(--text); background: var(--surface-2); }
 .crumbs [aria-current] { color: var(--text); font-weight: 600; }
-.lang { display: flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.lang { display: flex; margin-left: auto; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .lang button {
   border: 0; background: transparent; color: var(--muted);
   padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer;

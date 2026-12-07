@@ -3,11 +3,10 @@
 // "Verteilen" - a target folder for each collected file; step 3 "Übersicht" -
 // the plan at a glance. The plan is only shown and remembered, never executed.
 import { formatDuration, formatNumber, formatSize, formatTime, getLang, t } from "./i18n.js";
-import { api, el, icon, reveal, showToast } from "./ui.js";
+import { api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
 import { basket, basketKey } from "./basket.js";
 
 const view = document.getElementById("view");
-const crumbs = document.getElementById("crumbs");
 
 const POLL_BUSY_MS = 1000;
 const POLL_IDLE_MS = 4000;
@@ -407,19 +406,16 @@ function renderStepCounts() {
 }
 
 function renderCrumbs() {
-  const items = [el("a", { href: "#/media" }, t("media"))];
-  const source = sourceById(state.sourceId);
-  if (state.sourceId && !shell.collect.hidden) {
-    const sep = () => el("span", { class: "sep", "aria-hidden": "true" }, "›");
-    const parts = state.path ? state.path.split("/") : [];
-    items.push(sep(), parts.length ? el("a", { href: mediaHref(state.sourceId) }, source?.name ?? state.sourceId)
-      : el("span", { "aria-current": "page" }, source?.name ?? state.sourceId));
-    parts.forEach((part, i) => {
-      const path = parts.slice(0, i + 1).join("/");
-      items.push(sep(), i === parts.length - 1 ? el("span", { "aria-current": "page" }, part) : el("a", { href: mediaHref(state.sourceId, path) }, part));
-    });
+  if (!state.sourceId || shell.collect.hidden) {
+    showCrumbs();
+    return;
   }
-  crumbs.replaceChildren(...items);
+  const parts = state.path ? state.path.split("/") : [];
+  const unnamed = state.sourcesJson ? state.sourceId : "…"; // the list of sources may take a moment
+  showCrumbs([
+    [sourceById(state.sourceId)?.name ?? unnamed, mediaHref(state.sourceId)],
+    ...parts.map((part, i) => [part, mediaHref(state.sourceId, parts.slice(0, i + 1).join("/"))]),
+  ]);
 }
 
 // ------------------------------------------------------------------ sources

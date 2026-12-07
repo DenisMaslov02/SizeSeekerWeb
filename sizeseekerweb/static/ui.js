@@ -1,6 +1,7 @@
 // Small helpers shared by the views (app.js, media.js).
 import { t } from "./i18n.js";
 
+const crumbs = document.getElementById("crumbs");
 const toast = document.getElementById("toast");
 
 export function el(tag, attrs = {}, ...children) {
@@ -47,6 +48,15 @@ export function icon(name, cls = "icon") {
   const span = el("span", { class: cls, "aria-hidden": "true" });
   span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.other}</svg>`;
   return span;
+}
+
+/** The path below the active section as [text, href] pairs; the last one is the current page. */
+export function showCrumbs(items = []) {
+  const last = items.length - 1;
+  crumbs.replaceChildren(...items.flatMap(([text, href], i) => [
+    ...(i ? [el("span", { class: "sep", "aria-hidden": "true" }, "›")] : []),
+    i === last ? el("span", { "aria-current": "page" }, text) : el("a", { href }, text),
+  ]));
 }
 
 export class ApiError extends Error {

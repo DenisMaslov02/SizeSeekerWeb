@@ -1,10 +1,9 @@
 import { formatDuration, formatNumber, formatPercent, formatSize, formatTime, getLang, setLang, t } from "./i18n.js";
 import { squarify } from "./treemap.js";
-import { api, el, icon, reveal, showToast } from "./ui.js";
+import { api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
 import { renderMedia } from "./media.js";
 
 const view = document.getElementById("view");
-const crumbs = document.getElementById("crumbs");
 
 const TREEMAP_MAX = 120;
 const POLL_MS = 400;
@@ -15,7 +14,7 @@ const SEARCH_LIMIT = 200;
 let renderToken = 0;
 
 // ------------------------------------------------------------------ helpers
-// el, icon, api, showToast and reveal live in ui.js (shared with media.js).
+// el, icon, api, showCrumbs, showToast and reveal live in ui.js (shared with media.js).
 
 /** Same thresholds as the original SizeSeeker: <=10 % green, >10 % blue, >=80 % red. */
 function levelClass(percent) {
@@ -54,23 +53,15 @@ function message(text, ...actions) {
 
 // ------------------------------------------------------------------ breadcrumbs
 function renderCrumbs(path) {
-  const items = [el("a", { href: "#/" }, t("drives"))];
-  if (path) {
-    const parts = path.split("\\").filter(Boolean);
-    let acc = "";
-    parts.forEach((part, index) => {
-      acc = index === 0 ? `${part}\\` : `${acc}${index > 1 ? "\\" : ""}${part}`;
-      items.push(el("span", { class: "sep", "aria-hidden": "true" }, "›"));
-      const last = index === parts.length - 1;
-      items.push(last ? el("span", { "aria-current": "page" }, part) : el("a", { href: folderHref(acc) }, part));
-    });
-  }
-  crumbs.replaceChildren(...items);
+  let acc = "";
+  showCrumbs(path.split("\\").filter(Boolean).map((part, index) => {
+    acc = index === 0 ? `${part}\\` : `${acc}${index > 1 ? "\\" : ""}${part}`;
+    return [part, folderHref(acc)];
+  }));
 }
 
 // ------------------------------------------------------------------ drives
 async function renderDrives(token) {
-  renderCrumbs(null);
   document.title = "SizeSeekerWeb";
   setView(el("p", { class: "loading" }, t("loading")));
   let drives;
@@ -364,7 +355,7 @@ function searchPanel(token) {
 const DUP_PAGE = 50;
 
 async function renderDuplicates(token) {
-  crumbs.replaceChildren(el("a", { href: "#/" }, t("drives")), el("span", { class: "sep", "aria-hidden": "true" }, "›"), el("span", { "aria-current": "page" }, t("dupTitle")));
+  showCrumbs([[t("dupTitle")]]);
   document.title = `${t("dupTitle")} – SizeSeekerWeb`;
   const meta = el("p", { class: "meta" });
   const intro = el("p", { class: "intro" });
@@ -853,6 +844,7 @@ function route() {
   const hash = location.hash || "#/";
   const media = /^#\/media(\/|$)/.test(hash);
   syncNav(media);
+  showCrumbs(); // pages with a path below the section add it
   if (media) {
     renderMedia(hash.slice("#/media".length)); // keeps its own layout and focus between media routes
     return;
