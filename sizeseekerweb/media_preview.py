@@ -54,7 +54,7 @@ SPACE_RESERVE = 512 * 1024 * 1024        # left free on the data drive after a t
 DEVICE_WAIT = 0.5      # on-demand requests wait this long for the phone, then answer "busy"
 SOURCES_TTL = 5.0      # seconds the list of connected sources is reused
 SIZE_TTL = 5.0         # seconds the cache size is reused
-SOURCE_GONE = "Quelle getrennt (source disconnected)"  # shown as it is by the UI
+SOURCE_GONE = "source_disconnected"  # error code of a run, translated by the UI
 CREATE_NO_WINDOW = 0x08000000
 DB_FILE = "previews.sqlite"
 TRANSFER_PREFIX = "transfer-"
@@ -710,7 +710,7 @@ class PreviewManager:
                     self._local_thumb(source, item)
                 except (_Failed, IndexOutdatedError, OSError):
                     if not os.path.isdir(source.path):  # drive or folder unplugged, not a broken file
-                        raise SourceGoneError("source_gone") from None
+                        raise SourceGoneError(SOURCE_GONE) from None
                     raise
         except _Failed as exc:
             self.cache.set_failure(key, str(exc))
@@ -777,7 +777,7 @@ class PreviewManager:
                 readable = fresh.object_info(object_id).size is not None
         except Exception:  # noqa: BLE001
             if not opened:
-                raise SourceGoneError("source_gone") from None
+                raise SourceGoneError(SOURCE_GONE) from None
         if not readable:
             raise DeviceError("object_not_readable")
         raise _Failed("device gives no thumbnail")

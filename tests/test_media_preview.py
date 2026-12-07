@@ -681,7 +681,7 @@ def test_files_without_device_thumbnail_never_end_the_run_and_are_remembered(tmp
 def test_phone_unplugged_during_the_run(tmp_path):
     phone = FlakyPhone(broken=[3], unplug_at=30)
     previews, run = run_tiles(tmp_path, phone)
-    assert run["state"] == "error" and "getrennt" in run["error"]
+    assert run["state"] == "error" and run["error"] == "source_disconnected"
     assert (run["done"], run["made"], run["errors"]) == (30, 29, 1)
     assert previews.cache.failure(previews._item(phone.id, "DCIM/p03.jpg").key("thumb")) is not None
     assert previews.cache.failure(previews._item(phone.id, "DCIM/p30.jpg").key("thumb")) is None
@@ -689,7 +689,7 @@ def test_phone_unplugged_during_the_run(tmp_path):
     previews.start(phone.id)  # still unplugged: opening fails
     previews.wait()
     run = previews.status()["run"]
-    assert run["state"] == "error" and "getrennt" in run["error"] and run["done"] == 0
+    assert run["state"] == "error" and run["error"] == "source_disconnected" and run["done"] == 0
 
     phone.unplugged, phone.unplug_at = False, None  # plugged in again: goes on where it stopped
     previews.start(phone.id)
@@ -727,7 +727,7 @@ def test_local_folder_vanishes_during_the_run(media, gallery):
         gate.set()
         previews.wait()
     run = previews.status()["run"]
-    assert run["state"] == "error" and "getrennt" in run["error"]
+    assert run["state"] == "error" and run["error"] == "source_disconnected"
     assert (run["done"], run["made"], run["errors"]) == (1, 1, 0)
     assert previews.cache.failure(previews._item(source_id, "DCIM/100GOPRO/GX010142.MP4").key("thumb")) is None
 

@@ -132,21 +132,27 @@ function keepFocus(container, render) {
   if (key) [...container.querySelectorAll("[data-focus]")].find((node) => node.dataset.focus === key)?.focus({ preventScroll: true });
 }
 
+const ERROR_TEXTS = {
+  not_indexed: "mNotIndexed",
+  source_disconnected: "mDisconnectedLong",
+  not_cached: "mNotCached",
+  index_outdated: "mIndexOutdated",
+  device_busy: "mDeviceBusy",
+  device_error: "mDeviceError",
+  ffmpeg_missing: "mFfmpegMissing",
+  frames_job_running: "mFramesBusy",
+  previews_running: "mPreviewsBusy",
+  media_index_running: "mIndexBusy",
+  insufficient_space: "mNoSpace",
+};
+
 function errorText(err) {
-  const map = {
-    not_indexed: "mNotIndexed",
-    source_disconnected: "mDisconnectedLong",
-    not_cached: "mNotCached",
-    index_outdated: "mIndexOutdated",
-    device_busy: "mDeviceBusy",
-    device_error: "mDeviceError",
-    ffmpeg_missing: "mFfmpegMissing",
-    frames_job_running: "mFramesBusy",
-    previews_running: "mPreviewsBusy",
-    media_index_running: "mIndexBusy",
-    insufficient_space: "mNoSpace",
-  };
-  return map[err.code] ? t(map[err.code]) : t("error", { message: err.message });
+  return ERROR_TEXTS[err.code] ? t(ERROR_TEXTS[err.code]) : t("error", { message: err.message });
+}
+
+/** The ``error`` of a preview run or stills job: codes are translated, other texts stay as they are. */
+function runError(error) {
+  return Object.hasOwn(ERROR_TEXTS, error ?? "") ? t(ERROR_TEXTS[error]) : String(error ?? "");
 }
 
 function confirmDialog(text, okLabel) {
@@ -607,7 +613,10 @@ function updatePreviewBox(p) {
   if (run && (shell.runNote || (run.source === state.sourceId && run.state !== "done"))) {
     if (run.state === "done") note = t("mPreviewsDone", { name: name(run.source), done: formatNumber(run.done), total: formatNumber(run.total) });
     if (run.state === "cancelled") note = t("mPreviewsCancelled", { done: formatNumber(run.done), total: formatNumber(run.total) });
-    if (run.state === "error") note = t("mPreviewsFailed", { done: formatNumber(run.done), total: formatNumber(run.total), message: run.error });
+    if (run.state === "error") {
+      const message = runError(run.error).replace(/\.$/, ""); // a full stop follows in the text
+      note = t("mPreviewsFailed", { done: formatNumber(run.done), total: formatNumber(run.total), message });
+    }
   }
   s.prevNote.textContent = note;
   s.prevNote.hidden = !note;
@@ -1389,7 +1398,7 @@ async function watchJob(sel, box, seq) {
       loadFrames(sel, box, seq);
       return;
     }
-    const message = job.state === "cancelled" ? t("mFramesCancelled") : t("mFramesFailed", { message: job.error });
+    const message = job.state === "cancelled" ? t("mFramesCancelled") : t("mFramesFailed", { message: runError(job.error) });
     box.replaceChildren(
       el("p", { class: "m-status-note" }, message),
       el("button", { class: "btn small", type: "button", onclick: () => loadFrames(sel, box, seq) }, t("mRetry")),
