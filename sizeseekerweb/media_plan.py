@@ -36,7 +36,7 @@ from .media_index import (
 from .media_names import media_kind, natural_key, sort_entries
 from .media_sources import FILE_ATTRIBUTE_HIDDEN, SKIPPED_DRIVE_TYPES, drive_type, is_system_dir
 from .scanner import normalize_path
-from .system import volume_label
+from .system import PathError, check_path, volume_label
 
 log = logging.getLogger(__name__)
 
@@ -52,7 +52,6 @@ MAX_FILES = 5_000              # media files listed per target folder
 
 REQUIRED = {"source", "path", "name", "size", "kind", "source_name"}
 OPTIONAL = {"added_at", "target"}
-_WINDOWS_DRIVE = re.compile(r"[A-Za-z]:\\")
 _WINDOWS_FORBIDDEN = re.compile(r'[\x00-\x1f<>:"/|?*]')
 
 
@@ -68,24 +67,28 @@ class PlanError(ValueError):
 def check_target_format(path) -> str:
     """An absolute, normalised path on a drive letter. Never touches the disk.
 
-    UNC and device paths (``\\\\server\\share``, ``\\\\?\\C:\\``) are refused here already:
-    only asking whether they exist would contact another computer.
+    Network and device paths are refused here already, see :func:`system.check_path`.
     """
-    if isinstance(path, str) and 0 < len(path) <= MAX_TARGET_LENGTH and _encodable(path):
-        if os.name == "nt":
-            if (_WINDOWS_DRIVE.match(path) and not _WINDOWS_FORBIDDEN.search(path[3:])
-                    and normalize_path(path) == path):
-                return path
-        elif path.startswith("/") and "\x00" not in path and normalize_path(path) == path:
+    if isinstance(path, str) and len(path) <= MAX_TARGET_LENGTH and _encodable(path) and _on_drive(path):
+        forbidden = _WINDOWS_FORBIDDEN.search(path[3:]) if os.name == "nt" else "\x00" in path
+        if not forbidden and normalize_path(path) == path:
             return path
     raise PlanError("invalid_target", "Target folders must be absolute local paths")
+
+
+def _on_drive(path: str) -> bool:
+    try:
+        check_path(path)
+    except PathError:
+        return False
+    return True
 
 
 def check_local_drive(path: str) -> None:
     """Refuses network and optical drives, also behind a link."""
     if drive_type(path) in SKIPPED_DRIVE_TYPES:
         raise PlanError("not_local", "Only folders on local drives")
-    if os.name == "nt" and not _WINDOWS_DRIVE.match(os.path.realpath(path)):
+    if not _on_drive(os.path.realpath(path)):
         raise PlanError("not_local", "Only folders on local drives")
 
 
@@ -293,10 +296,8 @@ class TargetBrowser:
     def browse(self, path: str, checked_dir, files: bool = True) -> dict:
         """Subfolders and media files of ``path``; ``files=False``: subfolders only (folder tree).
 
-        ``checked_dir`` is the common path check of the API (absolute, exists, is a folder).
+        ``checked_dir`` is the common path check of the API (on a drive letter, exists, is a folder).
         """
-        if os.name == "nt" and path.replace("/", "\\").startswith("\\\\"):
-            raise PlanError("not_local", "Only folders on local drives")  # before anything asks the network
         path = checked_dir(path)
         check_local_drive(path)
         folders, found = self._scan(path, files)

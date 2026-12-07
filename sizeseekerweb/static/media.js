@@ -480,7 +480,7 @@ async function addFolder(input) {
   try {
     item = await api("POST", "/api/media/sources", { path });
   } catch (err) {
-    const key = { invalid_path: "mPathInvalid", not_found: "mPathNotFound", unsupported_folder: "mPathUnsupported" }[err.code];
+    const key = { invalid_path: "mPathInvalid", not_local: "mDistNotLocal", not_found: "mPathNotFound", unsupported_folder: "mPathUnsupported" }[err.code];
     showToast(key ? t(key) : t("error", { message: err.message }), true);
     return;
   }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import string
 import subprocess
@@ -12,6 +13,33 @@ from pathlib import Path
 IMAGE_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".svg", ".webp", ".heic", ".ico",
 }
+
+
+_DRIVE_PATH = re.compile(r"[A-Za-z]:[\\/]")
+
+
+class PathError(ValueError):
+    """The spelling of a path was refused; ``code`` is for the API."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def check_path(path: str) -> None:
+    """Refuse (PathError) every path that does not start at a drive letter. Never touches the disk.
+
+    To be called before anything else looks at a path from outside: only asking
+    whether ``\\\\server\\share`` exists contacts that server, and Windows may send
+    the user's credentials along. A list of what is allowed covers all spellings
+    of network and device paths (``//server``, ``\\\\?\\UNC\\...``, ``\\??\\UNC\\...``).
+    Network drives the user connected to a letter pass.
+    """
+    if _DRIVE_PATH.match(path) if os.name == "nt" else path.startswith("/"):
+        return
+    if path.startswith(("\\", "/")):
+        raise PathError("not_local", "Only paths on a drive letter, no network or device paths")
+    raise PathError("invalid_path", "Path must be absolute")
 
 
 def data_dir() -> Path:
@@ -74,7 +102,8 @@ def file_kind(name: str) -> str:
 
 def reveal_in_explorer(path: str) -> None:
     """Show ``path`` in Windows Explorer. Files are selected, never opened/executed."""
-    if not os.path.isabs(path) or not os.path.exists(path):
+    check_path(path)
+    if not os.path.exists(path):
         raise FileNotFoundError(path)
     path = os.path.normpath(path)
     if sys.platform != "win32":

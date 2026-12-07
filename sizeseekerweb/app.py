@@ -36,8 +36,10 @@ def _error(status: int, code: str, message: str) -> HTTPException:
 
 
 def _checked_dir(path: str) -> str:
-    if not path or not os.path.isabs(path):
-        raise _error(400, "invalid_path", "Path must be absolute")
+    try:
+        system.check_path(path)
+    except system.PathError as exc:
+        raise _error(400, exc.code, str(exc)) from None
     path = normalize_path(path)
     if not os.path.isdir(path):
         raise _error(404, "not_found", "Folder not found")
@@ -251,6 +253,8 @@ def create_app(port: int, manager: ScanManager | None = None, index: IndexManage
     def reveal(body: PathBody):
         try:
             system.reveal_in_explorer(body.path)
+        except system.PathError as exc:
+            raise _error(400, exc.code, str(exc)) from None
         except FileNotFoundError:
             raise _error(404, "not_found", "Path not found") from None
         except NotImplementedError as exc:
