@@ -13,6 +13,7 @@ const RETRY_GIVEN_UP_MS = 30000; // while previews are being made, given up tile
 const RETRY_DELAYS = [1000, 2000, 4000, 8000, 16000]; // before each new try of a picture that failed for now
 const RETRY_TICK_MS = 500;
 const TEMPORARY_ERRORS = ["device_busy", "device_error", "cache_locked", "offline"]; // the phone answers one request at a time
+const TILES_AT_ONCE = 3; // step 2: previews that may have to be made first; the browser has 6 connections, the others stay free
 const FRAME_COUNT = 6;
 const SOURCES_HREF = "#/media"; // the list of sources
 const TOKENS_FRESH_MS = 25 * 60 * 1000; // a little less than the server keeps preview tokens of target files
@@ -746,6 +747,8 @@ async function clearCache() {
   try {
     const r = await api("DELETE", "/api/media/cache");
     shell.cacheText.textContent = t("mCache", { size: formatSize(r.cache.bytes), files: formatNumber(r.cache.files) });
+    turns.ready.clear();
+    state.dist.data = null; // says which previews are there
     showToast(t("mCacheCleared"));
     kickPoll();
   } catch (err) {
@@ -1119,7 +1122,7 @@ function fileRef(ctx, file) {
  * A picture that failed only for now is loaded again on its own (see retryLater);
  * ``ongiveup`` is called when that did not help, ``again()`` allows one more try.
  */
-function thumb(source, path, kind, { offline = false, cached = true, onload, ongiveup } = {}) {
+function thumb(source, path, kind, { offline = false, cached = true, onload, ongiveup, turn } = {}) {
   const job = { img: null, url: thumbUrl(source, path), tries: 0, due: 0, ongiveup };
   const pic = picture(offline && !cached ? null : job.url, kind, {
     onfail: () => retryLater(job),
@@ -1128,6 +1131,7 @@ function thumb(source, path, kind, { offline = false, cached = true, onload, ong
       retryJobs.delete(job);
       onload?.();
     },
+    turn,
   });
   job.img = pic.img;
   const again = () => {
@@ -1197,10 +1201,11 @@ async function runRetry() {
   scheduleRetries(job ? 0 : RETRY_TICK_MS);
 }
 
-function picture(src, kind, { onfail, onload } = {}) {
+/** ``turn``: the picture may have to be made first and waits for its turn (see loadInTurn); names its content. */
+function picture(src, kind, { onfail, onload, turn } = {}) {
   const box = el("span", { class: "m-thumb-box" }, kind === "dir" ? icon("dir", "icon m-thumb-icon kind-dir") : icon(kind === "video" ? "video" : "image", "icon m-thumb-icon"));
   if (!src) return { box, img: null };
-  const img = el("img", { src, alt: "", loading: "lazy", decoding: "async" });
+  const img = el("img", { src: turn ? null : src, alt: "", loading: "lazy", decoding: "async" });
   img.addEventListener("error", () => {
     img.classList.remove("loaded");
     img.classList.add("failed"); // not hidden: a lazy picture without a box would never load again
@@ -1212,7 +1217,67 @@ function picture(src, kind, { onfail, onload } = {}) {
     onload?.(img);
   });
   box.append(img);
+  if (turn) loadInTurn(img, src, turn);
   return { box, img };
+}
+
+// Step 2 shows files whose previews are made while the browser waits for them. Only a few at a time, so that
+// they never hold all connections; what is under way keeps its place until the server is done, also when its
+// folder is left or drawn again, and is not asked for twice.
+const turns = {
+  waiting: new Map(), // <img> -> { src, key, near }
+  busy: new Set(), // keys under way
+  ready: new Set(), // keys that were loaded: no need to wait again
+};
+const nearScreen = new IntersectionObserver((changes) => {
+  for (const { target, isIntersecting } of changes) {
+    const turn = turns.waiting.get(target);
+    if (turn) turn.near = isIntersecting;
+  }
+  nextTurns();
+}, { rootMargin: "400px 0px" });
+
+function loadInTurn(img, src, key) {
+  if (turns.ready.has(key)) {
+    img.src = src;
+    return;
+  }
+  turns.waiting.set(img, { src, key, near: false });
+  nearScreen.observe(img);
+}
+
+function endTurn(img) {
+  turns.waiting.delete(img);
+  nearScreen.unobserve(img);
+}
+
+function nextTurns() {
+  for (const [img, { src, key, near }] of turns.waiting) {
+    if (!img.isConnected) {
+      endTurn(img); // another folder, or drawn again
+    } else if (turns.ready.has(key)) {
+      endTurn(img);
+      img.src = src;
+    } else if (near && turns.busy.size < TILES_AT_ONCE && !turns.busy.has(key)) {
+      turns.busy.add(key);
+      const loader = new Image(); // not the shown one, which may be replaced meanwhile
+      loader.onload = () => {
+        turns.busy.delete(key);
+        turns.ready.add(key);
+        nextTurns();
+      };
+      loader.onerror = () => {
+        turns.busy.delete(key);
+        for (const [other, turn] of [...turns.waiting]) {
+          if (turn.key !== key) continue;
+          endTurn(other);
+          if (other.isConnected) other.dispatchEvent(new Event("error")); // as if it had tried itself
+        }
+        nextTurns();
+      };
+      loader.src = src;
+    }
+  }
 }
 
 function addButton(ref, extraClass = "") {
@@ -1929,8 +1994,13 @@ function entryMarks(item) {
   return item.indexed === false ? el("small", { class: "m-offline" }, t("mNotInIndex")) : null;
 }
 
-function entryThumb(item) {
-  return thumb(item.source, item.path, item.kind, { offline: isOffline(item), cached: true }).box;
+function entryThumb(item, turn) {
+  return thumb(item.source, item.path, item.kind, { offline: isOffline(item), cached: true, turn }).box;
+}
+
+/** The same in step 2. */
+function distThumb(item) {
+  return entryThumb(item, `${keyOf(item)}\u0000${item.size}`);
 }
 
 function renderPickLists() {
@@ -1959,7 +2029,7 @@ function renderPickLists() {
         "li",
         { class: "m-pick", draggable: "true" },
         box,
-        el("span", { class: "m-thumb small" }, entryThumb(item)),
+        el("span", { class: "m-thumb small" }, distThumb(item)),
         el("span", { class: "m-basket-text" },
           el("span", { class: "m-name", title: item.name }, item.name),
           el("small", { title: `${item.sourceName} › ${item.path}` }, `${formatSize(item.size)} · ${item.sourceName}`),
@@ -1974,7 +2044,7 @@ function renderPickLists() {
     d.doneList.replaceChildren(...done.map((item) => el(
       "li",
       { class: "m-pick done" },
-      el("span", { class: "m-thumb small" }, entryThumb(item)),
+      el("span", { class: "m-thumb small" }, distThumb(item)),
       el("span", { class: "m-basket-text" },
         el("span", { class: "m-name", title: item.name }, item.name),
         el("small", { class: "m-to" }, "→ ", pathText(item.target)),
@@ -1988,7 +2058,7 @@ function renderPickLists() {
       const button = el(
         "button",
         { class: "m-thumb", type: "button", draggable: "true", title: `${item.name} · ${formatSize(item.size)}`, "aria-label": t("mDistPick", { name: item.name }), "data-focus": `mini-${key}` },
-        entryThumb(item),
+        distThumb(item),
         el("span", { class: "m-check" }, icon("check")),
       );
       button.addEventListener("click", (event) => pick(key, !s.picked.has(key), event.shiftKey));
@@ -2364,7 +2434,7 @@ function renderTarget() {
   const plannedTiles = planned.map((item) => el(
     "li",
     { class: "m-tile m-planned" },
-    el("span", { class: "m-thumb" }, entryThumb(item), el("span", { class: "m-badge" }, t("mDistBadge"))),
+    el("span", { class: "m-thumb" }, distThumb(item), el("span", { class: "m-badge" }, t("mDistBadge"))),
     el("div", { class: "m-tile-body" },
       el("span", { class: "m-name", title: `${item.sourceName} › ${item.path}` }, item.name),
       entryMarks(item),
@@ -2375,7 +2445,10 @@ function renderTarget() {
     "li",
     { class: "m-tile" },
     el("span", { class: "m-thumb" },
-      picture(`/api/media/browse/thumb?${query({ token: file.token })}`, file.kind, { onfail: renewTokens }).box,
+      picture(`/api/media/browse/thumb?${query({ token: file.token })}`, file.kind, {
+        onfail: renewTokens,
+        turn: file.thumb ? null : [data.path, file.name, file.size, file.mtime].join("\u0000"), // not the token, which changes
+      }).box,
       file.duration != null ? el("span", { class: "m-dur" }, clock(file.duration)) : null),
     el("div", { class: "m-tile-body" },
       el("span", { class: "m-name", title: file.name }, file.name),

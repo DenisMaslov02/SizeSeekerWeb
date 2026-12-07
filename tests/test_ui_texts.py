@@ -58,6 +58,14 @@ def test_the_order_is_only_explained_by_the_name_where_it_comes_from_it():
     assert MEDIA_JS.count('t("mOrderFromName")') == 1 and MEDIA_JS.count('t("mDateUnreliableHint")') == 2  # dateHint only
 
 
+def test_previews_to_be_made_leave_connections_free_in_step_2():
+    at_once = int(re.search(r"const TILES_AT_ONCE = (\d+);", MEDIA_JS).group(1))
+    assert 1 <= at_once <= 3  # of the 6 a browser has per host
+    step2 = MEDIA_JS[MEDIA_JS.index("function renderPickLists()"):MEDIA_JS.index("- step 3: overview")]
+    assert "entryThumb(" not in step2 and step2.count("distThumb(item)") == 4
+    assert "turn: file.thumb ? null : [data.path, file.name, file.size, file.mtime]" in step2
+
+
 def test_texts_of_folder_tiles():
     for key in ("mParentFolder", "mMediaCount", "mMediaCountOne", "mCounting", "mAtLeast", "mAtLeastHint", "crumbsHidden"):
         assert texts(key)
