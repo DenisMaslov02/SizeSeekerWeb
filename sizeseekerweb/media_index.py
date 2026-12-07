@@ -5,6 +5,10 @@ media (directly or further down) and their image/video files. A run builds
 ``index.sqlite.new`` next to it and swaps it in at the end, so the previous
 index stays readable until then and also while the source is unplugged.
 
+The object ids of a phone are those of the moment it was indexed. It gives out
+new ones when it is plugged in again, so they are only a hint for
+:class:`media_sources.PhoneFiles` and must never be used directly.
+
 Only the data folder is written. Sources are read through
 :mod:`media_sources` (``os.scandir`` / read-only WPD).
 """

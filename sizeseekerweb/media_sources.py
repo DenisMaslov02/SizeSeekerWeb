@@ -28,6 +28,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
@@ -42,6 +43,8 @@ SKIPPED_DIRS = {"$recycle.bin", "system volume information"}
 FILE_ATTRIBUTE_HIDDEN = 0x2
 FILE_ATTRIBUTE_SYSTEM = 0x4
 HIDDEN_SYSTEM = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+DATE_TOLERANCE = 0.5  # seconds; phones report whole seconds
+LISTING_AGE = 60.0    # seconds a remembered phone folder answers "there is no such file"
 
 
 def is_system_dir(entry: os.DirEntry) -> bool:
@@ -134,8 +137,9 @@ class MediaSource:
 
     def open(self):
         """MTP only: the device opened read-only, as a context manager yielding
-        an object with ``thumbnail``, ``read``, ``object_info`` and ``duration``
-        (see :class:`wpd.Device`)."""
+        an object with ``thumbnail``, ``read``, ``object_info``, ``children`` and
+        ``duration`` (see :class:`wpd.Device`). Object ids for it come from
+        :class:`PhoneFiles`, never straight from the index."""
         raise NotImplementedError
 
 
@@ -229,7 +233,7 @@ class MtpSource(MediaSource):
                     children = []
                     listing.error = True
                 for child in children:
-                    name = child.name.replace("/", "_").replace("\\", "_")
+                    name = index_name(child.name)
                     if child.is_folder:
                         subdirs.append((name, child.id))
                     elif want is None or want(name):
@@ -237,6 +241,167 @@ class MtpSource(MediaSource):
                 yield listing
                 for name, child_id in sorted(subdirs, reverse=True):
                     stack.append((child_id, f"{rel}/{name}" if rel else name))
+
+
+# ---------------------------------------------------------------- files of a phone
+def index_name(name: str) -> str:
+    """The name of an object on a phone as it is in the index."""
+    return name.replace("/", "_").replace("\\", "_")
+
+
+class NotOnPhoneError(LookupError):
+    """The indexed file is not on the phone any more ("file_missing") or a different one ("file_changed")."""
+
+
+class PhoneListingError(OSError):
+    """The phone did not list everything: says nothing about the file looked for."""
+
+
+def _same_file(info, name: str, size: int | None, modified: float | None) -> bool:
+    """``info`` (wpd.ObjectInfo) is the file with this name, size and date (if both have one)."""
+    return (not info.is_folder and index_name(info.name) == name and (info.size or 0) == (size or 0)
+            and (modified is None or info.modified is None or abs(info.modified - modified) < DATE_TOLERANCE))
+
+
+@dataclass
+class _PhoneFolder:
+    """What the phone listed for a path. MTP allows folders with the same name side by
+    side (the index has them as one) and several files with the same name in a folder."""
+    session: object  # the opened device that listed it
+    complete: bool
+    listed_at: float = 0.0
+    files: list[dict[str, list]] = field(default_factory=list)  # per folder object: name -> [wpd.ObjectInfo]
+    subfolders: dict[str, list[str]] = field(default_factory=dict)  # name -> object ids
+
+    def find(self, name: str, size: int, modified: float | None):
+        """(the file, all files of its folder) or (None, {})."""
+        found = [(info, files) for files in self.files for info in files.get(name, ())
+                 if _same_file(info, name, size, modified)]
+        return min(found, key=lambda f: f[0].modified is None, default=(None, {}))
+
+
+class PhoneFiles:
+    """Finds indexed files on one phone: path relative to the source -> current object.
+
+    A phone gives its objects new ids whenever it is plugged in, and the old ids
+    then belong to other files and folders. So an id, whether from the index or
+    remembered here, is only used after the opened device confirmed name, size and
+    date; otherwise the folder is looked up from the root by names and listed.
+    Listings are remembered, so that a whole folder costs one.
+
+    ``dev`` is an opened device (:class:`wpd.Device`). Hold :data:`wpd.LOCK` and
+    stay in that session from looking up a file until it is read.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._folders: dict[str, _PhoneFolder] = {}
+        self._clock = clock
+
+    def find(self, dev, path: str, size: int, modified: float | None, known: str | None = None):
+        """The wpd.ObjectInfo of an indexed file. ``known``: an id it had once, saves listing its folder.
+
+        Raises NotOnPhoneError, PhoneListingError and the COM errors of the device.
+        """
+        found = self.recall(dev, path, size, modified, known)
+        if found is not None:
+            return found
+        folder, _, name = path.rpartition("/")
+        listing = self._folders.get(folder)
+        if listing is None or self._outdated(listing) or listing.find(name, size, modified)[0] is not None:
+            listing = self._list(dev, folder)
+            found = listing.find(name, size, modified)[0]
+        if found is not None:
+            return found
+        if any(name in files for files in listing.files):
+            raise NotOnPhoneError("file_changed")
+        if not listing.complete:
+            raise PhoneListingError("the phone did not list everything")
+        raise NotOnPhoneError("file_missing")
+
+    def recall(self, dev, path: str, size: int, modified: float | None, known: str | None = None):
+        """Like :meth:`find`, but lists nothing: None if no id is known that still belongs to the file."""
+        folder, _, name = path.rpartition("/")
+        listing = self._folders.get(folder)
+        remembered = listing.find(name, size, modified)[0] if listing is not None else None
+        for object_id in (remembered.id if remembered is not None else None, known):
+            info = self._confirmed(dev, object_id, name, size, modified)
+            if info is not None:
+                return info
+        return None
+
+    def beside(self, dev, path: str, size: int, modified: float | None, name: str):
+        """The file ``name`` in the folder of an indexed file, None if there is none.
+
+        Only its name is in the index, so it has to be next to the indexed file, and the only one
+        with that name.
+        """
+        folder, _, main = path.rpartition("/")
+
+        def pick(listing):
+            found = listing.find(main, size, modified)[1].get(name, ())
+            return found[0] if len(found) == 1 else None
+
+        listing = self._folders.get(folder)
+        if listing is not None:
+            side = pick(listing)
+            if side is None and not self._outdated(listing):
+                return None
+            if side is not None and self._confirmed(dev, side.id, name, side.size, side.modified):
+                return side
+        return pick(self._list(dev, folder))
+
+    def _outdated(self, listing: _PhoneFolder) -> bool:
+        """Too old to conclude from it that a file is missing."""
+        return self._clock() - listing.listed_at > LISTING_AGE
+
+    @staticmethod
+    def _confirmed(dev, object_id: str | None, name: str, size: int | None, modified: float | None):
+        if not object_id:
+            return None
+        try:
+            info = dev.object_info(object_id)
+        except Exception:  # noqa: BLE001 - no such object any more; a device in trouble fails at the next step, too
+            return None
+        return info if _same_file(info, name, size, modified) else None
+
+    def _list(self, dev, folder: str) -> _PhoneFolder:
+        """Lists ``folder`` anew, on the way there only what this session has not listed yet."""
+        from . import wpd
+
+        if folder in self._folders:  # its ids are wrong or it is old: that goes for the others, too
+            self._folders.clear()
+        try:
+            listing = self._read(dev, "", [wpd.ROOT], True)
+            if not listing.subfolders:
+                raise PhoneListingError("the phone shows no storage")  # not unlocked yet
+            path = ""
+            for part in folder.split("/") if folder else ():
+                path = f"{path}/{part}" if path else part
+                object_ids = listing.subfolders.get(part, [])
+                listing = self._read(dev, path, object_ids, bool(object_ids) or listing.complete)
+        except Exception:
+            self._folders.clear()  # ids from the way there may be the reason
+            raise
+        return listing
+
+    def _read(self, dev, path: str, object_ids: list[str], complete: bool) -> _PhoneFolder:
+        listing = self._folders.get(path)
+        if listing is not None and listing.session is dev:
+            return listing
+        listing = _PhoneFolder(dev, complete)
+        for object_id in object_ids:
+            files: dict[str, list] = {}
+            for child in dev.children(object_id):
+                name = index_name(child.name)
+                if child.is_folder:
+                    listing.subfolders.setdefault(name, []).append(child.id)
+                else:
+                    files.setdefault(name, []).append(child)
+            listing.complete = listing.complete and not dev.last_failures
+            listing.files.append(files)
+        listing.listed_at = self._clock()
+        self._folders[path] = listing
+        return listing
 
 
 # ---------------------------------------------------------------- discovery

@@ -95,7 +95,7 @@ class DeviceInfo:
 
 @dataclass
 class ObjectInfo:
-    id: str               # WPD object id (only valid on this device)
+    id: str               # WPD object id (only valid on this device and until it is unplugged)
     name: str             # original file name if the device reports one
     size: int | None
     modified: float | None  # WPD_OBJECT_DATE_MODIFIED as epoch seconds (local time)
