@@ -42,6 +42,12 @@ STGM_READ = 0x0
 VT_DATE = 7
 RPC_E_CHANGED_MODE = 0x80010106
 ROOT = "DEVICE"
+# Answers that are part of everyday use and get a short log line; everything else is logged in full.
+LOCKED_FOLDER = {0x80042009}  # data folders of some Android apps
+UNREADABLE_OBJECT = {
+    0x80004005,               # E_FAIL: pictures without a thumbnail
+    0x80042009,
+}
 CHUNK = 256 * 1024
 
 CLIENT_INFO_FMTID = "{204D9F0C-2292-4080-9F42-40664E70F859}"
@@ -93,6 +99,14 @@ class ObjectInfo:
     size: int | None
     modified: float | None  # WPD_OBJECT_DATE_MODIFIED as epoch seconds (local time)
     is_folder: bool
+
+
+def hresult(exc: BaseException) -> int | None:
+    """The error code of a COM error as the usual unsigned number (comtypes gives a signed one)."""
+    code = getattr(exc, "hresult", None)
+    if code is None:
+        code = getattr(exc, "winerror", None)
+    return code & 0xFFFFFFFF if isinstance(code, int) else None
 
 
 # ---------------------------------------------------------------- COM plumbing

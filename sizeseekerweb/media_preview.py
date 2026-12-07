@@ -512,7 +512,7 @@ class PreviewRun:
             else:
                 outcome = self._loop(None)
         except Exception as exc:  # noqa: BLE001 - reported in the status
-            log.warning("preview run: device could not be opened or closed", exc_info=True)
+            log.warning("preview run: %s could not be opened or closed", one_line(self.source.name), exc_info=True)
             if outcome is None:  # closing an unplugged phone may fail too: the loop's outcome stays
                 outcome = "error"
                 message = (str(exc) or type(exc).__name__) if opened else SOURCE_GONE
@@ -540,7 +540,7 @@ class PreviewRun:
             except PreviewError:
                 self.errors += 1
             except Exception:  # noqa: BLE001 - counted, the next file may work
-                log.info("tile failed", exc_info=True)
+                log.info("tile of %s failed", one_line(entry["path"]), exc_info=True)
                 self.errors += 1
             self.done += 1
         return "cancelled" if self._cancel.is_set() else "done"
@@ -587,7 +587,7 @@ class FramesJob:
             self.manager._check_space(self.total)
             target = cache.temp_file(self.suffix)
             self.state = "transferring"
-            with self.manager._device(self.source, None) as dev:
+            with self.manager._device(self.source, None, self.item.path) as dev:
                 with open(target, "xb") as out, closing(dev.read(self.object_id)) as blocks:
                     for block in blocks:
                         if self._cancel.is_set():
@@ -603,7 +603,7 @@ class FramesJob:
             self.state = "cancelled" if self._cancel.is_set() else "done"
         except Exception as exc:  # noqa: BLE001 - reported in the status
             if not isinstance(exc, CacheLockedError):  # PreviewCache.store has logged that one
-                log.warning("frames job failed", exc_info=True)
+                log.warning("stills of %s failed", one_line(self.item.path), exc_info=True)
             self.state = "error"
             self.error_message = getattr(exc, "reason", "") or str(exc) or type(exc).__name__
         finally:
@@ -662,8 +662,8 @@ class PreviewManager:
         return Item(source_id, self.media.file_entry(source_id, path))
 
     @contextmanager
-    def _device(self, source, wait: float | None):
-        """The phone, opened read-only, with the WPD lock held throughout."""
+    def _device(self, source, wait: float | None, path: str):
+        """The phone, opened read-only, with the WPD lock held throughout. ``path``: what for (log)."""
         if wait is None:
             wpd.LOCK.acquire()
         elif not wpd.LOCK.acquire(timeout=wait):
@@ -674,7 +674,7 @@ class PreviewManager:
         except (PreviewError, _Failed):
             raise
         except Exception as exc:  # noqa: BLE001 - COM errors of a locked or unplugged phone
-            log.info("device access failed", exc_info=True)
+            log.info("device access for %s failed", one_line(path), exc_info=True)
             raise DeviceError("device_error") from exc
         finally:
             wpd.LOCK.release()
@@ -725,7 +725,7 @@ class PreviewManager:
                 raise _Failed("ffmpeg timed out")
             if result.returncode != 0:
                 tail = result.stderr.decode("utf-8", "replace").strip()[-300:]
-                log.info("ffmpeg failed (%s): %s", result.returncode, tail)
+                log.info("ffmpeg failed for %s (%s): %s", one_line(item.path), result.returncode, one_line(tail))
                 raise _Failed(f"ffmpeg exit {result.returncode}")
 
         self.cache.store(item.key(kind), render, item.path)
@@ -767,7 +767,7 @@ class PreviewManager:
                     finally:
                         wpd.LOCK.release()
                 else:
-                    with self._device(source, DEVICE_WAIT) as opened:
+                    with self._device(source, DEVICE_WAIT, item.path) as opened:
                         self._mtp_thumb(source, item, opened)
             else:
                 try:
@@ -797,7 +797,7 @@ class PreviewManager:
                 self.cache.store(key, lambda out: render_image(thm, THUMB_SIZE, out), item.path)
                 made = True
             except _Failed:
-                log.info("unusable THM next to %s", item.path)
+                log.info("unusable THM next to %s", one_line(item.path))
         duration = None
         if tools.available:
             lrv = self._local_path(source, item, entry["lrv"]) if entry["lrv"] else None
@@ -816,7 +816,7 @@ class PreviewManager:
             self._frame(item, "thumb", path, 0.0, THUMB_SIZE)  # e.g. wrong duration: the very first frame
 
     @staticmethod
-    def _read_device(source, dev, object_id: str, read):
+    def _read_device(source, dev, object_id: str, path: str, read):
         """``read(dev)``; if that raises, once more in a fresh session to tell apart:
 
         * the phone cannot be opened any more: SourceGoneError;
@@ -824,6 +824,8 @@ class PreviewManager:
           file is remembered (phones answer E_FAIL for images without a thumbnail);
         * the object itself is not readable (deleted, storage locked): DeviceError,
           an error of this run only.
+
+        ``path`` is the file as shown in the log.
         """
         try:
             return read(dev)
@@ -833,7 +835,7 @@ class PreviewManager:
             with source.open() as fresh:
                 return read(fresh)
         except Exception as exc:  # noqa: BLE001
-            log.debug("device read failed again: %s", exc)
+            failure = exc
         opened = readable = False
         try:
             with source.open() as fresh:  # opened after the failure: still connected?
@@ -842,6 +844,11 @@ class PreviewManager:
         except Exception:  # noqa: BLE001
             if not opened:
                 raise SourceGoneError(SOURCE_GONE) from None
+        code = wpd.hresult(failure)
+        if code in wpd.UNREADABLE_OBJECT:
+            log.info("no preview from the device for %s (0x%08X)", one_line(path), code)
+        else:
+            log.info("no preview from the device for %s", one_line(path), exc_info=failure)
         if not readable:
             raise DeviceError("object_not_readable")
         raise _Failed("device gives no thumbnail")
@@ -861,13 +868,16 @@ class PreviewManager:
                         return b"".join(blocks)
 
                 try:
-                    data = self._read_device(source, dev, entry["thm_object_id"], read_thm)
+                    thm = item.path.removesuffix(entry["name"]) + entry["thm"]
+                    data = self._read_device(source, dev, entry["thm_object_id"], thm, read_thm)
                     self.cache.store(key, lambda out: render_image(io.BytesIO(data), THUMB_SIZE, out), item.path)
                     return
                 except (_Failed, DeviceError):
-                    log.info("unusable THM next to %s", item.path)
-        data = self._read_device(source, dev, entry["object_id"], lambda d: d.thumbnail(entry["object_id"]))
+                    log.info("unusable THM next to %s", one_line(item.path))
+        data = self._read_device(source, dev, entry["object_id"], item.path,
+                                 lambda d: d.thumbnail(entry["object_id"]))
         if not data:
+            log.info("no preview from the device for %s (no_thumbnail)", one_line(item.path))
             raise _Failed("device has no thumbnail")
         self.cache.store(key, lambda out: render_image(io.BytesIO(data), THUMB_SIZE, out), item.path)
 
@@ -925,7 +935,7 @@ class PreviewManager:
         size = item.entry["size"]
         object_id = item.entry["object_id"]
         if size <= MTP_IN_MEMORY:
-            with self._device(source, DEVICE_WAIT) as dev:
+            with self._device(source, DEVICE_WAIT, item.path) as dev:
                 with closing(dev.read(object_id, limit=MTP_IN_MEMORY + 1)) as blocks:
                     data = b"".join(blocks)
             self.cache.store(key, lambda out: render_image(io.BytesIO(data), VIEW_SIZE, out), item.path)
@@ -933,7 +943,7 @@ class PreviewManager:
         self._check_space(size)
         target = self.cache.temp_file(os.path.splitext(item.entry["name"])[1])
         try:
-            with self._device(source, DEVICE_WAIT) as dev:
+            with self._device(source, DEVICE_WAIT, item.path) as dev:
                 with open(target, "xb") as out, closing(dev.read(object_id)) as blocks:
                     for block in blocks:
                         out.write(block)
@@ -978,14 +988,14 @@ class PreviewManager:
         entry = item.entry
         if entry["lrv_object_id"]:
             try:
-                with self._device(source, DEVICE_WAIT) as dev:
+                with self._device(source, DEVICE_WAIT, item.path) as dev:
                     size = dev.object_info(entry["lrv_object_id"]).size
                 if size:
                     return entry["lrv_object_id"], int(size), ".mp4"
             except DeviceBusyError:
                 raise
             except Exception:  # noqa: BLE001 - fall back to the video itself
-                log.info("LRV size not readable", exc_info=True)
+                log.info("size of the LRV next to %s not readable", one_line(item.path), exc_info=True)
         return entry["object_id"], int(entry["size"]), os.path.splitext(entry["name"])[1] or ".mp4"
 
     def frame(self, source_id: str, path: str, index: int) -> tuple[str, bytes]:

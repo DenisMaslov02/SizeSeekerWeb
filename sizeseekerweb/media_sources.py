@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
+from .system import one_line
+
 log = logging.getLogger(__name__)
 
 DRIVE_TYPES = {2: "removable", 3: "fixed", 4: "network", 5: "cdrom", 6: "ramdisk"}
@@ -218,8 +220,12 @@ class MtpSource(MediaSource):
                 try:
                     children = dev.children(object_id)
                     listing.error = dev.last_failures > 0
-                except Exception:  # noqa: BLE001 - COM errors, phone locked or unplugged
-                    log.info("could not list MTP folder", exc_info=True)
+                except Exception as exc:  # noqa: BLE001 - COM errors, phone locked or unplugged
+                    code = wpd.hresult(exc)
+                    if code in wpd.LOCKED_FOLDER:
+                        log.info("MTP folder not readable: %s (0x%08X)", one_line(rel or "/"), code)
+                    else:
+                        log.info("could not list MTP folder %s", one_line(rel or "/"), exc_info=True)
                     children = []
                     listing.error = True
                 for child in children:
