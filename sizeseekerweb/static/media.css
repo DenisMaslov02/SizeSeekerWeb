@@ -109,7 +109,8 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 
 /* ---------------------------------------------------------------- gallery */
 .m-gallery-head { margin-bottom: 10px; }
-.m-gallery-head h1 { font-size: 20px; }
+.m-gallery-head h1 { font-size: 20px; overflow-wrap: anywhere; }
+.m-gallery-head h1:focus { outline: none; }
 .m-gallery .m-note { margin: 0 0 10px; }
 .m-toolbar { margin-bottom: 10px; }
 .m-toolbar .btn { margin-left: auto; }
@@ -127,8 +128,6 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
   background: var(--surface-2); color: var(--text); font-size: 13px;
 }
 .m-chip.warn { background: var(--warn-bg); color: var(--warn-text); }
-.m-subfolders { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
-.m-subfolder { font-size: 13px; }
 
 .m-sections { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
 .m-section + .m-no-head { padding-top: 20px; border-top: 1px solid var(--muted); } /* no longer part of the recording above */
@@ -152,6 +151,27 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 .m-thumb-icon { width: 32px; height: 32px; color: var(--muted); }
 .m-thumb-box img, .m-zoomable img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .m-thumb-box img.failed { opacity: 0; }
+/* folders: the mark in the corner tells them from files where a picture covers the symbol */
+.m-tile.m-folder { background: var(--surface-2); }
+.m-folder-link { flex: 1; display: flex; flex-direction: column; color: inherit; text-decoration: none; }
+.m-folder-link:focus-visible { outline-offset: -3px; }
+.m-folder-link:hover .m-name { color: var(--accent); text-decoration: underline; }
+.m-folder .m-thumb { background: var(--surface); }
+.m-folder .m-thumb, .m-dist-gallery .m-folder .m-thumb { cursor: pointer; }
+.m-folder .m-size { white-space: normal; } /* "mindestens ..." may need two lines */
+.m-folder .m-thumb-icon { width: 56px; height: 56px; color: hsl(var(--dir)); }
+.m-folder .m-thumb.small .m-thumb-icon { width: 28px; height: 28px; }
+.m-folder img { pointer-events: none; } /* the folder is clicked, its picture is not dragged */
+.m-folder-mark {
+  position: absolute; left: 6px; top: 6px; display: none; padding: 3px 6px; border-radius: 6px;
+  background: hsl(var(--dir)); color: #fff;
+}
+.m-folder-mark .icon { width: 18px; height: 18px; }
+.m-thumb.small .m-folder-mark { left: 2px; top: 2px; padding: 1px 3px; border-radius: 4px; }
+.m-thumb.small .m-folder-mark .icon { width: 13px; height: 13px; }
+.m-thumb-box:has(img.loaded) + .m-folder-mark { display: inline-flex; }
+.m-folder .m-badge { left: auto; right: 6px; }
+.m-cell-count { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .m-dur {
   position: absolute; right: 6px; bottom: 6px; padding: 0 6px; border-radius: 4px;
   background: rgb(0 0 0 / 68%); color: #fff; font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums;
@@ -187,6 +207,7 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
   display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 2px 0; border: 0; background: transparent; color: var(--text); font: inherit; cursor: pointer; text-align: left;
 }
+a.m-name-btn { font-weight: 600; text-decoration: none; }
 .m-name-btn:hover { color: var(--accent); text-decoration: underline; }
 .m-list-dur .m-dur { position: static; background: none; color: var(--muted); padding: 0; }
 .m-date { white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -272,7 +293,7 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 .m-targets .m-tree-name { width: 84px; flex: 1 0 84px; } /* never squeezed away: the column scrolls instead */
 .m-target-row { display: flex; align-items: center; gap: 6px; padding: 2px; border: 1px solid transparent; border-radius: 8px; }
 .m-target-row.active { background: var(--surface-2); }
-.m-target-row.drop, .m-subfolder.drop { border-color: var(--accent); background: var(--surface-2); box-shadow: 0 0 0 2px var(--accent); }
+.m-target-row.drop, .m-tile.drop { border-color: var(--accent); background: var(--surface-2); box-shadow: 0 0 0 2px var(--accent); }
 .m-dist-gallery.drop { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
 .m-target-name {
   flex: 1; min-width: min-content; display: flex; align-items: center; gap: 6px; min-height: 30px; padding: 2px 4px;

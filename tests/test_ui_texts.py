@@ -51,6 +51,13 @@ def test_adding_a_source_says_that_nothing_is_created():
     assert '"aria-describedby": "m-add-hint"' in MEDIA_JS and 'id: "m-add-hint" }, t("mAddFolderHint")' in MEDIA_JS
 
 
+def test_texts_of_folder_tiles():
+    for key in ("mParentFolder", "mMediaCount", "mMediaCountOne", "mCounting", "mAtLeast", "mAtLeastHint", "crumbsHidden"):
+        assert texts(key)
+    assert texts("mParentFolder")[0] == "Übergeordneter Ordner"
+    assert texts("mAtLeast")[0].startswith("mindestens ")
+
+
 def test_network_folders_are_shown_as_not_allowed():
     assert texts("mNotAllowed") == ["nicht erlaubt (Netzwerkpfad)", "not allowed (network path)"]
     assert 'if (s.allowed === false) return t("mNotAllowed");' in MEDIA_JS

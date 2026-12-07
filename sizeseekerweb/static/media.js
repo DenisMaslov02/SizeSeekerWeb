@@ -48,6 +48,7 @@ const state = {
     errors: new Map(), // folder -> why it could not be listed
     view: null, // target folder whose content is shown
     data: null, // last /api/media/browse answer for it
+    summaries: new Map(), // folder -> /api/media/browse/summary answer, or { error }
     dataAt: 0,
     dataError: null,
   },
@@ -258,7 +259,8 @@ function buildShell() {
   );
 
   // middle: gallery
-  const title = el("h1", { id: "m-folder-title" });
+  const title = el("h1", { id: "m-folder-title", tabindex: "-1" });
+  const upBox = el("div", { class: "actions" });
   const meta = el("p", { class: "meta" });
   const offline = el("p", { class: "warning m-note", role: "note", hidden: true });
   const gridButton = el("button", { type: "button", "aria-pressed": "true", onclick: () => setMode("grid") }, icon("grid"), t("mViewGrid"));
@@ -283,16 +285,14 @@ function buildShell() {
     addAll,
   );
   const chip = el("p", { class: "m-chip", hidden: true });
-  const subfolders = el("ul", { class: "m-subfolders", hidden: true });
   const galleryBody = el("div", { class: "m-gallery-body" });
   const gallery = el(
     "section",
     { class: "m-gallery", "aria-labelledby": "m-folder-title" },
-    el("div", { class: "m-gallery-head" }, title, meta),
+    el("div", { class: "m-gallery-head m-target-head" }, el("div", { class: "m-target-title" }, title, meta), upBox),
     offline,
     toolbar,
     chip,
-    subfolders,
     galleryBody,
   );
 
@@ -337,10 +337,11 @@ function buildShell() {
   shell = {
     root, lang: getLang(), steps, collect, dist, overview, sourcesAside, sourcesTitle, sourceFacts, sourceList, status, tree, ffmpegNote, cacheText,
     onlyInList: [refreshSources, sourceList, addForm, cacheBox], onlyInSource: [sourceFacts, changeSource, treeNav, toolbar],
-    title, meta, offline, gridButton, listButton, sortSelect, addAll, chip, subfolders, galleryBody,
+    title, upBox, meta, offline, gridButton, listButton, sortSelect, addAll, chip, galleryBody,
     details, basketAside, basketCount, basketBarSum, basketToggle, basketEmpty, basketList, basketSum, toDistribute, clearBasket, basketTitle, lightbox,
     tiles: new Map(), // basket key -> tile refs of the shown folder
     failed: new Map(), // basket key -> tile refs whose picture was given up for now
+    noCover: new Map(), // <img> of a folder without a picture so far -> its address
     heads: new Map(), // recording key -> info line of its heading
     pollTimer: null, polls: 0, retriedAt: 0,
     sourcesReady: null,
@@ -542,10 +543,10 @@ function openSources() {
     window.scrollTo(0, 0);
   }
   shell.title.textContent = t("mStepCollect");
+  shell.upBox.replaceChildren();
   document.title = `${t("media")} – SizeSeekerWeb`;
   shell.meta.textContent = "";
   shell.chip.hidden = true;
-  shell.subfolders.hidden = true;
   shell.galleryBody.replaceChildren(el("div", { class: "panel message" }, el("p", {}, t("mPickSource"))));
 }
 
@@ -774,6 +775,10 @@ async function poll() {
       refreshFolderInPlace();
     }
   }
+  if (run && !running(run) && run.started_at !== me.coversAfter) { // also a run too short to be seen running
+    me.coversAfter = run.started_at;
+    if (run.source === state.sourceId) retryCovers();
+  }
   updatePreviewBox(prev);
   updateNotes(prev);
 
@@ -857,7 +862,16 @@ function renderTree() {
 function syncTitle() {
   const name = state.path ? state.path.split("/").pop() : sourceById(state.sourceId)?.name ?? "";
   shell.title.textContent = name;
+  const parent = state.path.split("/").slice(0, -1);
+  const focused = shell.upBox.contains(document.activeElement);
+  fill(shell.upBox, state.path ? upLink(mediaHref(state.sourceId, parent.join("/")), parent.at(-1) ?? sourceName()) : null);
+  if (focused) (shell.upBox.firstChild ?? shell.title).focus({ preventScroll: true });
   document.title = `${name ? `${name} – ` : ""}${t("media")} – SizeSeekerWeb`;
+}
+
+/** "↑ Übergeordneter Ordner" above the gallery and above the content of a target folder. */
+function upLink(href, name) {
+  return el("a", { class: "btn small", href, title: name, "data-focus": "up" }, icon("up"), t("mParentFolder"), el("span", { class: "sr-only" }, `: ${name}`));
 }
 
 function openFolder(sourceId, path) {
@@ -891,10 +905,10 @@ async function loadFolder({ keep = false } = {}) {
   const seq = ++folderSeq;
   const { sourceId, path, sort } = state;
   if (!keep) {
+    if (shell.galleryBody.contains(document.activeElement)) shell.title.focus({ preventScroll: true }); // a folder was opened there
     shell.addAll.disabled = true;
     shell.meta.textContent = "";
     shell.chip.hidden = true;
-    shell.subfolders.hidden = true;
     shell.galleryBody.replaceChildren(el("p", { class: "loading" }, t("loading")));
     shell.tiles.clear();
     shell.failed.clear();
@@ -911,7 +925,6 @@ async function loadFolder({ keep = false } = {}) {
     shell.tiles.clear();
     shell.failed.clear();
     shell.chip.hidden = true;
-    shell.subfolders.hidden = true;
     shell.meta.textContent = "";
     const source = sourceById(sourceId);
     const actions = [];
@@ -975,25 +988,87 @@ function renderGallery(data) {
   shell.chip.setAttribute("role", warn ? "alert" : "note");
   shell.chip.hidden = !chipText;
 
-  // subfolders
-  shell.subfolders.replaceChildren(...data.folders.map((f) => el(
-    "li",
-    {},
-    el("a", { class: "btn m-subfolder", href: mediaHref(data.source, f.path) }, icon("dir", "icon kind-dir"), f.name, el("span", { class: "m-tree-count" }, formatNumber(f.total_media))),
-  )));
-  shell.subfolders.hidden = !data.folders.length;
-  shell.subfolders.setAttribute("aria-label", t("mSubfolders"));
-
   shell.tiles.clear();
   shell.failed.clear();
+  shell.noCover.clear();
   shell.heads.clear();
-  if (!data.files.length) {
+  if (!data.files.length && !data.folders.length) {
     shell.galleryBody.replaceChildren(el("p", { class: "empty" }, t("mNoMedia")));
     return;
   }
   const ctx = { data, source, offline: !source?.connected };
   keepFocus(shell.galleryBody, () => shell.galleryBody.replaceChildren(state.mode === "grid" ? gridView(ctx) : listView(ctx)));
   syncSelected();
+}
+
+// -- folders among the files
+function mediaCount(count) {
+  return t(count === 1 ? "mMediaCountOne" : "mMediaCount", { count: formatNumber(count) });
+}
+
+/**
+ * A folder as a tile, in the gallery and in target folders alike. ``setPicture(src, options)``
+ * shows a picture from the folder (options as for ``picture``), ``setFacts(...)`` what is in it.
+ */
+function folderTile({ href, name, focus, badge = null }) {
+  const thumbBox = el("span", { class: "m-thumb" });
+  const facts = el("span", { class: "m-tile-row m-tile-facts" });
+  const li = el(
+    "li",
+    { class: "m-tile m-folder" },
+    el(
+      "a",
+      { class: "m-folder-link", href, draggable: "false", "data-focus": focus },
+      thumbBox,
+      el("span", { class: "m-tile-body" },
+        el("span", { class: "m-name", title: name }, el("span", { class: "sr-only" }, `${t("mTypeFolder")}: `), name),
+        facts),
+    ),
+  );
+  const setPicture = (src, options) => fill(thumbBox, picture(src, "dir", options).box, el("span", { class: "m-folder-mark" }, icon("dir")), badge);
+  const setFacts = (...nodes) => fill(facts, nodes);
+  return { li, setPicture, setFacts };
+}
+
+/** For ``picture``: a folder without a picture so far gets another chance after the next previews (retryCovers). */
+function coverOptions(url) {
+  return { onfail: (img) => shell.noCover.set(img, url), onload: (img) => shell.noCover.delete(img) };
+}
+
+function coverUrl(source, path) {
+  return `/api/media/cover?${query({ source, path })}`;
+}
+
+function sourceFolderTile(data, folder) {
+  const tile = folderTile({ href: mediaHref(data.source, folder.path), name: folder.name, focus: `dir-${folder.path}` });
+  const url = coverUrl(data.source, folder.path);
+  tile.setPicture(url, coverOptions(url));
+  tile.setFacts(el("span", { class: "m-size" }, mediaCount(folder.total_media)), el("span", { class: "m-size" }, formatSize(folder.total_bytes)));
+  return tile.li;
+}
+
+function folderRow(data, folder) {
+  const href = mediaHref(data.source, folder.path);
+  const url = coverUrl(data.source, folder.path);
+  return el(
+    "tr",
+    { class: "m-folder" },
+    el("td", { class: "m-cell-thumb" }, el("a", { class: "m-thumb small", href, tabindex: "-1", "aria-hidden": "true" },
+      picture(url, "dir", coverOptions(url)).box, el("span", { class: "m-folder-mark" }, icon("dir")))),
+    el("td", { class: "m-cell-name" }, el("a", { class: "m-name-btn", href, title: folder.name, "data-focus": `dir-${folder.path}` },
+      el("span", { class: "sr-only" }, `${t("mTypeFolder")}: `), folder.name)),
+    el("td", { class: "m-cell-count" }, mediaCount(folder.total_media)),
+    el("td", { class: "num" }, formatSize(folder.total_bytes)),
+    el("td", {}, dateCell({ mtime: null })),
+    el("td", {}),
+  );
+}
+
+/** New previews were made: maybe also of files in folders that had no picture. */
+function retryCovers() {
+  const waiting = [...shell.noCover];
+  shell.noCover.clear();
+  for (const [img, url] of waiting) if (img.isConnected) img.src = `${url}&r=${++retryCounter}`;
 }
 
 function fileRef(ctx, file) {
@@ -1090,16 +1165,18 @@ async function runRetry() {
 }
 
 function picture(src, kind, { onfail, onload } = {}) {
-  const box = el("span", { class: "m-thumb-box" }, icon(kind === "video" ? "video" : "image", "icon m-thumb-icon"));
+  const box = el("span", { class: "m-thumb-box" }, kind === "dir" ? icon("dir", "icon m-thumb-icon kind-dir") : icon(kind === "video" ? "video" : "image", "icon m-thumb-icon"));
   if (!src) return { box, img: null };
   const img = el("img", { src, alt: "", loading: "lazy", decoding: "async" });
   img.addEventListener("error", () => {
+    img.classList.remove("loaded");
     img.classList.add("failed"); // not hidden: a lazy picture without a box would never load again
-    onfail?.();
+    onfail?.(img);
   });
   img.addEventListener("load", () => {
     img.classList.remove("failed");
-    onload?.();
+    img.classList.add("loaded");
+    onload?.(img);
   });
   box.append(img);
   return { box, img };
@@ -1146,7 +1223,9 @@ function gridView(ctx) {
     }
     section.files.push(file);
   }
-  return el("div", { class: "m-sections" }, sections.map((section) => {
+  const folders = data.folders.map((folder) => sourceFolderTile(data, folder));
+  if (folders.length && (!sections.length || sections[0].key)) sections.unshift({ key: null, files: [] }); // not below the heading of a recording
+  return el("div", { class: "m-sections" }, sections.map((section, i) => {
     const group = section.key ? groups.get(section.key) : null;
     let head = null;
     if (group) {
@@ -1154,7 +1233,7 @@ function gridView(ctx) {
       shell.heads.set(section.key, info);
       head = el("h2", { class: "m-group-head" }, t("mRecording", { n: String(group.recording).padStart(4, "0") }), info);
     }
-    return el("section", { class: head ? "m-section" : "m-section m-no-head" }, head, el("ul", { class: "m-grid" }, section.files.map((file) => tile(ctx, file))));
+    return el("section", { class: head ? "m-section" : "m-section m-no-head" }, head, el("ul", { class: "m-grid" }, i ? null : folders, section.files.map((file) => tile(ctx, file))));
   }));
 }
 
@@ -1242,7 +1321,7 @@ function listView(ctx) {
         el("th", { scope: "col", class: "num" }, t("size")),
         el("th", { scope: "col" }, t("mColDate")),
         el("th", { scope: "col" }, el("span", { class: "sr-only" }, t("mBasket"))))),
-      el("tbody", {}, rows),
+      el("tbody", {}, ctx.data.folders.map((folder) => folderRow(ctx.data, folder)), rows),
     ),
   );
 }
@@ -1265,6 +1344,7 @@ function retryFailed() {
   const refs = [...shell.failed.values()];
   shell.failed.clear();
   for (const ref of refs) ref.again();
+  retryCovers();
 }
 
 /** Durations are found while a preview is made: fetch them once a burst of pictures has loaded. */
@@ -1726,6 +1806,7 @@ function buildDistribute() {
     rows: new Map(), // basket key -> { row, box } of the files without a target
     thumbs: new Map(), // basket key -> button of the narrow column
     here: [], // "Hierher (n)" buttons of the tree
+    folders: new Map(), // folder -> shows a summary in its tile
     hereBig: null, // the same button of the opened folder
   };
 }
@@ -2138,10 +2219,48 @@ async function loadTarget(path, { focus = false } = {}) {
   if (!shell?.root.isConnected || shell.dist.root.hidden) return;
   renderTargets();
   renderTarget();
+  if (data) loadSummaries(data, seq);
   if (focus) {
     shell.dist.gallery.querySelector("h2")?.focus();
     scrollToTarget();
   }
+}
+
+/** What is in the subfolders, one after the other (the server has to look), until another folder is opened. */
+async function loadSummaries(data, seq) {
+  const s = state.dist;
+  for (const { path } of data.folders) {
+    if (seq !== targetSeq || s.view !== data.path || !shell?.root.isConnected || shell.dist.root.hidden) return;
+    let summary;
+    try {
+      summary = await api("GET", `/api/media/browse/summary?${query({ path })}`);
+    } catch (err) {
+      summary = { error: browseError(err) };
+    }
+    s.summaries.set(path, summary);
+    shell.dist.folders.get(path)?.(summary);
+  }
+}
+
+function targetFolderTile(folder, planned) {
+  const badge = planned ? el("span", { class: "m-badge" }, t("mDistPlanned", { count: formatNumber(planned) })) : null;
+  const tile = folderTile({ href: targetHref(folder.path), name: folder.name, focus: `sub-${folder.path}`, badge });
+  const show = (summary) => {
+    tile.setPicture(summary?.cover ? `/api/media/browse/thumb?${query({ token: summary.cover })}` : null, { onfail: renewTokens });
+    if (!summary) {
+      tile.setFacts(el("span", { class: "m-size" }, t("mCounting")));
+    } else if (summary.error) {
+      tile.setFacts(el("span", { class: "m-size", title: summary.error }, summary.error));
+    } else if (summary.complete) {
+      tile.setFacts(el("span", { class: "m-size" }, mediaCount(summary.media)), el("span", { class: "m-size" }, formatSize(summary.bytes)));
+    } else {
+      tile.setFacts(el("span", { class: "m-size", title: t("mAtLeastHint") }, t("mAtLeast", { files: mediaCount(summary.media), size: formatSize(summary.bytes) })));
+    }
+  };
+  show(state.dist.summaries.get(folder.path));
+  shell.dist.folders.set(folder.path, show);
+  dropZone(tile.li, () => folder.path);
+  return tile.li;
 }
 
 /** Brings the opened folder into view inside the tree column, without moving the page. */
@@ -2157,6 +2276,7 @@ function renderTarget() {
   const s = state.dist;
   d.gallery.hidden = !s.view;
   d.hereBig = null;
+  d.folders.clear();
   if (!s.view) {
     d.gallery.replaceChildren();
     return;
@@ -2169,7 +2289,7 @@ function renderTarget() {
     { class: "m-target-head" },
     el("div", { class: "m-target-title" }, el("h2", { id: "m-target-title", tabindex: "-1" }, path), el("p", { class: "meta" })),
     el("div", { class: "actions" },
-      parent ? el("a", { class: "btn small", href: targetHref(parent), "aria-label": t("mDistUp", { name: folderName(parent) }), "data-focus": "target-up" }, icon("up"), folderName(parent)) : null,
+      parent ? upLink(targetHref(parent), folderName(parent)) : null,
       el("a", { class: "btn small", href: targetHref(null), "data-focus": "target-close" }, icon("close"), t("mDistClose"))),
   );
   if (!s.data) {
@@ -2193,16 +2313,7 @@ function renderTarget() {
   d.hereBig = here;
 
   const counts = plannedCounts();
-  const subfolders = data.folders.length
-    ? el("ul", { class: "m-subfolders", "aria-label": t("mSubfolders") }, data.folders.map((f) => {
-      const count = counts.get(f.path);
-      const link = el("a", { class: "btn m-subfolder", href: targetHref(f.path), draggable: "false", "data-focus": `sub-${f.path}` },
-        icon("dir", "icon kind-dir"), f.name, count ? el("span", { class: "m-target-count" }, t("mDistPlanned", { count: formatNumber(count) })) : null);
-      dropZone(link, () => f.path);
-      return el("li", {}, link);
-    }))
-    : null;
-
+  const folderTiles = data.folders.map((f) => targetFolderTile(f, counts.get(f.path)));
   const plannedTiles = planned.map((item) => el(
     "li",
     { class: "m-tile m-planned" },
@@ -2223,12 +2334,11 @@ function renderTarget() {
       el("span", { class: "m-name", title: file.name }, file.name),
       el("div", { class: "m-tile-row m-tile-facts" }, el("span", { class: "m-size" }, formatSize(file.size)), dateCell(file))),
   ));
-  const tiles = [...plannedTiles, ...fileTiles];
+  const tiles = [...folderTiles, ...plannedTiles, ...fileTiles];
   keepFocus(d.gallery, () => fill(
     d.gallery,
     head,
     here,
-    subfolders,
     data.truncated ? el("p", { class: "warning m-note" }, t("mDistTruncated", { count: formatNumber(data.files.length) })) : null,
     tiles.length ? el("ul", { class: "m-grid" }, tiles) : el("p", { class: "m-basket-empty" }, t("mDistFolderEmpty")),
   ));
