@@ -122,6 +122,7 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 .m-subfolder { font-size: 13px; }
 
 .m-sections { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
+.m-section + .m-no-head { padding-top: 20px; border-top: 1px solid var(--muted); } /* no longer part of the recording above */
 .m-group-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin: 0 0 8px; padding-left: 10px; border-left: 4px solid var(--recording); font-size: 15px; }
 .m-group-head small { color: var(--muted); font-size: 13px; font-weight: 400; }
 .m-grid { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }

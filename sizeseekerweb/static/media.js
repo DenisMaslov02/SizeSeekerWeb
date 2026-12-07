@@ -1042,7 +1042,7 @@ function groupInfo(data, group) {
   const members = data.files.filter((f) => f.group === group.key);
   const total = members.reduce((sum, f) => sum + (f.duration ?? NaN), 0);
   return [
-    group.parts === 1 ? t("mPartsOne") : t("mParts", { count: group.parts }),
+    t("mParts", { count: group.parts }),
     Number.isNaN(total) ? null : clock(total),
     formatSize(group.size),
   ].filter(Boolean).join(" · ");
@@ -1054,7 +1054,7 @@ function gridView(ctx) {
   const heads = data.sort === "auto" && data.order === "gopro";
   const sections = [];
   for (const file of data.files) {
-    const key = heads ? file.group : null;
+    const key = heads && file.parts > 1 ? file.group : null; // all others in a row share one grid
     let section = sections[sections.length - 1];
     if (!section || section.key !== key) {
       section = { key, files: [] };
@@ -1070,7 +1070,7 @@ function gridView(ctx) {
       shell.heads.set(section.key, info);
       head = el("h2", { class: "m-group-head" }, t("mRecording", { n: String(group.recording).padStart(4, "0") }), info);
     }
-    return el("section", { class: "m-section" }, head, el("ul", { class: "m-grid" }, section.files.map((file) => tile(ctx, file))));
+    return el("section", { class: head ? "m-section" : "m-section m-no-head" }, head, el("ul", { class: "m-grid" }, section.files.map((file) => tile(ctx, file))));
   }));
 }
 
