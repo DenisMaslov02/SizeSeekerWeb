@@ -52,7 +52,6 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
   border: 1px solid transparent; border-radius: 8px; color: var(--text); text-decoration: none;
 }
 .m-source:hover { background: var(--surface-2); }
-.m-source.active { border-color: var(--accent); background: var(--surface-2); }
 .m-source.offline .m-source-icon { opacity: 0.45; }
 .m-source-icon { margin-top: 2px; color: var(--accent); }
 .m-source-text { min-width: 0; display: flex; flex-direction: column; }
@@ -61,8 +60,17 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 .m-source-text small.m-offline { color: var(--warn-text); }
 .m-source-text small.m-busy { color: var(--accent); }
 
-.m-source-body { margin: 6px 0 10px; }
-.m-source-body nav { margin-top: 8px; }
+.m-source-item.m-refused { flex-direction: column; gap: 0; }
+.m-refused .m-source { align-self: stretch; }
+.m-refused .btn { margin: 0 0 6px 42px; }
+
+/* the opened source: name, kind and space in one line where they fit */
+.m-sources:not(.m-choosing) .m-col-head { flex-wrap: wrap; justify-content: flex-start; align-items: baseline; gap: 2px 10px; }
+.m-source-facts { display: flex; flex-wrap: wrap; gap: 2px 10px; margin: 0; font-size: 13px; color: var(--muted); }
+.m-source-facts span { min-width: 0; overflow-wrap: anywhere; }
+.m-source-facts .icon { display: inline-block; width: 16px; height: 16px; margin-right: 6px; vertical-align: -3px; color: var(--accent); }
+.m-source-facts .m-offline { color: var(--warn-text); }
+.m-status { margin: 10px 0; }
 .m-status .index-line { font-size: 13px; padding: 8px 10px; }
 .m-status .index-text { min-width: 0; flex-basis: 100%; }
 .m-status .mini-spinner + .index-text { flex-basis: 0; min-width: 200px; }
@@ -93,7 +101,8 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 .m-tree-count { color: var(--muted); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
 
 .m-add-form { margin-top: 16px; font-size: 13px; }
-.m-add-form label { display: block; font-weight: 600; margin-bottom: 4px; }
+.m-add-form label { display: block; font-weight: 600; }
+.m-add-hint { margin: 2px 0 6px; color: var(--muted); }
 .m-add-row { display: flex; gap: 6px; flex-wrap: wrap; }
 .m-add-row .input { flex: 1 1 140px; min-width: 0; font-size: 13px; }
 .m-cache { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
@@ -384,6 +393,6 @@ button.m-target-name:hover { background: var(--surface-2); }
   html:has(.m-layout:not([hidden]) > .m-basket) { scroll-padding-bottom: calc(var(--basket-bar) + 8px); }
   body:has(.m-layout:not([hidden]) > .m-basket) .toast { z-index: 6; bottom: calc(var(--basket-bar) + 12px); }
 }
-@media (max-width: 750px) { .m-sources { max-height: 36vh; } } /* above the gallery now, which stays in sight */
+@media (max-width: 750px) { .m-sources:not(.m-choosing) { max-height: 36vh; } } /* above the gallery now, which stays in sight */
 @keyframes m-slide-in { from { transform: translateX(100%); } }
 @media (prefers-reduced-motion: reduce) { .m-details { animation: none; } }

@@ -16,14 +16,16 @@ const RETRY_DELAYS = [1000, 2000, 4000, 8000, 16000]; // before each new try of 
 const RETRY_TICK_MS = 500;
 const TEMPORARY_ERRORS = ["device_busy", "device_error", "cache_locked", "offline"]; // the phone answers one request at a time
 const FRAME_COUNT = 6;
+const SOURCES_HREF = "#/media"; // the list of sources
 const TOKENS_FRESH_MS = 25 * 60 * 1000; // a little less than the server keeps preview tokens of target files
 
 // State that survives navigation inside the media area (and language switches).
 const state = {
   sources: [],
   sourcesJson: "",
-  sourceId: null,
+  sourceId: null, // the opened source; null while the list of sources is shown
   path: "",
+  last: null, // { source, path } opened last: where step 1 leads back to
   sort: "auto",
   mode: "grid",
   folder: null, // last /api/media/folder answer for sourceId + path
@@ -68,6 +70,11 @@ function relPath(folder, name) {
 function mediaHref(sourceId, path = "") {
   const tail = path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : "";
   return `#/media/${encodeURIComponent(sourceId)}${tail}`;
+}
+
+/** Step 1 where it was left; without a source yet, the list of sources. */
+function collectHref() {
+  return state.last ? mediaHref(state.last.source, state.last.path) : SOURCES_HREF;
 }
 
 function parseRoute(rest) {
@@ -194,31 +201,13 @@ export function renderMedia(rest) {
     else openOverview();
     return;
   }
-  if (route.sourceId) {
-    openFolder(route.sourceId, route.path);
-    return;
-  }
-  // "#/media": the last source, else the first indexed and connected one
-  shell.sourcesReady.then(() => {
-    if (!/^#\/media\/?$/.test(location.hash)) return; // moved on meanwhile
-    const pick = sourceById(state.sourceId)
-      || state.sources.find((s) => s.index && s.connected)
-      || state.sources.find((s) => s.connected)
-      || state.sources[0];
-    if (!pick) {
-      renderCrumbs();
-      shell.galleryBody.replaceChildren(el("p", { class: "empty" }, t("mNoSources")));
-      return;
-    }
-    const path = pick.id === state.sourceId ? state.path : "";
-    history.replaceState(null, "", mediaHref(pick.id, path));
-    openFolder(pick.id, path);
-  });
+  if (route.sourceId) openFolder(route.sourceId, route.path);
+  else openSources();
 }
 
 function buildShell() {
   const steps = [
-    ["collect", "#/media", "mStepCollect", 1],
+    ["collect", collectHref(), "mStepCollect", 1],
     ["distribute", "#/media/distribute", "mStepDistribute", 2],
     ["overview", "#/media/overview", "mStepOverview", 3],
   ].map(([key, href, label, n]) => {
@@ -228,7 +217,8 @@ function buildShell() {
   });
   const stepNav = el("nav", { class: "m-steps", "aria-label": t("mStepsLabel") }, steps.map((s) => s.link));
 
-  // left: sources, status, tree, add folder, notes
+  // left: the list of sources with what belongs to it, or the opened source with its folder tree (see renderSources)
+  const sourcesTitle = el("h2", { id: "m-sources-title", tabindex: "-1" });
   const sourceList = el("ul", { class: "m-source-list" });
   const refreshSources = el(
     "button",
@@ -236,34 +226,41 @@ function buildShell() {
     icon("refresh"),
   );
   const status = buildStatus();
+  const sourceFacts = el("p", { class: "m-source-facts" });
+  const changeSource = el("a", { class: "btn small m-change-source", href: SOURCES_HREF }, icon("list"), t("mChangeSource"));
   const tree = el("ul", { class: "m-tree" });
-  const sourceBody = el("div", { class: "m-source-body" }, status.root, el("nav", { "aria-label": t("mFolders") }, tree));
+  const treeNav = el("nav", { "aria-label": t("mFolders") }, tree);
   const addInput = el("input", {
-    class: "input", type: "text", id: "m-add-path", placeholder: t("mAddFolderPlaceholder"), autocomplete: "off", spellcheck: "false",
+    class: "input", type: "text", id: "m-add-path", placeholder: t("mAddFolderPlaceholder"), autocomplete: "off", spellcheck: "false", "aria-describedby": "m-add-hint",
   });
   const addForm = el(
     "form",
     { class: "m-add-form", onsubmit: (event) => { event.preventDefault(); addFolder(addInput); } },
     el("label", { for: "m-add-path" }, t("mAddFolder")),
+    el("p", { class: "m-add-hint", id: "m-add-hint" }, t("mAddFolderHint")),
     el("div", { class: "m-add-row" }, addInput, el("button", { class: "btn", type: "submit" }, icon("plus"), t("mAdd"))),
   );
   const ffmpegNote = el("p", { class: "warning m-note", role: "note", hidden: true }, t("mFfmpegMissing"));
   const cacheText = el("span", {});
   const cacheButton = el("button", { class: "btn small", type: "button", onclick: clearCache }, t("mCacheClear"));
+  const cacheBox = el("div", { class: "m-cache" }, cacheText, cacheButton);
   const sourcesAside = el(
     "aside",
     { class: "m-col m-sources", "aria-labelledby": "m-sources-title" },
-    el("div", { class: "m-col-head" }, el("h2", { id: "m-sources-title" }, t("mSources")), refreshSources),
+    el("div", { class: "m-col-head" }, sourcesTitle, sourceFacts, refreshSources),
+    changeSource,
+    status.root,
     sourceList,
+    treeNav,
     addForm,
     ffmpegNote,
-    el("div", { class: "m-cache" }, cacheText, cacheButton),
+    cacheBox,
   );
 
   // middle: gallery
   const title = el("h1", { id: "m-folder-title" });
   const meta = el("p", { class: "meta" });
-  const offline = el("p", { class: "warning m-note", role: "note", hidden: true }, t("mOfflineNote"));
+  const offline = el("p", { class: "warning m-note", role: "note", hidden: true });
   const gridButton = el("button", { type: "button", "aria-pressed": "true", onclick: () => setMode("grid") }, icon("grid"), t("mViewGrid"));
   const listButton = el("button", { type: "button", "aria-pressed": "false", onclick: () => setMode("list") }, icon("list"), t("mViewList"));
   const sortSelect = el(
@@ -338,7 +335,8 @@ function buildShell() {
   const root = el("div", { class: "media" }, stepNav, collect, dist.root, overview, lightbox.dialog);
 
   shell = {
-    root, lang: getLang(), steps, collect, dist, overview, sourcesAside, sourceList, sourceBody, status, tree, addInput, ffmpegNote, cacheText, cacheButton,
+    root, lang: getLang(), steps, collect, dist, overview, sourcesAside, sourcesTitle, sourceFacts, sourceList, status, tree, ffmpegNote, cacheText,
+    onlyInList: [refreshSources, sourceList, addForm, cacheBox], onlyInSource: [sourceFacts, changeSource, treeNav, toolbar],
     title, meta, offline, gridButton, listButton, sortSelect, addAll, chip, subfolders, galleryBody,
     details, basketAside, basketCount, basketBarSum, basketToggle, basketEmpty, basketList, basketSum, toDistribute, clearBasket, basketTitle, lightbox,
     tiles: new Map(), // basket key -> tile refs of the shown folder
@@ -411,9 +409,8 @@ function renderCrumbs() {
     return;
   }
   const parts = state.path ? state.path.split("/") : [];
-  const unnamed = state.sourcesJson ? state.sourceId : "…"; // the list of sources may take a moment
   showCrumbs([
-    [sourceById(state.sourceId)?.name ?? unnamed, mediaHref(state.sourceId)],
+    [sourceName(), mediaHref(state.sourceId)],
     ...parts.map((part, i) => [part, mediaHref(state.sourceId, parts.slice(0, i + 1).join("/"))]),
   ]);
 }
@@ -438,7 +435,6 @@ async function loadSources(force = false) {
   renderSources();
   renderCrumbs();
   if (state.sourceId && !shell.collect.hidden) syncTitle();
-  if (first) scrollToSource();
   updateIndexBox();
   syncOffline();
   if (plugged) renderBasketViews(); // "Quelle nicht verbunden"
@@ -451,40 +447,112 @@ function sourceKind(s) {
   return { icon: "drive", label: t("mTypeDrive") };
 }
 
+/** "Laufwerk · 1,2 TB frei von 2 TB" */
+function kindAndSpace(s) {
+  return [sourceKind(s).label, s.connected && s.total ? t("free", { free: formatSize(s.free), total: formatSize(s.total) }) : null].filter(Boolean).join(" · ");
+}
+
+/** Why a source cannot be read right now, or null. */
+function sourceProblem(s) {
+  if (s.allowed === false) return t("mNotAllowed");
+  return s.connected ? null : t("mDisconnected");
+}
+
+/** The left column: all sources to choose from, or only the opened one. */
 function renderSources() {
+  const { sourcesAside, sourcesTitle } = shell;
+  const choosing = !state.sourceId;
+  const focused = sourcesAside.contains(document.activeElement);
+  sourcesAside.classList.toggle("m-choosing", choosing);
+  for (const node of shell.onlyInList) node.hidden = !choosing;
+  for (const node of shell.onlyInSource) node.hidden = choosing;
+  if (choosing) {
+    sourcesTitle.textContent = t("mSources");
+    renderSourceList();
+  } else {
+    const s = sourceById(state.sourceId);
+    const problem = s ? sourceProblem(s) : state.sourcesJson ? t("mUnknownSource") : null;
+    sourcesTitle.textContent = sourceName();
+    fill(
+      shell.sourceFacts,
+      s ? el("span", {}, icon(sourceKind(s).icon), kindAndSpace(s)) : null,
+      s?.kind === "folder" ? el("span", {}, s.path) : null,
+      problem ? el("span", { class: "m-offline" }, problem) : null,
+    );
+  }
+  // what had the focus may belong to the other view
+  const active = document.activeElement;
+  if (focused && !(sourcesAside.contains(active) && active.getClientRects().length)) sourcesTitle.focus({ preventScroll: true });
+}
+
+/** Name of the opened source; the list of sources may take a moment. */
+function sourceName() {
+  return sourceById(state.sourceId)?.name ?? (state.sourcesJson ? state.sourceId : "…");
+}
+
+function renderSourceList() {
   keepFocus(shell.sourceList, () => {
     if (!state.sources.length) {
       shell.sourceList.replaceChildren(el("li", { class: "empty" }, t(state.sourcesJson ? "mNoSources" : "loading")));
       return;
     }
     shell.sourceList.replaceChildren(...state.sources.map((s) => {
-      const kind = sourceKind(s);
-      const current = s.id === state.sourceId;
-      const space = s.connected && s.total ? ` · ${t("free", { free: formatSize(s.free), total: formatSize(s.total) })}` : "";
-      const lines = [el("small", {}, kind.label, space)];
+      const lines = [el("small", {}, kindAndSpace(s))];
       if (s.kind === "folder") lines.push(el("small", {}, s.path));
-      lines.push(el("small", {}, s.index
-        ? t("mIndexInfo", { files: formatNumber(s.index.files), time: formatTime(s.index.created_at) })
-        : t("mIndexNone")));
-      if (!s.connected) lines.push(el("small", { class: "m-offline" }, t("mDisconnected")));
+      lines.push(el("small", {}, indexInfo(s)));
+      const problem = sourceProblem(s);
+      if (problem) lines.push(el("small", { class: "m-offline" }, problem));
       if (s.indexing) lines.push(el("small", { class: "m-busy" }, t("mIndexingShort")));
       const link = el(
         "a",
-        { class: `m-source${current ? " active" : ""}${s.connected ? "" : " offline"}`, href: mediaHref(s.id), "aria-current": current ? "true" : null, "data-focus": `src-${s.id}` },
-        icon(kind.icon, "icon m-source-icon"),
+        { class: `m-source${s.connected ? "" : " offline"}`, href: mediaHref(s.id), "data-focus": `src-${s.id}` },
+        icon(sourceKind(s).icon, "icon m-source-icon"),
         el("span", { class: "m-source-text" }, el("strong", {}, s.name), lines),
       );
+      const refused = s.allowed === false; // there is nothing else to do with it: the button says so in words
       const remove = s.added
         ? el("button", {
-          class: "btn icon-btn small", type: "button", title: t("mRemoveFolder", { name: s.name }), "aria-label": t("mRemoveFolder", { name: s.name }),
+          class: refused ? "btn small" : "btn icon-btn small", type: "button", title: t("mRemoveFolder", { name: s.name }), "aria-label": t("mRemoveFolder", { name: s.name }),
           "data-focus": `rm-${s.id}`, onclick: () => removeFolder(s),
-        }, icon("close"))
+        }, icon("close"), refused ? t("mRemove") : null)
         : null;
-      // the chosen source carries its index status and folder tree (nodes that live as long as the shell)
-      return el("li", {}, el("div", { class: "m-source-item" }, link, remove), current ? shell.sourceBody : null);
+      return el("li", {}, el("div", { class: `m-source-item${refused ? " m-refused" : ""}` }, link, remove));
     }));
-    if (!sourceById(state.sourceId)) shell.sourceList.after(shell.sourceBody);
   });
+}
+
+/** "#/media": all sources to choose from, nothing opened. */
+function openSources() {
+  folderSeq++; // late answers no longer count
+  if (state.selected) leaveDetails();
+  const changed = state.sourceId !== null;
+  state.sourceId = null;
+  state.path = "";
+  state.folder = null;
+  shell.tiles.clear();
+  shell.failed.clear();
+  shell.heads.clear();
+  renderSources();
+  renderCrumbs();
+  updateIndexBox();
+  if (state.previews) updatePreviewBox(state.previews);
+  syncOffline();
+  if (changed) {
+    shell.sourcesAside.scrollTop = 0;
+    window.scrollTo(0, 0);
+  }
+  shell.title.textContent = t("mStepCollect");
+  document.title = `${t("media")} – SizeSeekerWeb`;
+  shell.meta.textContent = "";
+  shell.chip.hidden = true;
+  shell.subfolders.hidden = true;
+  shell.galleryBody.replaceChildren(el("div", { class: "panel message" }, el("p", {}, t("mPickSource"))));
+}
+
+/** Remembers (or forgets) where step 1 leads back to. */
+function setLast(last) {
+  state.last = last;
+  for (const link of [shell.steps.find((s) => s.key === "collect").link, shell.dist.back]) link.href = collectHref();
 }
 
 async function addFolder(input) {
@@ -508,7 +576,8 @@ async function addFolder(input) {
 }
 
 async function removeFolder(source) {
-  if (!(await confirmDialog(t("mRemoveConfirm", { name: source.name }), t("mRemove")))) return;
+  const question = source.allowed === false ? "mRemoveNotAllowed" : "mRemoveConfirm";
+  if (!(await confirmDialog(t(question, { name: source.name }), t("mRemove")))) return;
   try {
     await api("DELETE", `/api/media/sources/${encodeURIComponent(source.id)}`);
   } catch (err) {
@@ -517,11 +586,8 @@ async function removeFolder(source) {
   }
   showToast(t("mRemoved"));
   for (const key of [...state.children.keys()]) if (key.startsWith(`${source.id}\u0000`)) state.children.delete(key);
+  if (state.last?.source === source.id) setLast(null);
   await loadSources(true);
-  if (state.sourceId === source.id) {
-    state.sourceId = null;
-    location.hash = "#/media";
-  }
 }
 
 // ------------------------------------------------------------------ index + previews status
@@ -538,16 +604,17 @@ function buildStatus() {
   const prevCancel = el("button", { class: "btn small", type: "button", "data-focus": "prev-cancel", onclick: () => api("DELETE", "/api/media/previews").catch(() => {}).then(kickPoll) }, t("cancel"));
   const prevLine = el("div", { class: "index-line m-prev-line", hidden: true }, prevSpin, prevText, prevBar.node, prevCancel);
   const prevNote = el("p", { class: "m-status-note", role: "status", hidden: true });
+  const idxLine = el("div", { class: "index-line" }, idxSpin, idxText, idxStart, idxCancel);
   const root = el(
     "div",
     { class: "m-status" },
-    el("div", { class: "index-line" }, idxSpin, idxText, idxStart, idxCancel),
+    idxLine,
     idxCurrent,
     idxNote,
     prevLine,
     prevNote,
   );
-  return { root, idxSpin, idxText, idxStart, idxCancel, idxCurrent, idxNote, prevSpin, prevText, prevBar, prevCancel, prevLine, prevNote };
+  return { root, idxLine, idxSpin, idxText, idxStart, idxCancel, idxCurrent, idxNote, prevSpin, prevText, prevBar, prevCancel, prevLine, prevNote };
 }
 
 async function startIndex() {
@@ -561,6 +628,12 @@ async function startIndex() {
   kickPoll();
 }
 
+function indexInfo(source) {
+  return source.index
+    ? t("mIndexInfo", { files: formatNumber(source.index.files), time: formatTime(source.index.created_at) })
+    : t("mIndexNone");
+}
+
 function updateIndexBox() {
   if (!shell) return;
   const s = shell.status;
@@ -569,9 +642,9 @@ function updateIndexBox() {
   const busy = running(b);
   s.idxSpin.hidden = !busy;
   s.idxCancel.hidden = !busy;
-  s.idxStart.hidden = busy || !source;
+  s.idxStart.hidden = busy || !source || source.allowed === false;
+  s.idxLine.hidden = !busy && !source; // the list of sources only shows what is going on
   if (busy) {
-    s.idxText.hidden = false;
     s.idxText.replaceChildren(
       el("strong", {}, t("mIndexRunning", { name: b.name })),
       el("br"),
@@ -584,10 +657,8 @@ function updateIndexBox() {
     return;
   }
   s.idxCurrent.hidden = true;
-  s.idxText.hidden = Boolean(source); // the entry of the source above shows its index state
-  if (!source) {
-    s.idxText.textContent = t("mPickSource");
-  } else {
+  if (source) {
+    s.idxText.textContent = indexInfo(source);
     s.idxStart.lastChild.textContent = t(source.index ? "mIndexAgain" : "mIndexStart");
     s.idxStart.className = source.index ? "btn small" : "btn small primary";
     s.idxStart.disabled = !source.connected;
@@ -789,17 +860,12 @@ function syncTitle() {
   document.title = `${name ? `${name} – ` : ""}${t("media")} – SizeSeekerWeb`;
 }
 
-/** Brings the chosen source and its folder tree to the top of the left column. */
-function scrollToSource() {
-  const item = shell.sourceBody.parentElement;
-  if (item?.tagName === "LI") shell.sourcesAside.scrollTop += item.getBoundingClientRect().top - shell.sourcesAside.getBoundingClientRect().top - 12;
-}
-
 function openFolder(sourceId, path) {
   const changedSource = sourceId !== state.sourceId;
   const sameFolder = sourceId === state.sourceId && path === state.path && state.folder?.source === sourceId && state.folder?.path === path;
   state.sourceId = sourceId;
   state.path = path;
+  setLast({ source: sourceId, path });
   if (state.selected && (state.selected.entry.source !== sourceId || state.selected.folderPath !== path)) leaveDetails();
   renderSources();
   renderCrumbs();
@@ -808,7 +874,8 @@ function openFolder(sourceId, path) {
   syncTitle();
   if (changedSource) {
     if (state.previews) updatePreviewBox(state.previews);
-    scrollToSource();
+    shell.sourcesAside.scrollTop = 0;
+    shell.tree.replaceChildren(); // of the source before
   }
   if (!sameFolder || !shell.tiles.size) loadFolder();
   else renderTree();
@@ -817,6 +884,7 @@ function openFolder(sourceId, path) {
 function syncOffline() {
   const source = sourceById(state.sourceId);
   shell.offline.hidden = !source || source.connected || !source.index;
+  shell.offline.textContent = t(source?.allowed === false ? "mNotAllowedLong" : "mOfflineNote");
 }
 
 async function loadFolder({ keep = false } = {}) {
@@ -848,7 +916,9 @@ async function loadFolder({ keep = false } = {}) {
     const source = sourceById(sourceId);
     const actions = [];
     let text = errorText(err);
-    if (err.code === "not_indexed") {
+    if (source?.allowed === false) {
+      text = t("mNotAllowedLong");
+    } else if (err.code === "not_indexed") {
       if (source?.connected) actions.push(el("button", { class: "btn primary", type: "button", onclick: startIndex }, icon("refresh"), t("mIndexStart")));
       else text += ` ${t("mDisconnected")}.`;
     } else if (err.status === 404 && path) {
@@ -856,6 +926,7 @@ async function loadFolder({ keep = false } = {}) {
       actions.push(el("a", { class: "btn", href: mediaHref(sourceId) }, t("mToRoot")));
     } else if (err.status === 404) {
       text = t("mUnknownSource");
+      if (state.last?.source === sourceId) setLast(null);
     }
     shell.galleryBody.replaceChildren(el("div", { class: "panel message" }, el("p", {}, text), actions.length ? el("div", { class: "actions" }, actions) : null));
     shell.tree.replaceChildren();
@@ -1209,6 +1280,7 @@ function pictureLoaded(ref) {
 /** New durations into the shown tiles, without rebuilding them. */
 async function refreshFolderInPlace() {
   const { sourceId, path, sort } = state;
+  if (!sourceId) return;
   let data;
   try {
     data = await api("GET", `/api/media/folder?${query({ source: sourceId, path, sort })}`);
@@ -1638,18 +1710,19 @@ function buildDistribute() {
   const free = el("span", { class: "m-dist-free" });
   const tree = el("ul", { class: "m-tree m-targets" });
   const toOverview = el("a", { class: "btn primary", href: "#/media/overview" }, t("mToOverview"));
+  const back = el("a", { class: "btn", href: collectHref() }, t("mBackToCollect"));
   const targets = el(
     "aside",
     { class: "m-col m-dist-targets", "aria-labelledby": "m-targets-title" },
     el("div", { class: "m-col-head" }, el("h2", { id: "m-targets-title" }, t("mDistTargets")), free),
     el("div", { class: "toolbar" }, el("label", { class: "m-sort", for: "m-dist-drive" }, t("mDistDrive")), drive),
     el("nav", { "aria-label": t("mDistTree") }, tree),
-    el("div", { class: "actions m-dist-foot" }, el("a", { class: "btn", href: "#/media" }, t("mBackToCollect")), toOverview),
+    el("div", { class: "actions m-dist-foot" }, back, toOverview),
   );
   const root = el("div", { class: "m-layout m-dist", hidden: true }, big, small, gallery, targets);
   return {
     root, big, small, targets, collapse, pickAll, pickNone, hint, openTitle, openList, openNote, doneTitle, doneList,
-    expand, expandCount, smallPicked, smallList, gallery, drive, free, tree,
+    expand, expandCount, smallPicked, smallList, gallery, drive, free, tree, back,
     rows: new Map(), // basket key -> { row, box } of the files without a target
     thumbs: new Map(), // basket key -> button of the narrow column
     here: [], // "Hierher (n)" buttons of the tree
@@ -2239,7 +2312,7 @@ function renderOverview() {
       : all.length ? el("p", { class: "m-basket-empty" }, t("mOverEmpty")) : null,
     el("p", { class: "m-over-later", role: "note" }, t("mOverLater")),
     el("div", { class: "actions" },
-      el("a", { class: "btn", href: all.length ? "#/media/distribute" : "#/media", "data-focus": "over-back" }, t(all.length ? "mBackToDistribute" : "mBackToCollect"))),
+      el("a", { class: "btn", href: all.length ? "#/media/distribute" : collectHref(), "data-focus": "over-back" }, t(all.length ? "mBackToDistribute" : "mBackToCollect"))),
   ));
 }
 

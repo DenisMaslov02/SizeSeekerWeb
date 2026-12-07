@@ -43,3 +43,15 @@ def test_files_without_a_possible_preview_are_shown_if_there_are_any():
 def test_errors_of_runs_and_jobs_are_never_shown_raw():
     assert "runError(run.error)" in MEDIA_JS and "runError(job.error)" in MEDIA_JS
     assert not re.search(r"message: (run|job)\.error", MEDIA_JS)
+
+
+def test_adding_a_source_says_that_nothing_is_created():
+    assert texts("mAddFolder") == ["PC-Ordner als Quelle aufnehmen", "Add a PC folder as a source"]
+    assert texts("mAddFolderHint")[0] == "Nimmt einen vorhandenen Ordner zusätzlich in die Quellenliste auf. Legt nichts an."
+    assert '"aria-describedby": "m-add-hint"' in MEDIA_JS and 'id: "m-add-hint" }, t("mAddFolderHint")' in MEDIA_JS
+
+
+def test_network_folders_are_shown_as_not_allowed():
+    assert texts("mNotAllowed") == ["nicht erlaubt (Netzwerkpfad)", "not allowed (network path)"]
+    assert 'if (s.allowed === false) return t("mNotAllowed");' in MEDIA_JS
+    assert all("{name}" in text for text in texts("mRemoveNotAllowed"))
