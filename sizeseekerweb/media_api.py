@@ -31,6 +31,7 @@ from .media_index import (
 from .media_plan import MAX_BODY, PlanError, PlanStore, TargetBrowser
 from .media_preview import (
     FRAME_COUNT,
+    CacheLockedError,
     DeviceBusyError,
     DeviceError,
     FfmpegMissingError,
@@ -100,6 +101,8 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
             raise error(503, "device_busy", "The phone is busy with a transfer") from None
         except DeviceError:
             raise error(503, "device_error", "The phone could not be read (locked or unplugged?)") from None
+        except CacheLockedError:
+            raise error(503, "cache_locked", "The preview could not be saved, another program has it open") from None
         except PreviewsBusyError:
             raise error(409, "previews_running", "Previews are being generated") from None
         except FramesJobBusyError:

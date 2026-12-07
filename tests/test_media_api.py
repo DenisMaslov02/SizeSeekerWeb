@@ -15,6 +15,7 @@ from .test_media_preview import (  # noqa: F401
     VIDEO,
     FakePhone,
     FakeRunner,
+    Locked,
     gallery,
     image_of,
     phone_listings,
@@ -300,6 +301,16 @@ def test_thumb_and_view_api(client, gallery):
     for i in (-1, 6, "x"):
         r = client.get("/api/media/frame", params={"source": source_id, "path": VIDEO_PATH, "i": i})
         assert r.status_code == 422
+
+
+def test_locked_cache_files_are_a_temporary_error(client, gallery, monkeypatch):
+    previews = client.app.state.media.previews
+    previews.auto = False
+    source_id = add_and_index(client, gallery)
+    Locked(monkeypatch, previews, "replace")
+    for url in ("/api/media/thumb", "/api/media/view"):
+        r = client.get(url, params={"source": source_id, "path": PHOTO_PATH})
+        assert r.status_code == 503 and r.json()["detail"]["code"] == "cache_locked", url
 
 
 def test_folder_api_has_thumb_and_duration(client, gallery):

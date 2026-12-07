@@ -15,7 +15,7 @@ const SOURCES_EVERY = 4; // idle polls between two reloads of the source list (d
 const RETRY_GIVEN_UP_MS = 30000; // while previews are being made, given up tiles get one more try this often
 const RETRY_DELAYS = [1000, 2000, 4000, 8000, 16000]; // before each new try of a picture that failed for now
 const RETRY_TICK_MS = 500;
-const TEMPORARY_ERRORS = ["device_busy", "device_error", "offline"]; // the phone answers one request at a time
+const TEMPORARY_ERRORS = ["device_busy", "device_error", "cache_locked", "offline"]; // the phone answers one request at a time
 const FRAME_COUNT = 6;
 const TOKENS_FRESH_MS = 25 * 60 * 1000; // a little less than the server keeps preview tokens of target files
 
@@ -139,6 +139,7 @@ const ERROR_TEXTS = {
   index_outdated: "mIndexOutdated",
   device_busy: "mDeviceBusy",
   device_error: "mDeviceError",
+  cache_locked: "mCacheLocked",
   ffmpeg_missing: "mFfmpegMissing",
   frames_job_running: "mFramesBusy",
   previews_running: "mPreviewsBusy",
@@ -1332,7 +1333,7 @@ async function loadFrames(sel, box, seq) {
   } catch (err) {
     if (seq !== detailsSeq) return;
     const text = err.code === "no_preview" ? t("mNoFrames") : errorText(err);
-    const retry = ["device_busy", "device_error"].includes(err.code)
+    const retry = ["device_busy", "device_error", "cache_locked"].includes(err.code)
       ? el("button", { class: "btn small", type: "button", onclick: () => loadFrames(sel, box, seq) }, t("mRetry"))
       : null;
     fill(box, el("p", { class: "m-status-note" }, text), retry);

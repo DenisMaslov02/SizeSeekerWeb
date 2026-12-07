@@ -42,6 +42,11 @@ def check_path(path: str) -> None:
     raise PathError("invalid_path", "Path must be absolute")
 
 
+def one_line(text) -> str:
+    """``text`` (e.g. a file name) for a log line: line breaks and control characters escaped."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in str(text))
+
+
 def data_dir() -> Path:
     """Per-user folder for logs and the search index (override: SIZESEEKERWEB_DATA)."""
     override = os.environ.get("SIZESEEKERWEB_DATA")

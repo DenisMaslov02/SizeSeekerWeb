@@ -37,6 +37,7 @@ from PIL import Image, ImageOps
 from . import child_job, wpd
 from .media_index import MediaIndexManager, SourceDisconnectedError, UnknownSourceError
 from .media_sources import LocalSource
+from .system import one_line
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +59,9 @@ SOURCE_GONE = "source_disconnected"  # error code of a run, translated by the UI
 CREATE_NO_WINDOW = 0x08000000
 DB_FILE = "previews.sqlite"
 TRANSFER_PREFIX = "transfer-"
+TRANSFER_FILE = re.compile(re.escape(TRANSFER_PREFIX) + ".*", re.DOTALL)
+PART_FILE = re.compile(r"\.[0-9a-f]{40}\.[0-9a-f]{32}\.part")  # see PreviewCache.store
+LOCK_PAUSES = (0.05, 0.1, 0.25, 0.6)  # seconds between five tries with a file another program has open
 
 
 # ---------------------------------------------------------------- errors
@@ -111,6 +115,10 @@ class FramesJobBusyError(PreviewError):
 
 class InsufficientSpaceError(PreviewError):
     """Not enough free space in the data folder for the transfer."""
+
+
+class CacheLockedError(PreviewError):
+    """The finished preview could not be put into the cache: another program keeps it open."""
 
 
 class _Failed(Exception):
@@ -276,6 +284,8 @@ class PreviewCache:
         self.tmp = self.folder.parent / "tmp"
         self._lock = threading.Lock()
         self._size: tuple[float, dict] | None = None
+        self.retries = 0  # how often a file was tried again because another program had it open
+        self.sleep = time.sleep
 
     # -- files
     def path(self, key: str) -> Path:
@@ -294,14 +304,43 @@ class PreviewCache:
         for folder in (self.folder, self.tmp):
             folder.mkdir(parents=True, exist_ok=True)  # <data dir>/media/cache and /tmp only
 
-    def store(self, key: str, render) -> None:
-        """``render(path)`` writes a JPEG to a temp file, which then becomes ``<key>.jpg``."""
+    def _patiently(self, action, done=None) -> None:
+        """``action()``, again for about a second while another program has the file open.
+
+        Virus scanners and the Windows search open new files for a moment
+        (WinError 32). ``done()``: what the action is for is already there.
+        """
+        for pause in (*LOCK_PAUSES, None):
+            try:
+                action()
+                return
+            except PermissionError:
+                if done is not None and done():
+                    return
+                if pause is None:
+                    raise
+            with self._lock:
+                self.retries += 1
+            self.sleep(pause)
+
+    def store(self, key: str, render, name: str) -> None:
+        """``render(path)`` writes a JPEG to a temp file, which then becomes ``<key>.jpg``.
+
+        ``name`` is the file the preview is for, as shown in the log.
+        """
         self.ensure()
-        part = self.folder / f".{key}.{uuid.uuid4().hex}.part"
+        part, target = self.folder / f".{key}.{uuid.uuid4().hex}.part", self.path(key)
         try:
             render(str(part))
-            _check_jpeg(part)
-            os.replace(part, self.path(key))  # temp file -> cache file, both in the cache folder
+            try:
+                self._patiently(lambda: _check_jpeg(part))
+                # temp file -> cache file, both in the cache folder. The same key means the same
+                # content: if another request was faster its file is as good as this one.
+                self._patiently(lambda: os.replace(part, target), target.is_file)
+            except PermissionError as exc:
+                log.warning("preview of %s not saved: cache_locked (WinError %s)", one_line(name),
+                            getattr(exc, "winerror", None))
+                raise CacheLockedError("cache_locked") from None
             self._size = None
         finally:
             self.discard(part)
@@ -316,21 +355,25 @@ class PreviewCache:
         if path.parent not in (self.folder, self.tmp):
             raise ValueError(f"not a preview temp file: {path}")
         try:
-            os.remove(path)  # own temp file in <data dir>/media/cache or /tmp
+            self._patiently(lambda: os.remove(path))  # own temp file in <data dir>/media/cache or /tmp
         except FileNotFoundError:
             pass
+        except PermissionError as exc:
+            log.warning("temp file %s stays until the next start: open in another program (WinError %s)",
+                        path.name, getattr(exc, "winerror", None))
         except OSError:
             log.warning("could not remove temp file %s", path, exc_info=True)
 
-    def discard_transfers(self) -> None:
-        """Leftover transfer files of a crashed run."""
-        try:
-            names = os.listdir(self.tmp)
-        except OSError:
-            return
-        for name in names:
-            if name.startswith(TRANSFER_PREFIX):
-                self.discard(self.tmp / name)
+    def discard_leftovers(self) -> None:
+        """Temp files a crashed run or another program left behind."""
+        for folder, pattern in ((self.tmp, TRANSFER_FILE), (self.folder, PART_FILE)):
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                continue
+            for name in names:
+                if pattern.fullmatch(name):
+                    self.discard(folder / name)
 
     def clear(self) -> None:
         """Delete the cache and tmp folders (and nothing else)."""
@@ -410,6 +453,8 @@ def _check_jpeg(path: Path) -> None:
         with Image.open(path) as img:
             if img.format != "JPEG":
                 raise _Failed("output is no JPEG")
+    except PermissionError:  # open in another program: says nothing about the output
+        raise
     except (OSError, Image.UnidentifiedImageError):
         raise _Failed("no output") from None
 
@@ -456,6 +501,7 @@ class PreviewRun:
     def run(self) -> None:
         self.state = "running"
         self.started_at = time.time()
+        retries = self.manager.cache.retries
         opened = False
         outcome = message = None
         try:
@@ -474,6 +520,9 @@ class PreviewRun:
             outcome, message = "error", SOURCE_GONE
         self.error_message = message
         self.finished_at = time.time()
+        log.info("previews of %s (%s): %s, %d of %d files, %d made, %d errors, %d retries of locked files",
+                 one_line(self.source.name), self.source.id, one_line(f"{outcome} ({message})" if message else outcome),
+                 self.done, self.total, self.made, self.errors, self.manager.cache.retries - retries)
         self.state = outcome
 
     def _loop(self, dev) -> str:
@@ -553,7 +602,8 @@ class FramesJob:
             self.manager._render_frames(self.item, str(target), self._cancel)
             self.state = "cancelled" if self._cancel.is_set() else "done"
         except Exception as exc:  # noqa: BLE001 - reported in the status
-            log.warning("frames job failed", exc_info=True)
+            if not isinstance(exc, CacheLockedError):  # PreviewCache.store has logged that one
+                log.warning("frames job failed", exc_info=True)
             self.state = "error"
             self.error_message = getattr(exc, "reason", "") or str(exc) or type(exc).__name__
         finally:
@@ -587,7 +637,7 @@ class PreviewManager:
         self._sources: tuple[float, dict] = (-1e9, {})
         media.previews = self
         media.on_indexed = self._indexed
-        self.cache.discard_transfers()
+        self.cache.discard_leftovers()
 
     # -- helpers
     @property
@@ -665,7 +715,8 @@ class PreviewManager:
             return None
         return seconds if math.isfinite(seconds) and seconds > 0 else None
 
-    def _frame(self, key: str, source: str, seconds: float, size: int, timeout: float = TOOL_TIMEOUT) -> None:
+    def _frame(self, item: Item, kind: str, source: str, seconds: float, size: int,
+               timeout: float = TOOL_TIMEOUT) -> None:
         tools = self.tools
 
         def render(output):
@@ -677,7 +728,7 @@ class PreviewManager:
                 log.info("ffmpeg failed (%s): %s", result.returncode, tail)
                 raise _Failed(f"ffmpeg exit {result.returncode}")
 
-        self.cache.store(key, render)
+        self.cache.store(item.key(kind), render, item.path)
 
     def _render_frames(self, item: Item, source: str, cancel: threading.Event | None = None) -> float:
         """The six stills of ``source`` into the cache; returns the duration."""
@@ -691,13 +742,12 @@ class PreviewManager:
         for i, seconds in enumerate(frame_times(duration)):
             if cancel is not None and cancel.is_set():
                 break
-            key = item.key(f"frame-{i}")
-            if self.cache.has(key):
+            if self.cache.has(item.key(f"frame-{i}")):
                 continue
             left = deadline - time.monotonic()
             if left <= 0:
                 raise _Failed("timed out")
-            self._frame(key, source, seconds, FRAME_SIZE, min(TOOL_TIMEOUT, left))
+            self._frame(item, f"frame-{i}", source, seconds, FRAME_SIZE, min(TOOL_TIMEOUT, left))
         return duration
 
     # -- tiles
@@ -737,14 +787,14 @@ class PreviewManager:
         self._check_unchanged(path, entry)
         key = item.key("thumb")
         if entry["kind"] == "image":
-            self.cache.store(key, lambda out: render_image(path, THUMB_SIZE, out))
+            self.cache.store(key, lambda out: render_image(path, THUMB_SIZE, out), item.path)
             return
         tools = self.tools
         made = False
         if entry["thm"]:  # GoPro: the camera's own small JPEG
             try:
                 thm = self._local_path(source, item, entry["thm"])
-                self.cache.store(key, lambda out: render_image(thm, THUMB_SIZE, out))
+                self.cache.store(key, lambda out: render_image(thm, THUMB_SIZE, out), item.path)
                 made = True
             except _Failed:
                 log.info("unusable THM next to %s", item.path)
@@ -759,11 +809,11 @@ class PreviewManager:
         if not tools.available:
             raise FfmpegMissingError("ffmpeg_missing")
         try:
-            self._frame(key, path, tile_time(duration), THUMB_SIZE)
+            self._frame(item, "thumb", path, tile_time(duration), THUMB_SIZE)
         except _Failed:
             if not tile_time(duration):
                 raise
-            self._frame(key, path, 0.0, THUMB_SIZE)  # e.g. wrong duration: the very first frame
+            self._frame(item, "thumb", path, 0.0, THUMB_SIZE)  # e.g. wrong duration: the very first frame
 
     @staticmethod
     def _read_device(source, dev, object_id: str, read):
@@ -812,14 +862,14 @@ class PreviewManager:
 
                 try:
                     data = self._read_device(source, dev, entry["thm_object_id"], read_thm)
-                    self.cache.store(key, lambda out: render_image(io.BytesIO(data), THUMB_SIZE, out))
+                    self.cache.store(key, lambda out: render_image(io.BytesIO(data), THUMB_SIZE, out), item.path)
                     return
                 except (_Failed, DeviceError):
                     log.info("unusable THM next to %s", item.path)
         data = self._read_device(source, dev, entry["object_id"], lambda d: d.thumbnail(entry["object_id"]))
         if not data:
             raise _Failed("device has no thumbnail")
-        self.cache.store(key, lambda out: render_image(io.BytesIO(data), THUMB_SIZE, out))
+        self.cache.store(key, lambda out: render_image(io.BytesIO(data), THUMB_SIZE, out), item.path)
 
     # -- public: single previews
     def thumb(self, source_id: str, path: str) -> tuple[str, bytes]:
@@ -862,7 +912,7 @@ class PreviewManager:
             else:
                 path_ = self._local_path(source, item)
                 self._check_unchanged(path_, item.entry)
-                self.cache.store(key, lambda out: render_image(path_, VIEW_SIZE, out))
+                self.cache.store(key, lambda out: render_image(path_, VIEW_SIZE, out), item.path)
         except _Failed as exc:
             self.cache.set_failure(key, str(exc))
             raise NoPreviewError(str(exc)) from None
@@ -878,7 +928,7 @@ class PreviewManager:
             with self._device(source, DEVICE_WAIT) as dev:
                 with closing(dev.read(object_id, limit=MTP_IN_MEMORY + 1)) as blocks:
                     data = b"".join(blocks)
-            self.cache.store(key, lambda out: render_image(io.BytesIO(data), VIEW_SIZE, out))
+            self.cache.store(key, lambda out: render_image(io.BytesIO(data), VIEW_SIZE, out), item.path)
             return
         self._check_space(size)
         target = self.cache.temp_file(os.path.splitext(item.entry["name"])[1])
@@ -887,7 +937,7 @@ class PreviewManager:
                 with open(target, "xb") as out, closing(dev.read(object_id)) as blocks:
                     for block in blocks:
                         out.write(block)
-            self.cache.store(key, lambda out: render_image(str(target), VIEW_SIZE, out))
+            self.cache.store(key, lambda out: render_image(str(target), VIEW_SIZE, out), item.path)
         finally:
             self.cache.discard(target)
 

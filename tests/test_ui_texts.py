@@ -16,7 +16,8 @@ def error_texts() -> dict[str, str]:
     return dict(re.findall(r'(\w+): "(\w+)"', block))
 
 
-@pytest.mark.parametrize("code", [SOURCE_GONE, "device_busy", "device_error", "ffmpeg_missing", "insufficient_space"])
+@pytest.mark.parametrize("code", [SOURCE_GONE, "device_busy", "device_error", "cache_locked", "ffmpeg_missing",
+                                  "insufficient_space"])
 def test_codes_of_runs_and_jobs_are_translated(code):
     key = error_texts()[code]
     texts = re.findall(rf'^    {key}: "(.+)",$', I18N_JS, re.MULTILINE)

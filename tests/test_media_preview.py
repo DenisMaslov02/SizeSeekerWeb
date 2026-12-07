@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from sizeseekerweb.media_index import MediaIndexManager
 from sizeseekerweb.media_preview import (
     FRAME_COUNT,
     MTP_BYTES_PER_SECOND,
+    CacheLockedError,
     FfmpegMissingError,
     IndexOutdatedError,
     InsufficientSpaceError,
@@ -424,6 +426,138 @@ def test_discard_refuses_files_outside_the_cache(media, tmp_path):
     assert victim.exists()
 
 
+# ---------------------------------------------------------------- files opened by other programs
+def sharing_violation(path):
+    error = PermissionError(13, "used by another process", str(path))
+    error.winerror = 32
+    return error
+
+
+class Locked:
+    """``os.<name>`` fails ``times`` times for temp files of previews, as if a virus scanner had them open."""
+
+    def __init__(self, monkeypatch, previews, name, times=10**6, before=None):
+        self.times, self.calls, self.pauses = times, 0, []
+        real = getattr(os, name)
+
+        def locked(path, *args):
+            if not str(path).endswith((".part", ".mp4")):
+                return real(path, *args)
+            self.calls += 1
+            if before is not None:
+                before(path, *args)
+            if self.calls <= self.times:
+                raise sharing_violation(path)
+            return real(path, *args)
+
+        monkeypatch.setattr(media_preview.os, name, locked)
+        previews.cache.sleep = self.pauses.append  # no test waits for real
+
+
+PHOTO_PATH = "DCIM/Camera/20250131_142205.jpg"
+
+
+def parts(previews) -> list[str]:
+    return [p.name for p in previews.cache.folder.iterdir() if p.name.endswith(".part")]
+
+
+def test_saving_is_tried_again_while_another_program_has_the_file_open(local, monkeypatch, caplog):
+    previews, source_id = local
+    locked = Locked(monkeypatch, previews, "replace", times=4)
+    key, data = previews.thumb(source_id, PHOTO_PATH)
+    assert image_of(data).size == (240, 320) and previews.cache.has(key)
+    assert locked.calls == 5 and previews.cache.retries == 4
+    assert locked.pauses == sorted(locked.pauses) and 0.8 <= sum(locked.pauses) <= 1.2
+    assert parts(previews) == [] and caplog.records == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="open files can be renamed elsewhere")
+def test_saving_survives_a_real_sharing_violation(local, monkeypatch):
+    previews, source_id = local
+    real, held = media_preview._check_jpeg, []
+
+    def check(path):
+        real(path)
+        held.append(open(path, "rb"))  # like a virus scanner, until the first pause
+
+    monkeypatch.setattr(media_preview, "_check_jpeg", check)
+    previews.cache.sleep = lambda seconds: held[0].close()
+    assert previews.thumb(source_id, PHOTO_PATH) and previews.cache.retries == 1 and parts(previews) == []
+
+
+def test_saving_gives_up_with_an_error_that_is_not_remembered(local, monkeypatch, caplog):
+    previews, source_id = local
+    locked = Locked(monkeypatch, previews, "replace")
+    with pytest.raises(CacheLockedError) as caught:
+        previews.thumb(source_id, PHOTO_PATH)
+    assert caught.value.reason == "cache_locked" and locked.calls == 5
+    key = previews._item(source_id, PHOTO_PATH).key("thumb")
+    assert previews.cache.failure(key) is None and not previews.cache.has(key) and parts(previews) == []
+    [record] = caplog.records
+    assert record.exc_info is None
+    assert PHOTO_PATH in record.getMessage() and "cache_locked (WinError 32)" in record.getMessage()
+    with pytest.raises(CacheLockedError):
+        previews.view(source_id, PHOTO_PATH)
+    locked.times = 0
+    assert previews.thumb(source_id, PHOTO_PATH)  # works again as soon as the other program is done
+
+
+def test_a_preview_another_request_saved_first_is_a_success(local, monkeypatch):
+    previews, source_id = local
+    other = jpeg_bytes((9, 9))
+    locked = Locked(monkeypatch, previews, "replace", before=lambda part, target: put(Path(target), other))
+    assert previews.thumb(source_id, PHOTO_PATH)[1] == other
+    assert locked.calls == 1 and locked.pauses == [] and parts(previews) == []
+
+
+def test_a_locked_output_is_no_broken_output(local, monkeypatch):
+    previews, source_id = local
+    previews.cache.sleep = lambda seconds: None
+    real, calls = media_preview._check_jpeg, []
+
+    def check(path):
+        calls.append(path)
+        if len(calls) < 3:
+            with monkeypatch.context() as m:
+                m.setattr(media_preview.Image, "open", lambda p: (_ for _ in ()).throw(sharing_violation(p)))
+                real(path)
+        real(path)
+
+    monkeypatch.setattr(media_preview, "_check_jpeg", check)
+    assert previews.thumb(source_id, PHOTO_PATH) and len(calls) == 3
+
+
+def test_temp_files_in_use_are_removed_later(local, monkeypatch, caplog):
+    previews, source_id = local
+    Locked(monkeypatch, previews, "replace")
+    with pytest.raises(CacheLockedError):
+        with monkeypatch.context() as m:
+            locked = Locked(m, previews, "remove")
+            previews.thumb(source_id, PHOTO_PATH)
+    assert locked.calls == 5
+    [left] = parts(previews)
+    assert [r.exc_info for r in caplog.records] == [None, None] and left in caplog.text
+    keep = put(previews.cache.folder / "notes.part", b"x")  # not one of ours
+    previews_for(previews.media)  # the next start
+    assert parts(previews) == ["notes.part"] and keep.exists()
+
+
+def test_a_run_goes_on_after_locked_files_and_reports_the_retries(media, tmp_path, monkeypatch, caplog):
+    for i in range(3):
+        put(tmp_path / "pics" / f"a{i}.jpg", jpeg_bytes())
+    previews = previews_for(media)
+    source_id = index_folder(media, tmp_path / "pics")
+    locked = Locked(monkeypatch, previews, "replace", times=7)  # a0: 5 tries in vain, a1: 2 more
+    with caplog.at_level(logging.INFO):
+        previews.start(source_id)
+        previews.wait()
+    run = previews.status()["run"]
+    assert (run["state"], run["done"], run["made"], run["errors"]) == ("done", 3, 2, 1)
+    assert locked.calls == 5 + 3 + 1 and all(r.exc_info is None for r in caplog.records)
+    summary = [r.getMessage() for r in caplog.records if r.getMessage().startswith("previews of")]
+    assert summary == [f"previews of pics ({source_id}): done, 3 of 3 files, 2 made, 1 errors, 6 retries of locked files"]
+
+
 # ---------------------------------------------------------------- background tiles
 def test_tiles_are_made_after_indexing(media, gallery):
     previews = previews_for(media, auto=True)
@@ -807,6 +941,15 @@ def test_mtp_frames_job_render_error_deletes_the_transfer(phone_setup):
     s.previews.wait()
     assert job.status()["state"] == "error" and job.status()["bytes"] == len(VIDEO)
     assert s.runner.frame_inputs() and transfer_files(s.media) == []
+
+
+def test_mtp_frames_job_with_a_locked_cache_file(phone_setup, monkeypatch, caplog):
+    s = phone_setup
+    Locked(monkeypatch, s.previews, "replace")
+    job = s.previews.start_frames_job(s.phone.id, "Phone/DCIM/Camera/20240101_080000.mp4")
+    s.previews.wait()
+    assert (job.status()["state"], job.status()["error"]) == ("error", "cache_locked")
+    assert transfer_files(s.media) == [] and [r.exc_info for r in caplog.records] == [None]
 
 
 def test_mtp_frames_job_checks_free_space_first(phone_setup, monkeypatch):
