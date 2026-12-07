@@ -66,6 +66,7 @@ SOURCE_GONE = "source_disconnected"  # error codes of a run or job, translated b
 DEVICE_FAILED = "device_error"
 INDEX_OUTDATED = "index_outdated"
 DEVICE_ERRORS = 20     # files in a row the phone fails to deliver: the run ends, it is not about the files
+RETRY_AFTER = (60.0, 300.0, 900.0)   # seconds until such a run is tried again, then not before plugging in
 WITNESSES = 3          # see PreviewRun.witnesses
 NO_THUMBNAIL = "device has no thumbnail"              # reasons of remembered failures
 UNREADABLE_THUMBNAIL = "device thumbnail not readable"
@@ -583,8 +584,7 @@ class PreviewRun:
                  one_line(self.source.name), self.source.id, one_line(f"{outcome} ({message})" if message else outcome),
                  self.done, self.total, self.made, self.errors, self.no_preview,
                  self.manager.cache.retries - retries)
-        if message == SOURCE_GONE and self.made:
-            self.manager._unplugged(self.source.id)
+        self.manager._ended(self)
         self.state = outcome
 
     def _loop(self, phone: PhoneSession | None) -> str:
@@ -746,6 +746,8 @@ class PreviewManager:
         self._absent: dict[str, int] = {}     # resumed sources: looks in a row without them
         self._cleared = False                 # the cache was emptied: do not fill it again at once
         self._epoch = 0                       # changes whenever the user or a run changes the situation
+        self._retries: dict[str, tuple[int, float | None]] = {}  # after DEVICE_FAILED: (how many so far, next one)
+        self.clock = time.monotonic
         self._phone_files: dict[str, PhoneFiles] = {}
         self._delivered: dict[str, dict[str, Item]] = {}  # source id -> kind -> last file a phone gave a thumbnail of
         media.previews = self
@@ -1303,6 +1305,7 @@ class PreviewManager:
     def _indexed(self, source_id: str) -> None:
         with self._lock:
             self._declined.discard(source_id)  # indexed again by the user: that includes the tiles
+            self._retries.pop(source_id, None)
             self._phone_files.pop(source_id, None)  # older than the index
             if not self.auto:
                 return
@@ -1315,6 +1318,7 @@ class PreviewManager:
         with self._lock:
             run = self._start(source_id)
             self._declined.discard(source_id)
+            self._retries.pop(source_id, None)
         return run
 
     def _start(self, source_id: str) -> PreviewRun:
@@ -1339,6 +1343,21 @@ class PreviewManager:
     def _run(self, run: PreviewRun) -> None:
         run.run()
         self._start_next()
+
+    def _ended(self, run: PreviewRun) -> None:
+        """Called by a run before its state says so: when may the source have another one?"""
+        source_id = run.source.id
+        with self._lock:
+            so_far, _due = self._retries.get(source_id, (0, None))
+            if run.error_message == SOURCE_GONE and run.made:
+                self._unplugged(source_id)
+            elif source_id in self._declined:  # cancelled at the last moment
+                self._retries.pop(source_id, None)
+            elif run.error_message == DEVICE_FAILED or (run.error_message == SOURCE_GONE and so_far):
+                due = self.clock() + RETRY_AFTER[so_far] if so_far < len(RETRY_AFTER) else None
+                self._retries[source_id] = (so_far + 1, due)
+            else:
+                self._retries.pop(source_id, None)
 
     def _running(self) -> bool:
         return self.run is not None and not self.run.finished
@@ -1368,11 +1387,13 @@ class PreviewManager:
                     self.pending.remove(source_id)
 
     def cancel(self) -> bool:
-        """End the run and the queue; none of these sources starts by itself again (see ``_declined``)."""
+        """End the run, the queue and planned retries; none of these sources starts by itself
+        again (see ``_declined``)."""
         with self._lock:
             self._epoch += 1
-            stopped = list(self.pending)
+            stopped = self.pending + [i for i, (_count, due) in self._retries.items() if due is not None]
             self.pending.clear()
+            self._retries.clear()
             if self._running():
                 self.run.cancel()
                 stopped.append(self.run.source.id)
@@ -1414,7 +1435,9 @@ class PreviewManager:
         """One look of the watcher: queues connected, indexed sources without all their tiles.
 
         Every source gets one such run per start of the app and per plugging in,
-        not more: files that fail only for now would start it over and over.
+        not more: files that fail only for now would start it over and over. Only a
+        run that ended because the phone delivered nothing is tried again a few times
+        (RETRY_AFTER).
         """
         with self._lock:
             if self._occupied():
@@ -1431,7 +1454,9 @@ class PreviewManager:
             if self._cleared:
                 self._cleared = False
                 self._resumed.update(ready)
-            new = [s for s in ready.values() if s.id in indexed and s.id not in self._resumed]
+            now = self.clock()
+            again = {i for i, (_count, due) in self._retries.items() if due is not None and due <= now}
+            new = [s for s in ready.values() if s.id in indexed and (s.id in again or s.id not in self._resumed)]
         if not new:
             return []
         cached, failed = self.cache.keys(), self.cache.failures()
@@ -1440,6 +1465,8 @@ class PreviewManager:
             if epoch != self._epoch or self._occupied():
                 return []  # something happened meanwhile: the next look decides
             self._resumed.update(missing)
+            for source_id in again & missing.keys() & self._retries.keys():
+                self._retries[source_id] = (self._retries[source_id][0], None)
             found = [source_id for source_id, count in missing.items() if count]
             for source_id in found:
                 log.info("%d previews of %s (%s) are missing: going on", missing[source_id],
@@ -1457,6 +1484,7 @@ class PreviewManager:
         with self._lock:
             self._resumed.discard(source_id)
             self._absent.pop(source_id, None)
+            self._retries.pop(source_id, None)
 
     def _note_absent(self, ready: dict) -> None:
         for source_id in list(self._resumed):
@@ -1498,6 +1526,7 @@ class PreviewManager:
                 raise PreviewsBusyError("previews_running")
             self._epoch += 1
             self._cleared = True
+            self._retries.clear()
             self.cache.clear()
 
     def status(self) -> dict:

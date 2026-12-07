@@ -64,7 +64,8 @@ def setup(tmp_path):
         return run
 
     previews._start = start
-    s = SimpleNamespace(a=phones[0], b=phones[1], plugged=plugged, media=media, previews=previews, runs=runs)
+    s = SimpleNamespace(a=phones[0], b=phones[1], plugged=plugged, media=media, previews=previews, runs=runs, now=0.0)
+    previews.clock = lambda: s.now
     yield s
     for phone in phones:
         if phone.gate_run is not None:
@@ -177,9 +178,96 @@ def test_temporary_errors_do_not_start_the_run_again(setup):
     delete(s.b, 7)
     assert look(s) == [s.a.id, s.b.id]
     assert tiles(s, s.a) == 5 and tiles(s, s.b) == 59
+    s.now += 3600
     assert look(s, 10) == []
     replug(s, s.a)
     assert look(s, 5) == [s.a.id]  # once more for plugging in, for this one only
+
+
+# ---------------------------------------------------------------- a phone that delivers nothing
+def later(s, seconds) -> list[str]:
+    """The runs started within this time, with a look every 20 seconds."""
+    runs = []
+    for _ in range(int(seconds / 20)):
+        s.now += 20
+        runs += look(s)
+    return runs
+
+
+def test_a_phone_in_trouble_is_tried_again_by_itself(setup):
+    s = setup
+    s.plugged.remove(s.b)
+    s.a.dead_at = 10
+    assert look(s) == [s.a.id]
+    run = s.previews.status()["run"]
+    assert (run["state"], run["error"], run["done"], run["made"]) == ("error", "device_error", 30, 10)
+    assert s.previews.cache.failures() == set()
+    assert later(s, 40) == []
+    s.a.dead = False
+    assert later(s, 40) == [s.a.id] and tiles(s, s.a) == 60
+    assert later(s, 3600) == []
+
+
+def test_retries_come_less_and_less_often_and_end(setup):
+    s = setup
+    s.plugged.remove(s.b)
+    s.a.dead = True
+    started = []
+    begin = s.now
+    for _ in range(400):  # more than two hours
+        started += [s.now - begin for _ in look(s)]
+        s.now += 20
+    assert started == [0, 60, 360, 1260]
+    s.a.calls.clear()
+    replug(s, s.a)
+    assert look(s) == [s.a.id] and later(s, 60) == [s.a.id]  # plugged in: from the beginning
+    assert s.previews.cache.failures() == set()
+
+
+def test_a_phone_in_trouble_that_cannot_be_opened_is_tried_again_too(setup):
+    s = setup
+    s.plugged.remove(s.b)
+    s.a.dead = True
+    assert look(s) == [s.a.id]
+    s.a.unplugged = True  # listed, but opening fails
+    assert later(s, 60) == [s.a.id] and s.previews.status()["run"]["error"] == "source_disconnected"
+    s.a.unplugged = s.a.dead = False
+    assert later(s, 300) == [s.a.id] and tiles(s, s.a) == 60
+
+
+def test_cancelling_ends_planned_retries(setup):
+    s = setup
+    s.a.dead = True
+    assert look(s) == [s.a.id, s.b.id]
+    assert s.previews.cancel() is True and s.previews.cancel() is False
+    s.a.dead = False
+    assert later(s, 3600) == []
+
+
+def test_cancelling_a_retry_ends_it_for_good(setup):
+    s = setup
+    s.plugged.remove(s.b)
+    s.a.dead = True
+    look(s)
+    gate = hold(s.a)
+    s.now += 60
+    assert s.previews.resume() == [s.a.id] and s.a.in_run.wait(5)
+    assert s.previews.cancel() is True
+    gate.set()
+    s.previews.wait()
+    assert s.previews.status()["run"]["state"] == "cancelled"
+    s.a.dead = False
+    s.runs.clear()
+    assert later(s, 3600) == [] and s.runs == []
+
+
+def test_no_retry_after_clearing_the_cache(setup):
+    s = setup
+    s.a.dead = True
+    look(s)
+    s.previews.clear_cache()
+    s.a.dead = False
+    assert later(s, 3600) == []
 
 
 def test_phone_that_cannot_be_opened_is_tried_once(setup):
