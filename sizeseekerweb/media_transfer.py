@@ -26,6 +26,7 @@ the disk before the run goes on, and without the log it does not go on.
 from __future__ import annotations
 
 import errno
+import functools
 import hashlib
 import itertools
 import json
@@ -66,6 +67,9 @@ LOG_SUFFIX = ".jsonl"
 
 STATUSES = ("waiting", "running", "copied", "already_saved", "skipped", "failed", "not_processed")
 SAVED = ("copied", "already_saved")
+
+BIN_RESERVE = 64 * 1024 * 1024  # of a recycle bin stay free, or 1 %: how Windows rounds is not known
+MAX_PATH = 260                 # Windows does not recycle files with longer paths, it destroys them
 
 
 class TransferError(RuntimeError):
@@ -258,6 +262,270 @@ def _free(folder: str) -> int:
         return shutil.disk_usage(folder).free
     except OSError:
         return 0
+
+
+# ---------------------------------------------------------------- recycle bin
+# Windows destroys a file without a word when it cannot recycle it, and reports the same success. So it is
+# checked before every file whether it would (it fills up meanwhile), the guard stops Windows if it is about
+# to do something else, and the file has to be in the bin afterwards. See spikes/transfer_probe.py.
+@dataclass
+class BinState:
+    """What is known about the recycle bin of a volume. None: unknown, so nothing is deleted."""
+    volume: str | None = None      # {GUID}
+    drive_type: int | None = None  # 3: fixed
+    policy: str | None = None      # a group policy that concerns the bin
+    nuke: int | None = None        # NukeOnDelete: 0 if there is a bin
+    capacity: int | None = None
+    used: int | None = None
+
+    def problem(self, path: str, size: int) -> Problem | None:
+        """Why a file must not be deleted, None if it can be tried."""
+        if self.drive_type != 3:
+            return Problem("no_recycle_bin", f"type of the drive: {self.drive_type}")
+        if self.policy:
+            return Problem("no_recycle_bin", f"group policy {self.policy}")
+        if self.volume is None or self.nuke is None or not self.capacity or self.used is None:
+            return Problem("no_recycle_bin", "its settings are not known")
+        if self.nuke != 0:
+            return Problem("no_recycle_bin", "switched off for this drive")
+        length = len(path.encode("utf-16-le", "surrogatepass")) // 2
+        if length >= MAX_PATH:
+            return Problem("path_too_long", f"{length} characters")
+        if self.used + size > self.capacity - max(BIN_RESERVE, self.capacity // 100):
+            return Problem("recycle_bin_full", f"{self.used} of {self.capacity} bytes used, {size} more")
+        return None
+
+
+@dataclass
+class Recycling:
+    """What Windows did when it was asked to recycle a file."""
+    item: str | None = None     # path in the recycle bin
+    error: str | None = None
+    refused: str | None = None  # why the guard stopped it: "not_recycled" | "wrong_file"
+
+
+if sys.platform == "win32":
+    import winreg
+
+    FOF_SILENT = 0x0004
+    FOF_NOCONFIRMATION = 0x0010
+    FOF_ALLOWUNDO = 0x0040
+    FOF_NOERRORUI = 0x0400
+    FOF_NO_CONNECTED_ELEMENTS = 0x2000  # x.htm does not take the folder x_files along
+    FOFX_RECYCLEONDELETE = 0x00080000
+    FOFX_EARLYFAILURE = 0x00100000
+    NO_UI = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NO_CONNECTED_ELEMENTS | FOFX_EARLYFAILURE
+    RECYCLE = NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE
+    TSF_DELETE_RECYCLE_IF_POSSIBLE = 0x80
+    SIGDN_FILESYSPATH = 0x80058000
+    S_OK = 0
+    E_ABORT = -2147467260  # 0x80004004
+    EXPLORER = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume"
+    POLICIES = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+
+    class _SHQUERYRBINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("i64Size", ctypes.c_longlong), ("i64NumItems", ctypes.c_longlong)]
+
+    def _registry(root: int, key: str, name: str):
+        try:
+            with winreg.OpenKey(root, key) as opened:
+                return winreg.QueryValueEx(opened, name)[0]
+        except FileNotFoundError:
+            return None
+
+    def _bin_folder(path: str) -> tuple[str, str | None]:
+        """(drive or mount point, {GUID} of its volume). None for e.g. ``subst`` and network drives."""
+        mount, name = ctypes.create_unicode_buffer(32768), ctypes.create_unicode_buffer(64)
+        if not _kernel32.GetVolumePathNameW(ctypes.c_wchar_p(path), mount, len(mount)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not _kernel32.GetVolumeNameForVolumeMountPointW(mount, name, len(name)):
+            return mount.value, None
+        return mount.value, re.search(r"\{.*\}", name.value)[0]
+
+    def _bin_state(path: str) -> BinState:
+        """Only reads. Whatever cannot be read stays unknown."""
+        state = BinState()
+        try:
+            mount, volume = _bin_folder(path)
+            if volume is None or _bin_folder(os.path.realpath(path))[1] != volume:
+                return state
+            state.drive_type = _kernel32.GetDriveTypeW(ctypes.c_wchar_p(mount))
+            for root, hive in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
+                if _registry(root, POLICIES, "NoRecycleFiles"):
+                    state.policy = f"NoRecycleFiles ({hive})"
+                elif _registry(root, POLICIES, "RecycleBinSize") is not None:
+                    state.policy = f"RecycleBinSize ({hive})"
+            nuke = _registry(winreg.HKEY_CURRENT_USER, rf"{EXPLORER}\{volume}", "NukeOnDelete")
+            megabytes = _registry(winreg.HKEY_CURRENT_USER, rf"{EXPLORER}\{volume}", "MaxCapacity")
+            info = _SHQUERYRBINFO(ctypes.sizeof(_SHQUERYRBINFO))
+            ctypes.OleDLL("shell32").SHQueryRecycleBinW(ctypes.c_wchar_p(mount), ctypes.byref(info))
+            if isinstance(nuke, int) and isinstance(megabytes, int):
+                state.volume, state.nuke, state.capacity = volume, nuke, megabytes * 1024 * 1024
+                state.used = info.i64Size
+        except OSError:
+            log.info("the recycle bin for %s is not known", one_line(path), exc_info=True)
+            return BinState(drive_type=state.drive_type, policy=state.policy)
+        return state
+
+    @functools.cache
+    def _shell():
+        """(comtypes, class of the file operation, its interface, class of the guard, path -> shell item). There is no
+        type library for them: number and order of the methods must match shobjidl_core.h."""
+        import comtypes
+        from comtypes import COMMETHOD, GUID, COMObject, IUnknown
+
+        DWORD, HWND, TEXT, VOID, POINTER = (wintypes.DWORD, wintypes.HWND, ctypes.c_wchar_p, ctypes.c_void_p,
+                                            ctypes.POINTER)
+
+        def method(name: str, *types):
+            return COMMETHOD([], ctypes.HRESULT, name, *[(["in"], t) for t in types])
+
+        class IShellItem(IUnknown):
+            _iid_ = GUID("{43826D1E-E718-42EE-BC55-A1E261C37BFE}")
+            _methods_ = [
+                method("BindToHandler", VOID, POINTER(GUID), POINTER(GUID), POINTER(VOID)),
+                method("GetParent", POINTER(VOID)),
+                method("GetDisplayName", DWORD, POINTER(VOID)),
+                method("GetAttributes", DWORD, POINTER(DWORD)),
+                method("Compare", VOID, DWORD, POINTER(ctypes.c_int)),
+            ]
+
+        ITEM, RESULT = POINTER(IShellItem), ctypes.c_long  # c_long: arrives as a plain number
+
+        class ISink(IUnknown):
+            """IFileOperationProgressSink"""
+            _iid_ = GUID("{04B0F1A7-9490-44BC-96E1-4296A31252E2}")
+            _methods_ = [
+                method("StartOperations"),
+                method("FinishOperations", RESULT),
+                method("PreRenameItem", DWORD, ITEM, TEXT),
+                method("PostRenameItem", DWORD, ITEM, TEXT, RESULT, ITEM),
+                method("PreMoveItem", DWORD, ITEM, ITEM, TEXT),
+                method("PostMoveItem", DWORD, ITEM, ITEM, TEXT, RESULT, ITEM),
+                method("PreCopyItem", DWORD, ITEM, ITEM, TEXT),
+                method("PostCopyItem", DWORD, ITEM, ITEM, TEXT, RESULT, ITEM),
+                method("PreDeleteItem", DWORD, ITEM),
+                method("PostDeleteItem", DWORD, ITEM, RESULT, ITEM),
+                method("PreNewItem", DWORD, ITEM, TEXT),
+                method("PostNewItem", DWORD, ITEM, TEXT, TEXT, DWORD, RESULT, ITEM),
+                method("UpdateProgress", ctypes.c_uint, ctypes.c_uint),
+                method("ResetTimer"),
+                method("PauseTimer"),
+                method("ResumeTimer"),
+            ]
+
+        SINK = POINTER(ISink)
+
+        class IOperation(IUnknown):
+            """IFileOperation; of its methods, only those up to the last one needed."""
+            _iid_ = GUID("{947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8}")
+            _methods_ = [
+                method("Advise", SINK, POINTER(DWORD)),
+                method("Unadvise", DWORD),
+                method("SetOperationFlags", DWORD),
+                method("SetProgressMessage", TEXT),
+                method("SetProgressDialog", VOID),
+                method("SetProperties", VOID),
+                method("SetOwnerWindow", HWND),
+                method("ApplyPropertiesToItem", ITEM),
+                method("ApplyPropertiesToItems", VOID),
+                method("RenameItem", ITEM, TEXT, SINK),
+                method("RenameItems", VOID, TEXT),
+                method("MoveItem", ITEM, ITEM, TEXT, SINK),
+                method("MoveItems", VOID, ITEM),
+                method("CopyItem", ITEM, ITEM, TEXT, SINK),
+                method("CopyItems", VOID, ITEM),
+                method("DeleteItem", ITEM, SINK),
+                method("DeleteItems", VOID),
+                method("NewItem", ITEM, DWORD, TEXT, TEXT, SINK),
+                method("PerformOperations"),
+            ]
+
+        def shell_item(path: str):
+            item = ITEM()
+            ctypes.OleDLL("shell32").SHCreateItemFromParsingName(
+                TEXT(path), None, ctypes.byref(IShellItem._iid_), ctypes.byref(item))
+            return item
+
+        def item_path(item) -> str | None:
+            if not item:
+                return None
+            text = VOID()
+            item.GetDisplayName(SIGDN_FILESYSPATH, ctypes.byref(text))
+            try:
+                return ctypes.wstring_at(text)
+            finally:
+                ctypes.windll.ole32.CoTaskMemFree(text)
+
+        class RecycleGuard(COMObject):
+            """Lets exactly one expected file pass, and only if Windows is going to recycle it.
+
+            Every method needs ``this``: without it comtypes drops the returned number and answers S_OK,
+            and Windows destroys the file. An exception becomes a failure, which stops Windows as well.
+            All methods are there, because comtypes answers E_NOTIMPL for missing ones.
+            """
+            _com_interfaces_ = [ISink]
+
+            def __init__(self, path: str, state: tuple) -> None:
+                super().__init__()
+                self.state, self.done = state, Recycling()
+                self.paths = {os.path.normcase(path), os.path.normcase(os.path.realpath(path))}
+                self.passed = False
+
+            def PreDeleteItem(self, this, flags, item):
+                if not flags & TSF_DELETE_RECYCLE_IF_POSSIBLE:
+                    self.done.refused = "not_recycled"
+                    return E_ABORT
+                path = item_path(item)
+                if self.passed or os.path.normcase(path) not in self.paths or _state(os.lstat(path)) != self.state:
+                    self.done.refused = "wrong_file"
+                    return E_ABORT
+                self.passed = True
+                return S_OK
+
+            def PostDeleteItem(self, this, flags, item, result, created):
+                self.done.item = item_path(created)  # none if the file was destroyed
+                return S_OK
+
+            def _pass(self, this, *args):
+                return S_OK
+
+            def _refuse(self, this, *args):
+                return E_ABORT
+
+            StartOperations = FinishOperations = UpdateProgress = ResetTimer = PauseTimer = ResumeTimer = _pass
+            PostRenameItem = PostMoveItem = PostCopyItem = PostNewItem = _pass
+            PreRenameItem = PreMoveItem = PreCopyItem = PreNewItem = _refuse
+
+        return comtypes, GUID("{3AD05575-8857-4850-9277-11B85BDB8E09}"), IOperation, RecycleGuard, shell_item
+
+    def _shell_recycle(path: str, state: tuple, flags: int = RECYCLE) -> Recycling:
+        """Has Windows put one original into the recycle bin (IFileOperation). What it says is no proof.
+
+        Runs in the calling thread, which has to be one of our own: COM is initialised in it (apartment
+        threaded, like :mod:`wpd` does) and stays so, no COM object may outlive its apartment.
+        """
+        guard = None
+        try:
+            comtypes, operation_class, interface, RecycleGuard, shell_item = _shell()
+            comtypes.CoInitializeEx(comtypes.COINIT_APARTMENTTHREADED)
+            guard = RecycleGuard(path, state)  # referenced until the operation is over
+            operation = comtypes.CoCreateInstance(operation_class, interface, comtypes.CLSCTX_INPROC_SERVER)
+            operation.SetOperationFlags(flags)
+            operation.DeleteItem(shell_item(path), guard)  # IFileOperation: original with checked copy -> recycle bin
+            operation.PerformOperations()
+            return guard.done
+        except Exception as exc:  # noqa: BLE001 - COM errors; the caller looks what became of the file
+            done = guard.done if guard is not None else Recycling()
+            code = wpd.hresult(exc)
+            done.error = f"0x{code:08X}" if code else one_line(repr(exc))
+            return done
+else:
+    def _bin_state(path: str) -> BinState:
+        return BinState()
+
+    def _shell_recycle(path: str, state: tuple) -> Recycling:
+        return Recycling(error="only on Windows")
 
 
 # ---------------------------------------------------------------- log
