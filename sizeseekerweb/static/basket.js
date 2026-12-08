@@ -5,13 +5,15 @@
 // API (GET /api/media/plan) and written back as a whole (PUT) shortly after a
 // change. With two open tabs the last write wins; a tab that gets the focus
 // loads the stored plan again. The plan is only remembered, nothing is executed.
+// When a target folder is renamed, the server changes the stored plan itself and
+// the local copy follows (renameTarget).
 //
 // An entry identifies one file by (source id, relative path) and carries
 // what the UI shows without asking the server again:
 //   { source, path, name, size, kind: "image" | "video", sourceName, addedAt,
 //     target: absolute folder | null, connected, indexed }
 import { formatNumber, t } from "./i18n.js";
-import { api, showToast } from "./ui.js";
+import { ApiError, api, showToast } from "./ui.js";
 
 const PLAN_URL = "/api/media/plan";
 const SAVE_DELAY_MS = 400;
@@ -20,6 +22,12 @@ const KEEPALIVE_MAX = 60000; // browsers refuse larger requests that outlive the
 
 export function basketKey(source, path) {
   return `${source}\u0000${path}`;
+}
+
+/** What ``path`` is called after the folder ``from`` was renamed to ``to``; only whole names count. */
+export function movedPath(path, from, to) {
+  const rest = path.slice(from.length);
+  return path.slice(0, from.length).toLowerCase() === from.toLowerCase() && (!rest || rest.startsWith("\\")) ? to + rest : path;
 }
 
 function fromServer(e) {
@@ -46,6 +54,8 @@ class BasketStore {
   #changes = 0; // counts local changes, to notice one during a request
   #timer = null;
   #loading = null;
+  #writing = null; // the last write, also when it is over
+  #held = false; // the server is renaming a target folder: what is changed here meanwhile is written afterwards
   #maxEntries = null;
 
   /** Adds one entry or a list of entries; already contained files are skipped. */
@@ -141,6 +151,7 @@ class BasketStore {
   // ---------------------------------------------------------------- plan API
   /** Loads the stored plan. Unsaved local changes are kept: then there is nothing to load. */
   load() {
+    if (this.#held) return Promise.resolve(); // comes afterwards
     this.#loading ??= this.#load().finally(() => (this.#loading = null));
     return this.#loading;
   }
@@ -182,7 +193,12 @@ class BasketStore {
 
   /** Writes local changes now. ``leaving``: the page is being closed. */
   async flush({ leaving = false } = {}) {
-    if (!this.#loaded || !this.#dirty || (this.#saving && !leaving)) return;
+    if (!this.#loaded || !this.#dirty || ((this.#saving || this.#held) && !leaving)) return;
+    this.#writing = this.#write(leaving);
+    await this.#writing;
+  }
+
+  async #write(leaving) {
     clearTimeout(this.#timer);
     const body = { entries: [...this.#items.values()].map(toServer) };
     this.#saving = true;
@@ -196,7 +212,7 @@ class BasketStore {
       this.#saving = false;
       if (err.status >= 400 && err.status < 500) {
         // refused: show again what is really stored
-        this.#dirty = false;
+        this.#dirty = this.#failed = false;
         showToast(this.#refusal(err), true);
         await this.#load(); // not load(): that may be waiting for this very write
         return;
@@ -205,6 +221,44 @@ class BasketStore {
       if (!this.#failed) showToast(t("mPlanSaveFailed", { message: err.message }), true);
       this.#failed = true;
       this.#schedule(RETRY_MS);
+    }
+  }
+
+  /**
+   * Renames a target folder. ``rename()`` has the server do it, which changes the stored plan as well, and
+   * returns the new path. Before that every change made here is written, and afterwards the plan is loaded:
+   * the targets stored by the server are never overwritten with the old ones.
+   */
+  async renameTarget(path, rename) {
+    const unsaved = () => new ApiError("The basket cannot be saved", 0, "basket_not_saved");
+    if (!this.#loaded) await this.load();
+    if (!this.#loaded) throw unsaved();
+    do {
+      await this.#loading;
+      await this.#writing;
+      await this.flush();
+    } while (!this.#failed && (this.#dirty || this.#saving || this.#loading));
+    if (this.#dirty) throw unsaved();
+    const moved = [];
+    let refused = false;
+    this.#held = true;
+    try {
+      const now = await rename();
+      for (const [key, entry] of this.#items) {
+        const target = entry.target && movedPath(entry.target, path, now);
+        if (target === entry.target) continue;
+        entry.target = target;
+        moved.push(key);
+      }
+      return now;
+    } catch (err) {
+      refused = err.status >= 400 && err.status < 500; // nothing happened
+      throw err;
+    } finally {
+      this.#held = false;
+      if (moved.length) this.#emit("load", moved);
+      if (this.#dirty) this.#schedule(SAVE_DELAY_MS);
+      else if (!refused) this.load();
     }
   }
 

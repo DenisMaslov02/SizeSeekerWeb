@@ -1,10 +1,11 @@
 // Media area ("Medien"): step 1 "Sammeln" - sources, folder tree, gallery,
 // details with stills, enlarged view and the collecting basket; step 2
-// "Verteilen" - a target folder for each collected file; step 3 "Übersicht" -
-// the plan at a glance. The plan is only shown and remembered, never executed.
+// "Verteilen" - a target folder for each collected file, where folders can be
+// created and renamed; step 3 "Übersicht" - the plan at a glance. The plan is
+// only shown and remembered, never executed.
 import { formatDuration, formatNumber, formatSize, formatTime, getLang, t } from "./i18n.js";
 import { POLL_IDLE_MS, SOURCES_EVERY, api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
-import { basket, basketKey } from "./basket.js";
+import { basket, basketKey, movedPath } from "./basket.js";
 
 const view = document.getElementById("view");
 
@@ -50,6 +51,7 @@ const state = {
     summaries: new Map(), // folder -> /api/media/browse/summary answer, or { error }
     dataAt: 0,
     dataError: null,
+    edit: null, // the name being typed: { kind: "new" | "rename", place: "tree" | "gallery", path, value, error }
   },
   overOpen: new Set(), // target folders whose file list is open in the overview
 };
@@ -59,6 +61,8 @@ let folderSeq = 0;
 let detailsSeq = 0;
 let targetSeq = 0;
 let retryCounter = 0;
+let naming = false; // a folder is being created or renamed
+const renames = []; // [old path, new path] of target folders, to notice one during a request
 
 // ------------------------------------------------------------------ helpers
 const running = (s) => Boolean(s) && ["pending", "running", "transferring", "rendering"].includes(s.state);
@@ -131,12 +135,16 @@ function bar() {
   return { node: el("span", { class: "bar level-neutral", "aria-hidden": "true" }, fill), fill };
 }
 
-/** Re-runs ``render`` and puts the focus back on the element with the same data-focus key. */
+/** Re-runs ``render`` and puts the focus (and the cursor) back on the element with the same data-focus key. */
 function keepFocus(container, render) {
   const active = document.activeElement;
   const key = active && container.contains(active) ? active.dataset.focus : null;
+  const cursor = key && active.selectionStart != null ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
   render();
-  if (key) [...container.querySelectorAll("[data-focus]")].find((node) => node.dataset.focus === key)?.focus({ preventScroll: true });
+  const node = key && [...container.querySelectorAll("[data-focus]")].find((other) => other.dataset.focus === key);
+  if (!node) return;
+  node.focus({ preventScroll: true });
+  if (cursor) node.setSelectionRange(...cursor);
 }
 
 const ERROR_TEXTS = {
@@ -1827,7 +1835,7 @@ async function confirmClearBasket() {
 }
 
 // ------------------------------------------------------------------ step 2: distribute
-// Target folders are only looked at and remembered. Nothing is copied, moved, created or renamed.
+// Target folders are looked at and remembered, and can be created and renamed. Nothing is copied, moved or deleted.
 function targetHref(path) {
   return path ? `#/media/distribute/${encodeURIComponent(path)}` : "#/media/distribute";
 }
@@ -1928,6 +1936,7 @@ async function openDistribute(target) {
   const s = state.dist;
   const before = s.view;
   s.view = target;
+  if (s.edit?.place === "gallery" && target !== before) s.edit = null;
   if (target && !before) s.small = true;
   if (!target) s.small = false;
   if (target && !samePath(target, s.data?.path ?? "")) s.data = null;
@@ -2223,15 +2232,25 @@ function revealTarget(path) {
 
 async function loadTargetFolders(paths, { again = false, reveal = false } = {}) {
   const s = state.dist;
-  await Promise.all(paths.filter((p) => again || !s.children.has(p)).map(async (p) => {
+  const list = async (p) => {
+    const before = renames.length;
+    let folders = null;
+    let error = null;
     try {
-      const data = await api("GET", `/api/media/browse?${query({ path: p, files: "false" })}`);
-      s.children.set(p, data.folders);
-      s.errors.delete(p);
+      folders = (await api("GET", `/api/media/browse?${query({ path: p, files: "false" })}`)).folders;
     } catch (err) {
-      s.errors.set(p, browseError(err));
+      error = browseError(err);
     }
-  }));
+    if (renames.length !== before) { // the answer may know the old names only
+      await list(renames.slice(before).reduce((path, [from, to]) => movedPath(path, from, to), p));
+    } else if (error) {
+      s.errors.set(p, error);
+    } else {
+      s.children.set(p, folders);
+      s.errors.delete(p);
+    }
+  };
+  await Promise.all(paths.filter((p) => again || !s.children.has(p)).map(list));
   if (!shell?.root.isConnected || shell.dist.root.hidden) return;
   renderTargets();
   if (reveal) scrollToTarget();
@@ -2295,10 +2314,18 @@ function renderTargets() {
       focusIn(d.tree, `look-${path}`); // the button is gone with the selection
     });
     d.here.push({ button: here, name });
-    const row = el("div", { class: `m-target-row${s.view && samePath(s.view, path) ? " active" : ""}` }, main, here, look);
-    dropZone(row, () => path);
+    const change = path === s.drive
+      ? editButton("new", "tree", path, icon("plus"))
+      : editButton("rename", "tree", path, icon("pencil"));
+    let row = nameForm("rename", "tree", path);
+    if (!row) {
+      row = el("div", { class: `m-target-row${s.view && samePath(s.view, path) ? " active" : ""}` }, main, here, change, look);
+      dropZone(row, () => path);
+    }
+    const added = isOpen ? nameForm("new", "tree", path) : null;
     let below = null;
-    if (isOpen && kids.length) below = el("ul", {}, kids.map((k) => node(k.name, k.path, "dir")));
+    if (added) below = el("ul", {}, el("li", {}, added), kids.map((k) => node(k.name, k.path, "dir")));
+    else if (isOpen && kids.length) below = el("ul", {}, kids.map((k) => node(k.name, k.path, "dir")));
     else if (isOpen && s.errors.has(path)) below = el("p", { class: "m-status-note" }, s.errors.get(path));
     else if (isOpen && !s.children.has(path)) below = el("p", { class: "m-status-note" }, t("loading"));
     else if (isOpen && path === s.drive) below = el("p", { class: "m-status-note" }, t("mDistNoSubfolders"));
@@ -2309,6 +2336,199 @@ function renderTargets() {
     fill(d.tree, s.drive ? node(drive?.label ? `${drive.label} (${s.drive.slice(0, 2)})` : s.drive, s.drive, "drive") : null);
   });
   syncPicked();
+}
+
+// -- creating and renaming folders: the name is typed in place, the server says what is wrong with it
+const FOLDER_URL = "/api/media/browse/folder";
+const FOLDER_ERRORS = {
+  name_empty: "mNameEmpty",
+  name_control_character: "mNameControl",
+  name_forbidden_character: "mNameForbidden",
+  name_leading_space: "mNameLeadingSpace",
+  name_trailing: "mNameTrailing",
+  name_reserved: "mNameReserved",
+  name_too_long: "mNameTooLong",
+  name_exists: "mNameExists",
+  path_too_long: "mFolderPathTooLong",
+  invalid_path: "mFolderPathInvalid",
+  not_local: "mDistNotLocal",
+  not_found: "mFolderGone",
+  drive_root: "mFolderDrive",
+  link_folder: "mFolderLink",
+  system_folder: "mFolderSystem",
+  app_folder: "mFolderApp",
+  folder_in_use: "mFolderInUse",
+  folder_locked: "mFolderLocked",
+  target_not_writable: "mFolderNotWritable",
+  insufficient_space: "mFolderDiskFull",
+  plan_not_saved: "mFolderPlanNotSaved",
+  basket_not_saved: "mFolderBasketNotSaved",
+};
+
+function folderError(err) {
+  return FOLDER_ERRORS[err.code] ? t(FOLDER_ERRORS[err.code]) : t("error", { message: err.message });
+}
+
+/** A button that opens the field for a name: ``path`` is the folder to rename, or the one that gets a new folder. */
+function editButton(kind, place, path, ...content) {
+  const label = t(kind === "new" ? "mFolderNewIn" : "mFolderRenameOf", { name: folderName(path) });
+  return el("button", {
+    class: `btn small${content.length > 1 ? "" : " icon-btn"}`, type: "button", title: label, "aria-label": label,
+    "data-focus": `${kind}-${place}-${path}`, onclick: () => startEdit(kind, place, path),
+  }, content);
+}
+
+function startEdit(kind, place, path) {
+  const s = state.dist;
+  const before = s.edit;
+  s.edit = { kind, place, path, value: kind === "new" ? "" : folderName(path), error: null };
+  if (kind === "new" && place === "tree" && !s.open.has(path)) toggleTarget(path);
+  if (before && before.place !== place) renderEdit(before.place);
+  renderEdit(place);
+  s.edit.input.focus();
+  s.edit.input.select();
+}
+
+function renderEdit(place) {
+  if (!shell?.root.isConnected || shell.dist.root.hidden) return;
+  if (place === "tree") renderTargets();
+  else renderTarget();
+}
+
+/** Back to where the field was opened from. */
+function cancelEdit(edit) {
+  if (state.dist.edit !== edit || edit.busy) return;
+  state.dist.edit = null;
+  renderEdit(edit.place);
+  focusIn(shell.dist.root, `${edit.kind}-${edit.place}-${edit.path}`);
+}
+
+/** The opened field, if it belongs here. It stays the same element however often the rest is drawn again. */
+function nameForm(kind, place, path) {
+  const { edit } = state.dist;
+  if (!edit || edit.kind !== kind || edit.place !== place || !samePath(edit.path, path)) return null;
+  if (edit.form && edit.lang === getLang()) return edit.form;
+  const create = kind === "new";
+  const label = create ? t("mFolderNewIn", { name: folderName(path) }) : t("mFolderRenameName", { name: folderName(path) });
+  const ok = t(create ? "mFolderCreate" : "mFolderRename");
+  const small = place === "tree";
+  const input = el("input", {
+    class: "input", type: "text", "aria-label": label, placeholder: create ? t("mFolderNewName") : label, autocomplete: "off", spellcheck: "false",
+    "aria-describedby": "m-name-error", "data-focus": "folder-name",
+  });
+  input.value = edit.value;
+  const error = el("p", { class: "m-name-error", id: "m-name-error", role: "alert" });
+  const form = el(
+    "form",
+    { class: "m-name-form", novalidate: true },
+    el("div", { class: "m-name-row" },
+      icon("dir", "icon kind-dir"),
+      input,
+      el("button", { class: `btn small primary${small ? " icon-btn" : ""}`, type: "submit", title: ok, "aria-label": ok, "data-focus": "folder-ok" }, small ? icon("check") : ok),
+      el("button", {
+        class: `btn small${small ? " icon-btn" : ""}`, type: "button", title: t("cancel"), "aria-label": t("cancel"), "data-focus": "folder-cancel", onclick: () => cancelEdit(edit),
+      }, small ? icon("close") : t("cancel"))),
+    error,
+  );
+  edit.showError = (err) => {
+    edit.error = err;
+    error.textContent = err ? folderError(err) : "";
+    if (err) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+  };
+  edit.showError(edit.error);
+  input.addEventListener("input", () => {
+    edit.value = input.value;
+    if (edit.error) edit.showError(null);
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitEdit(edit);
+  });
+  form.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    cancelEdit(edit);
+  });
+  Object.assign(edit, { form, input, lang: getLang() });
+  return form;
+}
+
+async function submitEdit(edit) {
+  if (naming) return;
+  if (edit.kind === "rename" && edit.value === folderName(edit.path)) {
+    cancelEdit(edit);
+    return;
+  }
+  naming = edit.busy = edit.input.readOnly = true;
+  try {
+    await (edit.kind === "new" ? createFolder(edit) : renameFolder(edit));
+  } catch (err) {
+    edit.showError(err);
+    if (state.dist.edit === edit && edit.form.isConnected && !shell.dist.root.hidden) edit.input.focus();
+    else showToast(folderError(err), true); // the user went on already
+  } finally {
+    naming = edit.busy = edit.input.readOnly = false;
+  }
+}
+
+async function createFolder(edit) {
+  const s = state.dist;
+  const { path } = await api("POST", FOLDER_URL, { parent: edit.path, name: edit.value });
+  showToast(t("mFolderCreated", { path }));
+  const wanted = s.edit === edit && shell?.root.isConnected && !shell.dist.root.hidden; // or the user went on already
+  if (wanted) s.edit = null;
+  loadTargetFolders([edit.path], { again: true });
+  if (wanted) location.hash = targetHref(path);
+}
+
+async function renameFolder(edit) {
+  const s = state.dist;
+  const old = edit.path;
+  const parent = pathChain(old).at(-2);
+  let moved = 0;
+  let unsaved = false;
+  const now = await basket.renameTarget(old, async () => {
+    let path;
+    try {
+      ({ path, moved } = await api("PATCH", FOLDER_URL, { path: old, name: edit.value }));
+    } catch (err) {
+      if (err.code !== "renamed_not_saved") throw err;
+      unsaved = true;
+      path = (parent.endsWith("\\") ? parent : `${parent}\\`) + edit.value;
+    }
+    folderRenamed(old, path);
+    if (s.edit === edit) s.edit = null;
+    return path;
+  });
+  const name = folderName(now);
+  if (unsaved) showToast(t("mFolderRenamedNotSaved", { name }), true);
+  else showToast(t(moved === 1 ? "mFolderRenamedOne" : moved ? "mFolderRenamedMany" : "mFolderRenamed", { name, count: formatNumber(moved) }));
+  if (!shell?.root.isConnected || shell.dist.root.hidden) return;
+  if (s.view) history.replaceState(null, "", targetHref(s.view));
+  const lost = edit.form.contains(document.activeElement) || document.activeElement === document.body;
+  renderDistribute();
+  if (lost) focusIn(shell.dist.root, `rename-${edit.place}-${now}`);
+  loadTargetFolders([parent], { again: true });
+  if (s.view) loadTarget(s.view); // its previews are handed out for paths
+}
+
+/** Everything remembered about the folder and those below it gets the new path. */
+function folderRenamed(old, now) {
+  const s = state.dist;
+  const path = (p) => p && movedPath(p, old, now);
+  const folders = (list) => list.map((f) => ({ ...f, path: path(f.path), name: samePath(f.path, old) ? folderName(now) : f.name }));
+  const keys = (map, value = (v) => v) => new Map([...map].map(([key, v]) => [path(key), value(v)]));
+  renames.push([old, now]);
+  s.open = new Set([...s.open].map(path));
+  s.children = keys(s.children, folders);
+  s.errors = keys(s.errors);
+  s.summaries = keys(s.summaries);
+  s.view = path(s.view);
+  if (s.data) s.data = { ...s.data, path: path(s.data.path), parent: path(s.data.parent), name: folderName(path(s.data.path)), folders: folders(s.data.folders) };
+  if (s.edit) s.edit.path = path(s.edit.path);
+  state.overOpen = new Set([...state.overOpen].map(path));
 }
 
 // -- the content of one target folder
@@ -2407,10 +2627,13 @@ function renderTarget() {
     el("div", { class: "m-target-title" }, el("h2", { id: "m-target-title", tabindex: "-1" }, path), el("p", { class: "meta" })),
     el("div", { class: "actions" },
       parent ? upLink(targetHref(parent), folderName(parent)) : null,
+      s.data ? editButton("new", "gallery", path, icon("plus"), t("mFolderNew")) : null,
+      s.data && parent ? editButton("rename", "gallery", path, icon("pencil"), t("mFolderRename")) : null,
       el("a", { class: "btn small", href: targetHref(null), "data-focus": "target-close" }, icon("close"), t("mDistClose"))),
   );
+  const form = () => nameForm("new", "gallery", path) ?? nameForm("rename", "gallery", path); // moved, so only inside keepFocus
   if (!s.data) {
-    d.gallery.replaceChildren(head, el("p", { class: s.dataError ? "warning" : "loading" }, s.dataError ?? t("loading")));
+    keepFocus(d.gallery, () => fill(d.gallery, head, form(), el("p", { class: s.dataError ? "warning" : "loading" }, s.dataError ?? t("loading"))));
     return;
   }
   const data = s.data;
@@ -2458,6 +2681,7 @@ function renderTarget() {
   keepFocus(d.gallery, () => fill(
     d.gallery,
     head,
+    form(),
     here,
     data.truncated ? el("p", { class: "warning m-note" }, t("mDistTruncated", { count: formatNumber(data.files.length) })) : null,
     tiles.length ? el("ul", { class: "m-grid" }, tiles) : el("p", { class: "m-basket-empty" }, t("mDistFolderEmpty")),

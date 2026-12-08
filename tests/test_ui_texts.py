@@ -1,10 +1,13 @@
 """Error codes the UI shows must have a text in both languages (there is no JavaScript runner here)."""
 
+import inspect
 import re
 
 import pytest
 
+from sizeseekerweb import media_transfer
 from sizeseekerweb.app import STATIC_DIR
+from sizeseekerweb.media_plan import PlanStore
 from sizeseekerweb.media_preview import DEVICE_FAILED, INDEX_OUTDATED, SOURCE_GONE
 
 MEDIA_JS = (STATIC_DIR / "media.js").read_text(encoding="utf-8")
@@ -71,6 +74,28 @@ def test_texts_of_folder_tiles():
         assert texts(key)
     assert texts("mParentFolder")[0] == "Übergeordneter Ordner"
     assert texts("mAtLeast")[0].startswith("mindestens ")
+
+
+def test_every_reason_why_a_folder_is_not_created_or_renamed_has_a_text():
+    block = re.search(r"const FOLDER_ERRORS = \{(.*?)\};", MEDIA_JS, re.DOTALL).group(1)
+    known = dict(re.findall(r'(\w+): "(\w+)"', block))
+    python = "".join(inspect.getsource(part) for part in (
+        media_transfer.check_folder_name, media_transfer._check_folder, media_transfer._child, media_transfer._folder_error,
+        media_transfer.TransferManager.create_folder, media_transfer.TransferManager.rename_folder, PlanStore.follow_rename))
+    codes = set(re.findall(r'(?:refuse|TransferError|PlanError|: )\("(\w+)"', python)) - {"folder_error"}  # says it itself
+    codes |= {"invalid_path", "not_local"}  # of system.check_path
+    assert {"name_empty", "name_exists", "folder_in_use", "folder_locked", "plan_not_saved", "drive_root"} <= codes
+    assert codes - {"renamed_not_saved"} == known.keys() - {"basket_not_saved"}
+    assert 'err.code !== "renamed_not_saved"' in MEDIA_JS and texts("mFolderRenamedNotSaved")
+    assert len(set(known.values())) == len(known) and all(texts(key) for key in known.values())
+
+
+def test_texts_for_creating_and_renaming_folders():
+    for key in set(re.findall(r'"(mFolder\w+)"', MEDIA_JS)):
+        assert texts(key)
+    assert texts("mFolderNew") == ["Neuer Ordner", "New folder"] and texts("mFolderRename") == ["Umbenennen", "Rename"]
+    # the stored plan is changed by the server: only between writing and loading the one of the browser
+    assert MEDIA_JS.count('api("PATCH"') == 1 and "await basket.renameTarget(old, async () => {" in MEDIA_JS
 
 
 def test_network_folders_are_shown_as_not_allowed():

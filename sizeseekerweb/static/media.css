@@ -253,7 +253,7 @@ a.m-name-btn { font-weight: 600; text-decoration: none; }
 .m-dist-gallery { flex: 999 1 420px; padding: 16px; }
 .m-dist-targets { flex: 1 1 400px; }
 .m-dist.viewing .m-dist-basket { flex: 0 0 340px; }
-.m-dist.viewing .m-dist-targets { flex: 0 0 395px; }
+.m-dist.viewing .m-dist-targets { flex: 0 0 431px; }
 .m-dist h1 { margin: 0; font-size: 18px; }
 .m-dist-hint { margin: 10px 0; font-size: 13px; color: var(--muted); }
 .m-col .m-dist-sub { margin: 14px 0 6px; font-size: 13px; color: var(--muted); }
@@ -309,6 +309,17 @@ button.m-target-name:hover { background: var(--surface-2); }
 .m-here { flex: none; white-space: nowrap; }
 .m-target-row [aria-current] { border-color: var(--accent); color: var(--accent); }
 .m-dist-foot { margin-top: 14px; justify-content: space-between; }
+
+/* a name being typed, in place of the row in the tree or above the content of the opened folder */
+.m-name-form { margin: 2px 0; }
+.m-name-row { display: flex; align-items: center; gap: 6px; padding: 2px; }
+.m-name-row .input { flex: 1 1 120px; min-width: 100px; min-height: 30px; padding: 3px 8px; }
+.m-name-row .input[aria-invalid] { border-color: var(--high); }
+.m-name-row .btn { flex: none; }
+.m-name-error { margin: 2px 4px 6px 30px; color: var(--high); font-size: 13px; overflow-wrap: anywhere; }
+.m-name-error:empty { margin: 0; }
+.m-targets .m-name-row { padding-left: 27px; } /* no arrow in front: the folder stays where it was */
+.m-dist-gallery .m-name-form { margin: 10px 0 0; padding: 8px; border: 1px solid var(--border); border-radius: 8px; }
 
 .m-target-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .m-target-title { flex: 1 1 260px; min-width: 0; }
