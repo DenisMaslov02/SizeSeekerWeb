@@ -8,11 +8,13 @@ of ``PUT /api/media/plan`` are only remembered, the one of
 ``path`` through the index as well: a file that is not indexed is a 404, a path
 that is not plainly relative a 400. Files in target folders are not indexed;
 their tiles are served for tokens issued by ``browse``, never for a path.
+``POST /api/media/runs`` copies what the stored plan says, see :mod:`media_transfer`.
 """
 
 from __future__ import annotations
 
 import logging
+from typing import Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Query, Request, Response
@@ -44,6 +46,7 @@ from .media_preview import (
     PreviewsBusyError,
     WrongKindError,
 )
+from .media_transfer import TransferError, TransferManager
 
 log = logging.getLogger(__name__)
 
@@ -64,12 +67,17 @@ class FileBody(BaseModel):
     path: str
 
 
+class RunBody(BaseModel):
+    mode: Literal["copy", "move"]
+
+
 def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     """``error(status, code, message)`` and ``checked_dir(path)`` come from app.py."""
     router = APIRouter(prefix="/api/media")
     previews = media.previews or PreviewManager(media)
     plan = PlanStore(media)
     browser = TargetBrowser(previews)
+    transfers = TransferManager(media, plan)
 
     def call(fn):
         """Runs a preview call and maps its errors to the API error format."""
@@ -269,5 +277,41 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     @router.get("/browse/thumb")
     def browse_thumb(request: Request, token: str = Query(..., max_length=64)):
         return jpeg(request, *call(lambda: browser.thumb(token)))
+
+    # ------------------------------------------------------------ copying and checking
+    @router.get("/runs/check")
+    def check_run():
+        """What starting a run would do right now. Changes nothing."""
+        return transfers.check()
+
+    @router.post("/runs", status_code=202)
+    def start_run(body: RunBody):
+        try:
+            transfers.start(body.mode)
+        except TransferError as exc:
+            refused = error(exc.status, exc.code, exc.message)
+            refused.detail.update(exc.info)  # e.g. the drives without enough space
+            raise refused from None
+        return transfers.status()
+
+    @router.get("/runs/current")
+    def current_run():
+        return transfers.status()
+
+    @router.get("/runs/current/files")
+    def current_run_files(since: int = Query(0, ge=0), limit: int = Query(1000, ge=1, le=10_000)):
+        """The files that changed after the revision ``since``; ``more``: ask again with the returned one."""
+        return transfers.changes(since, limit)
+
+    @router.delete("/runs/current")
+    def cancel_run(now: bool = False):
+        return {"cancelled": transfers.cancel(now)}
+
+    @router.get("/runs/{run_id}/log")
+    def run_log(run_id: str):
+        text = transfers.log_text(run_id)
+        if text is None:
+            raise error(404, "not_found", "Unknown run")
+        return Response(text, media_type="text/plain; charset=utf-8")
 
     return router

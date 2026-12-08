@@ -1253,3 +1253,177 @@ def test_progress_counts_every_reading(s):
     done = [d for d, _phase, _bytes in seen]
     assert done == sorted(done) and (9000, "copying", 9000) in seen and (18000, "verifying", 9000) in seen
     assert (19024, "second_read", 1024) in seen
+
+
+# ---------------------------------------------------------------- API
+@pytest.fixture
+def api(s, manager, index, settings, scan_roots):
+    client = TestClient(create_app(PORT, manager, index, settings, scan_roots, s.media), base_url=BASE_URL)
+    s.transfers = s.media.transfers
+    client.world = s
+    yield client
+    stop_previews(s.media)
+
+
+def post(client, mode="copy"):
+    return client.post("/api/media/runs", json={"mode": mode}, headers=WRITE_HEADERS)
+
+
+def refusal(response) -> tuple:
+    return response.status_code, response.json()["detail"]["code"]
+
+
+def test_runs_need_the_custom_header(api):
+    s = api.world
+    s.plan((s.index_phone(), RED))
+    r = api.post("/api/media/runs", json={"mode": "copy"})
+    assert refusal(r) == (403, "forbidden_origin")
+    assert api.get("/api/media/runs/current").json() == {"run": None} and not s.transfers.folder.exists()
+    gate = threading.Event()
+    s.phone.on_block = lambda name, count, position: gate.wait(10)
+    assert post(api).status_code == 202
+    assert refusal(api.delete("/api/media/runs/current?now=true")) == (403, "forbidden_origin")
+    gate.set()
+    s.transfers.wait()
+    assert s.transfers.run.state == "done"
+
+
+def test_a_run_over_the_api(api):
+    s = api.world
+    phone = s.index_phone()
+    assert refusal(post(api)) == (409, "nothing_planned")
+    s.plan((phone, RED, None))
+    assert refusal(post(api)) == (409, "nothing_planned")
+    check = api.get("/api/media/runs/check").json()
+    assert (check["ready"], check["error"]["code"], check["without_target"]) == (False, "nothing_planned", 1)
+    s.plan((phone, RED), (phone, GREEN), (phone, BLUE, None), (phone, f"{CAMERA}/no.jpg"))
+    check = api.get("/api/media/runs/check").json()
+    assert check["ready"] and check["error"] is None
+    assert (check["files"], check["bytes"], check["skipped"], check["without_target"]) == (2, 8000, {"not_indexed": 1}, 1)
+    [drive] = check["drives"]
+    assert (drive["files"], drive["needed"], drive["enough"]) == (2, 8000, True) and drive["free"] > 8000
+    assert str(s.target).lower().startswith(drive["drive"].lower())
+    assert s.names() == {} and not s.transfers.folder.exists()
+    for body in ({}, {"mode": "delete"}, {"mode": None}):
+        assert api.post("/api/media/runs", json=body, headers=WRITE_HEADERS).status_code == 422
+
+    gate, reading = threading.Event(), threading.Event()
+    s.phone.on_block = lambda name, count, position: (reading.set(), gate.wait(10))
+    r = post(api, "move")
+    assert r.status_code == 202 and (r.json()["run"]["mode"], r.json()["run"]["files"]) == ("move", 3)
+    run_id = r.json()["run"]["id"]
+    assert reading.wait(10)
+    assert refusal(post(api)) == (409, "run_running")
+    assert api.get("/api/media/runs/check").json()["error"]["code"] == "run_running"
+    status = api.get("/api/media/runs/current").json()["run"]
+    assert status["state"] == "running" and status["cancelling"] is None
+    assert (status["current"]["path"], status["current"]["phase"]) == (RED, "copying")
+    assert api.get(f"/api/media/runs/{run_id}/log").status_code == 200  # readable while it is written
+    assert api.delete("/api/media/runs/current", headers=WRITE_HEADERS).json() == {"cancelled": True}
+    assert api.get("/api/media/runs/current").json()["run"]["cancelling"] == "after_file"
+    gate.set()
+    s.transfers.wait()
+    assert api.delete("/api/media/runs/current", headers=WRITE_HEADERS).json() == {"cancelled": False}
+    status = api.get("/api/media/runs/current").json()["run"]
+    assert (status["state"], status["files_done"], status["deletable"]["files"]) == ("cancelled", 3, 1)
+    assert {k: v for k, v in status["counts"].items() if v} == {"copied": 1, "not_processed": 1, "skipped": 1}
+
+    files = api.get("/api/media/runs/current/files").json()
+    assert files["run"] == run_id and not files["more"] and files["revision"] == status["revision"]
+    by_path = {f["path"]: f for f in files["files"]}
+    assert by_path[RED]["deletable"] and by_path[RED]["h3"] == sha(content("red"))
+    assert "object_id" not in by_path[RED]
+
+
+def test_the_list_of_files_can_be_followed(api):
+    s = api.world
+    phone = s.index_phone()
+    s.plan((phone, RED), (phone, GREEN), (phone, BLUE))
+
+    def get(**params):
+        return api.get("/api/media/runs/current/files", params=params).json()
+
+    assert get() == {"run": None, "revision": 0, "more": False, "files": []}
+    gate, reading = threading.Event(), threading.Event()
+    s.phone.on_block = lambda name, count, position: name == "green.jpg" and (reading.set(), gate.wait(10))
+    post(api)
+    assert reading.wait(10)
+    known, since, pages = {}, 0, 0
+    while True:
+        page = get(since=since, limit=2)
+        known.update((f["nr"], f["status"]) for f in page["files"])
+        since, pages = page["revision"], pages + 1
+        if not page["more"]:
+            break
+    assert known == {1: "copied", 2: "running", 3: "waiting"} and pages == 2
+    assert get(since=since)["files"] == []
+    gate.set()
+    s.transfers.wait()
+    assert {f["nr"]: f["status"] for f in get(since=since)["files"]} == {2: "copied", 3: "copied"}
+    assert api.get("/api/media/runs/current/files?limit=0").status_code == 422
+
+
+def test_the_status_stays_small_and_fast(s):
+    s.phone.files = {f"{CAMERA}/p{i:05}.jpg": b"x" for i in range(10_000)}
+    s.phone.mtimes = dict.fromkeys(s.phone.files, MTIME)
+    s.phone.update()
+    phone = s.index_phone()
+    s.plan(*((phone, path) for path in s.phone.files))
+    s.phone.unplugged = True
+    run = s.run()
+    assert run.status()["counts"]["skipped"] == 9_999
+    assert len(json.dumps(run.status())) < 2000
+    started = time.perf_counter()
+    for _ in range(10):
+        run.status()
+        run.changes(run.revision, 1000)
+    assert time.perf_counter() - started < 1
+
+
+def test_a_missing_target_folder_is_not_created(api):
+    s = api.world
+    s.plan((s.index_phone(), RED))
+    s.target.rmdir()
+    r = post(api)
+    assert refusal(r) == (404, "target_not_found") and r.json()["detail"]["target"] == str(s.target)
+    assert api.get("/api/media/runs/check").json()["error"]["code"] == "target_not_found"
+    assert not s.target.exists() and s.transfers.run is None
+
+
+def test_not_enough_space(api, monkeypatch):
+    s = api.world
+    phone = s.index_phone()
+    second = s.target / "second"
+    second.mkdir()
+    s.plan((phone, RED), (phone, GREEN, second), (phone, BLUE, second))
+    monkeypatch.setattr(media_transfer.shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(1, 1, 16_999))
+    r = post(api, "move")
+    assert refusal(r) == (507, "insufficient_space")
+    [drive] = r.json()["detail"]["drives"]  # both folders together
+    assert (drive["needed"], drive["free"], drive["enough"], drive["files"]) == (17_000, 16_999, False, 3)
+    assert drive["drive"] in r.json()["detail"]["message"] and "17000" in r.json()["detail"]["message"]
+    check = api.get("/api/media/runs/check").json()
+    assert not check["ready"] and check["error"]["drives"] == check["drives"] == [drive]
+    assert s.transfers.run is None and not s.transfers.folder.exists()
+    put(second / "green.jpg", b"g" * 3000)  # might be the copy already
+    assert api.get("/api/media/runs/check").json()["drives"][0]["needed"] == 14_000
+    assert post(api).status_code == 202
+
+
+def test_the_log_over_the_api_also_after_a_restart(api, manager, index, settings, scan_roots):
+    s = api.world
+    s.plan((s.index_phone(), RED))
+    run_id = post(api).json()["run"]["id"]
+    s.transfers.wait()
+    media = MediaIndexManager(s.tmp / "data", s.media.provider)
+    PreviewManager(media, tools=Tools(), auto=False)
+    restarted = TestClient(create_app(PORT, manager, index, settings, scan_roots, media), base_url=BASE_URL)
+    assert restarted.get("/api/media/runs/current").json() == {"run": None}
+    r = restarted.get(f"/api/media/runs/{run_id}/log")
+    assert r.status_code == 200 and r.headers["content-type"] == "text/plain; charset=utf-8"
+    assert [json.loads(line)["event"] for line in r.text.splitlines()] == ["run", "part", "file", "end"]
+    put(s.transfers.folder.parent / "secret.jsonl", b"secret")
+    for bad in ("0" * 32, run_id.upper(), run_id + "%0A", run_id[:-1], "current", "..%2Fsecret", "..%5Csecret",
+                f"{run_id}.jsonl", "C:%5Cx"):
+        r = restarted.get(f"/api/media/runs/{bad}/log")
+        assert r.status_code == 404 and "secret" not in r.text, bad
