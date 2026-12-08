@@ -1,0 +1,1288 @@
+"""Copies the files of the plan into their target folders and checks every copy.
+
+The only module that writes, renames or removes anything on the user's drives:
+
+* a copy is written to ``.ssw-<run id>-<nr>.part`` in its target folder, which has to
+  exist, and then renamed. Nothing that exists is ever replaced: if the name is taken by
+  another content, the copy becomes ``Name (1).ext``, ``Name (2).ext`` ...;
+* removed are only these part files and an own copy that turned out to be wrong.
+
+Originals are only read. Every file ends with a status and, if something was in the way,
+a reason (both are codes for the UI):
+
+``copied``         written, then read back from the disk itself: H2 = H1
+``already_saved``  the target folder had a file with this name (or ``Name (n)``) and content
+``skipped``        not tried, ``failed`` tried without success, ``not_processed`` the run ended first
+
+H1 is the SHA-256 of the original while it is copied, H2 the one of the copy. Files that are
+to be moved from a phone are read there a second time (H3). Only a run in the mode "move"
+finds out which originals could be deleted (``deletable``), and any doubt means no. A run
+lives in memory: after a restart of the app only its log is left.
+
+The log, ``<data dir>/media/runs/<run id>.jsonl``, is only ever appended to. Every line is on
+the disk before the run goes on, and without the log it does not go on.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import itertools
+import json
+import logging
+import mmap
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import stat
+import sys
+import threading
+import time
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from . import __version__, wpd
+from .media_index import MediaIndexManager, NotIndexedError, UnknownSourceError
+from .media_plan import PlanError, PlanStore, check_local_drive, check_target_format
+from .media_preview import PhoneSession
+from .media_sources import NotOnPhoneError, PhoneFiles, volume_serial
+from .system import PathError, check_path, one_line
+
+log = logging.getLogger(__name__)
+
+CHUNK = 4 * 1024 * 1024        # multiple of every sector size, see read_unbuffered
+LOCK_PAUSES = (0.05, 0.1, 0.25, 0.6)  # seconds between five tries with a new file a virus scanner looks at
+OPEN_PAUSE = 1.0               # seconds until opening a phone is tried a second time
+DEVICE_ERRORS = 10             # files in a row a connected phone fails to deliver: the rest is not tried
+MAX_NAME = 255                 # longest file name of all usual file systems
+FAT_LIMIT = 2**32 - 1          # largest file on FAT32, which then says "disk full"
+MODES = ("copy", "move")
+RUN_ID = re.compile(r"[0-9a-f]{32}")
+LOG_SUFFIX = ".jsonl"
+
+STATUSES = ("waiting", "running", "copied", "already_saved", "skipped", "failed", "not_processed")
+SAVED = ("copied", "already_saved")
+
+
+class TransferError(RuntimeError):
+    """A run cannot be started; ``code`` is for the API, ``info`` goes into the answer as well."""
+
+    def __init__(self, code: str, message: str, status: int = 409, **info) -> None:
+        super().__init__(message)
+        self.code, self.message, self.status, self.info = code, message, status, info
+
+
+class LogError(Exception):
+    """The log cannot be written: nothing may be copied any more."""
+
+
+class Problem(Exception):
+    """Why a file is not copied. ``detail``: the technical side of it, if there is one."""
+
+    def __init__(self, reason: str, detail="", status: str = "failed") -> None:
+        super().__init__(reason)
+        self.reason, self.status = reason, status
+        self.detail = one_line(detail) or (type(detail).__name__ if isinstance(detail, Exception) else "")
+
+
+class SourceGone(Exception):
+    """The source is not connected any more."""
+
+
+class _Cancelled(Exception):
+    """The user does not want to wait for the end of the file."""
+
+
+# ---------------------------------------------------------------- names
+_FORBIDDEN = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+_RESERVED = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[0-9¹²³]) *(\..*)?",
+                       re.IGNORECASE | re.DOTALL)
+
+
+def valid_name(name: str) -> bool:
+    """May a file be called that on Windows? ``a:b.jpg`` would be a stream hidden in the file
+    ``a``, ``CON.jpg`` a device, and a dot or space at the end would silently be dropped."""
+    return bool(name) and not (_FORBIDDEN.search(name) or name.endswith((".", " ")) or _RESERVED.fullmatch(name))
+
+
+def numbered(name: str, number: int) -> str:
+    """``photo.jpg`` -> ``photo (1).jpg``; only the last dot separates the extension."""
+    if not number:
+        return name
+    stem, extension = os.path.splitext(name)
+    return f"{stem} ({number}){extension}"
+
+
+# ---------------------------------------------------------------- access to files
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    GENERIC_READ = 0x80000000
+    FILE_APPEND_DATA = 0x4
+    FILE_SHARE_READ = 0x1
+    CREATE_NEW, OPEN_EXISTING = 1, 3
+    FILE_ATTRIBUTE_NORMAL = 0x80
+    FILE_FLAG_NO_BUFFERING = 0x20000000
+    FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                      wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                                   ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    def _open_handle(path: str, access: int, disposition: int, flags: int) -> int:
+        """Shared with other readers only."""
+        handle = _kernel32.CreateFileW(path, access, FILE_SHARE_READ, None, disposition, flags, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return handle
+
+    def read_unbuffered(path: str):
+        """Blocks of a file straight from the disk, past the file cache of Windows, which would
+        only show what was meant to be written.
+
+        Position, length and buffer must be multiples of the sector size: the buffer is from
+        mmap (starts at a memory page) and every read asks for a whole CHUNK. Only the last one
+        returns less. A block is valid until the next one is asked for.
+        """
+        handle = _patiently(lambda: _open_handle(path, GENERIC_READ, OPEN_EXISTING,
+                                                 FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN))
+        try:
+            buffer = mmap.mmap(-1, CHUNK)
+            address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
+            view = memoryview(buffer)
+            got = wintypes.DWORD(CHUNK)
+            while got.value == CHUNK:
+                if not _kernel32.ReadFile(handle, address, CHUNK, ctypes.byref(got), None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if got.value:
+                    yield view[:got.value]
+        finally:
+            _kernel32.CloseHandle(handle)
+
+    def _open_log(path: str, new: bool) -> int:
+        """A file descriptor that can only append, and the only one that can write at all: as long
+        as it is open, no other instance of the app takes the run for one that broke off."""
+        handle = _open_handle(path, GENERIC_READ | FILE_APPEND_DATA, CREATE_NEW if new else OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL)
+        return msvcrt.open_osfhandle(handle, os.O_APPEND)
+
+    def _rename_new(old: str, new: str) -> None:
+        os.rename(old, new)  # own part file -> its final name next to it; never replaces on Windows
+else:
+    def read_unbuffered(path: str):
+        with open(path, "rb", buffering=0) as file:
+            while block := file.read(CHUNK):
+                yield block
+
+    def _open_log(path: str, new: bool) -> int:
+        import fcntl
+
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | (os.O_CREAT | os.O_EXCL if new else 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+
+    def _rename_new(old: str, new: str) -> None:
+        os.link(old, new)  # a rename would replace ``new`` here
+        os.unlink(old)     # own part file
+
+
+def _patiently(action):
+    """``action()``, tried again while another program has the (just written) file open."""
+    for pause in LOCK_PAUSES:
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(pause)
+    return action()
+
+
+def _state(st: os.stat_result) -> tuple:
+    """Changes when a path leads to another file or the file was written to."""
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _remove_own(path: str, state: tuple | None = None) -> bool:
+    """Removes a file this module made; False if it is (or may be) still there.
+
+    ``state``: only if it is still exactly that file.
+    """
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or (state is not None and _state(st) != state):
+            return False
+        _patiently(lambda: os.remove(path))  # own part file or own wrong copy in a target folder
+        return True
+    except FileNotFoundError:
+        return os.path.isdir(os.path.dirname(path))  # else its drive is gone, and the file with it
+    except OSError:
+        log.warning("could not remove %s", one_line(path), exc_info=True)
+        return False
+
+
+def _target_problem(exc: OSError, path: str, size: int = 0, other: str = "write_error") -> Problem:
+    """What an error of the file ``path`` in a target folder means."""
+    folder, name = os.path.split(path)
+    code = getattr(exc, "winerror", None)
+    if not os.path.isdir(folder):
+        reason = "target_missing"
+    elif exc.errno == errno.ENOSPC or code in (39, 112):  # ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+        reason = "file_too_large" if size > FAT_LIMIT and _free(folder) > size else "insufficient_space"
+    elif exc.errno == errno.EFBIG or code == 223:  # ERROR_FILE_TOO_LARGE
+        reason = "file_too_large"
+    elif len(name) > MAX_NAME or exc.errno == errno.ENAMETOOLONG or code == 206 or (
+            len(path) >= 260 and isinstance(exc, FileNotFoundError)):  # long paths are switched off
+        reason = "path_too_long"
+    elif other == "write_error" and (isinstance(exc, PermissionError) or exc.errno == errno.EROFS or code == 19):
+        reason = "target_not_writable"
+    else:
+        reason = other
+    return Problem(reason, exc)
+
+
+def _free(folder: str) -> int:
+    try:
+        return shutil.disk_usage(folder).free
+    except OSError:
+        return 0
+
+
+# ---------------------------------------------------------------- log
+class RunLog:
+    """``<run id>.jsonl``: one JSON object per line, only appended to. Nobody else can write to it
+    while it is open (OSError)."""
+
+    def __init__(self, path: Path, new: bool) -> None:
+        self.path = path
+        if new:
+            path.parent.mkdir(parents=True, exist_ok=True)  # <data dir>/media/runs only
+        self._fd: int | None = _open_log(str(path), new)
+        self._start = b"" if new or path.read_bytes().endswith(b"\n") else b"\n"  # the last line broke off
+
+    def add(self, *events: dict) -> None:
+        """Returns when the lines are on the disk. LogError if not; the log stays closed then."""
+        now = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        # backslashreplace: lone surrogates of file names become JSON escapes
+        data = self._start + b"".join(
+            json.dumps({"time": now, **event}, ensure_ascii=False).encode("utf-8", "backslashreplace") + b"\n"
+            for event in events)
+        if self._fd is None:
+            raise LogError("the log is closed")
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(self._fd, view):]
+            os.fsync(self._fd)
+            self._start = b""
+        except OSError as exc:
+            log.error("could not write %s", self.path, exc_info=True)
+            self.close()
+            raise LogError(str(exc)) from exc
+
+    def close(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                log.warning("could not close %s", self.path, exc_info=True)
+
+
+def read_log(path: Path) -> list[dict]:
+    """The lines that can be read: the last one may have broken off."""
+    events = []
+    for line in path.read_bytes().split(b"\n"):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _log_closed(path: Path) -> bool:
+    """The last line says that there is nothing left to clean up (saves reading long logs)."""
+    with open(path, "rb") as file:
+        file.seek(0, os.SEEK_END)
+        file.seek(max(0, file.tell() - 4096))
+        last = file.read().rstrip(b"\n").rpartition(b"\n")[2]
+    try:
+        event = json.loads(last)
+    except ValueError:
+        return False
+    return isinstance(event, dict) and event.get("event") in ("end", "closed") and not event.get("parts_left")
+
+
+# ---------------------------------------------------------------- one file
+@dataclass
+class TransferFile:
+    """A file of the run. The object id a phone had for it when it was indexed is left out on
+    purpose: it may belong to another file by now."""
+    nr: int
+    source: str                         # source id
+    source_name: str
+    source_type: str                    # "local" | "mtp"
+    path: str                           # in the index, relative to the source
+    name: str
+    target: str                         # folder
+    size: int
+    modified: float | None = None       # of the original, as indexed
+    reads: int = 2                      # how often the whole file is read: the progress counts all of them
+    status: str = "waiting"
+    reason: str | None = None
+    detail: str = ""
+    deletable: bool = False
+    h1: str | None = None
+    h2: str | None = None
+    h3: str | None = None
+    doubt: str | None = None            # why the original must stay although it is saved
+    # the original when it was read last, the copy when it was checked
+    source_path: str | None = None      # local originals only
+    source_modified: float | None = None
+    source_mtime_ns: int | None = None  # local originals only
+    copy: str | None = None
+    copy_state: tuple | None = None     # _state(): device, file id, size, date
+    leftover: str | None = None         # an own file that could not be removed
+    finished_at: float | None = None
+    revision: int = 0
+
+    @property
+    def weight(self) -> int:
+        return self.size * self.reads
+
+    def describe(self) -> dict:
+        """For the log and the API."""
+        return {"nr": self.nr, "status": self.status, "reason": self.reason, "detail": self.detail,
+                "source": self.source, "source_name": self.source_name, "source_type": self.source_type,
+                "path": self.path, "name": self.name, "size": self.size, "modified": self.source_modified,
+                "target": self.target, "copy": self.copy, "leftover": self.leftover,
+                "h1": self.h1, "h2": self.h2, "h3": self.h3, "deletable": self.deletable,
+                "finished_at": self.finished_at}
+
+
+class _Digest:
+    """Takes the blocks of an original. ``start()`` is called before every attempt to read it."""
+
+    def start(self) -> None:
+        self.hash = hashlib.sha256()
+
+    def write(self, block) -> None:
+        self.hash.update(block)
+
+
+class _Writer(_Digest):
+    """Also writes them to the part file. Its errors are Problems, never mistaken for those of the original."""
+
+    def __init__(self, out, path: str, size: int) -> None:
+        self.out, self.path, self.size = out, path, size
+
+    def start(self) -> None:
+        super().start()
+        with self._errors():
+            self.out.seek(0)
+            self.out.truncate()
+
+    def write(self, block) -> None:
+        super().write(block)
+        with self._errors():
+            view = memoryview(block)
+            while view:
+                written = self.out.write(view)
+                if not written:
+                    raise OSError(errno.ENOSPC, "nothing written")
+                view = view[written:]
+
+    @contextmanager
+    def _errors(self):
+        try:
+            yield
+        except OSError as exc:
+            raise _target_problem(exc, self.path, self.size) from exc
+
+
+# ---------------------------------------------------------------- originals
+class _Drive:
+    """Originals on a drive of the PC."""
+
+    failing = 0
+
+    def __init__(self, run: "TransferRun", source) -> None:
+        self.run, self.source = run, source
+        self.serial = volume_serial(source.path)
+        self.state: tuple = ()
+
+    def close(self) -> None:
+        pass
+
+    def _check_there(self) -> None:
+        """An error may be about the drive and not about the file."""
+        if not os.path.isdir(self.source.path) or volume_serial(self.source.path) != self.serial:
+            raise SourceGone()
+
+    def find(self, f: TransferFile) -> None:
+        path = os.path.join(self.source.path, *f.path.split("/"))
+        try:
+            check_path(path)
+            check_local_drive(path)
+        except (PathError, PlanError) as exc:
+            raise Problem("not_local", exc, "skipped") from None
+        st = self._lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise Problem("not_a_file", status="skipped")  # e.g. a link by now
+        if st.st_size != f.size or (f.modified is not None and abs(st.st_mtime - f.modified) > 0.001):
+            raise Problem("file_changed", status="skipped")
+        self.state = _state(st)
+        f.source_path, f.source_modified, f.source_mtime_ns = path, st.st_mtime, st.st_mtime_ns
+
+    def _lstat(self, path: str) -> os.stat_result:
+        try:
+            return os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            self._check_there()
+            raise Problem("file_missing", status="skipped") from None
+        except OSError as exc:
+            self._check_there()
+            raise Problem("read_error", exc) from exc
+
+    def is_original(self, f: TransferFile, path: str) -> bool:
+        """Is ``path`` the original itself: the same folder, a hard link, behind a junction or ``subst``?"""
+        try:
+            return (os.path.samefile(f.source_path, path)
+                    or os.path.normcase(os.path.realpath(f.source_path)) == os.path.normcase(os.path.realpath(path)))
+        except FileNotFoundError:  # a link that leads nowhere
+            return False
+
+    def read(self, f: TransferFile, sink: _Digest) -> str:
+        """The SHA-256 of the original, which is the one :meth:`find` found, before and after."""
+        sink.start()
+        got = 0
+        try:
+            with open(f.source_path, "rb", buffering=0) as file:
+                while block := file.read(CHUNK):
+                    self.run.tick(len(block))
+                    got += len(block)
+                    sink.write(block)
+        except OSError as exc:
+            self._check_there()
+            raise Problem("source_locked" if isinstance(exc, PermissionError) else "read_error", exc) from exc
+        if got != f.size or _state(self._lstat(f.source_path)) != self.state:
+            raise Problem("source_changed", f"{got} of {f.size} bytes")
+        return sink.hash.hexdigest()
+
+
+class _Phone:
+    """Originals on a phone. Its session stays open during the run, but :data:`wpd.LOCK` is only
+    held while a file is looked up and read: previews have their turn in between.
+
+    Objects are only found by their path, in the session that reads them. A new session
+    starts without any ids, those of the last one may belong to other files.
+    """
+
+    def __init__(self, run: "TransferRun", source) -> None:
+        self.run, self.source = run, source
+        self.session: PhoneSession | None = None
+        self.files = PhoneFiles()
+        self.failing = 0  # files in a row
+
+    def close(self) -> None:
+        session, self.session = self.session, None
+        if session is not None:
+            session.__exit__()
+
+    def _open(self) -> None:
+        self.close()
+        self.files = PhoneFiles()
+        for attempt in range(2):
+            session = PhoneSession(self.source)
+            try:
+                session.__enter__()
+                self.session = session
+                return
+            except Exception as exc:  # noqa: BLE001 - COM errors
+                log.info("could not open %s: %s", one_line(self.source.name), one_line(exc))
+                if not attempt:
+                    self.run.pause(OPEN_PAUSE)
+        raise SourceGone()
+
+    def _access(self, f: TransferFile, action):
+        """``action(dev, object)`` with the original. A single error is tried again in a fresh session."""
+        with self.run.phone_lock():
+            for attempt in range(2):
+                if attempt or self.session is None:
+                    self._open()
+                try:
+                    found = self.files.find(self.session.dev, f.path, f.size, self._date(f))
+                    if not self.files.unique(f.path, f.size, self._date(f)):
+                        f.doubt = "ambiguous"
+                    elif f.modified is None or found.modified is None or found.size is None:
+                        f.doubt = f.doubt or "no_date"
+                    result = action(self.session.dev, found)
+                    f.source_modified = found.modified
+                    return result
+                except NotOnPhoneError as exc:
+                    raise Problem(str(exc), status="skipped") from None
+                except (Problem, _Cancelled):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - COM errors: says nothing about the file
+                    log.info("reading %s from the phone failed", one_line(f.path), exc_info=True)
+                    failure = exc
+            self._open()  # still connected?
+        self.failing += 1
+        raise Problem("incomplete_read" if isinstance(failure, _Incomplete) else "device_error", failure)
+
+    @staticmethod
+    def _date(f: TransferFile) -> float | None:
+        return f.modified if f.modified is not None else f.source_modified
+
+    def find(self, f: TransferFile) -> None:
+        self._access(f, lambda dev, found: None)
+
+    def is_original(self, f: TransferFile, path: str) -> bool:
+        return False
+
+    def read(self, f: TransferFile, sink: _Digest) -> str:
+        def read(dev, found) -> str:
+            sink.start()
+            got = 0
+            with closing(dev.read(found.id)) as blocks:
+                for block in blocks:
+                    self.run.tick(len(block))
+                    got += len(block)
+                    if got > f.size:
+                        break
+                    sink.write(block)
+            if got != f.size:
+                raise _Incomplete(f"{got} of {f.size} bytes")
+            return sink.hash.hexdigest()
+
+        digest = self._access(f, read)
+        self.failing = 0
+        return digest
+
+
+class _Incomplete(Exception):
+    """The phone delivered more or less than the file has, without an error."""
+
+
+# ---------------------------------------------------------------- the run
+class TransferRun:
+    """Copies and checks ``files``, one after the other, in a background thread."""
+
+    def __init__(self, run_id: str, mode: str, files: list[TransferFile], sources: dict, run_log: RunLog) -> None:
+        self.id, self.mode, self.files, self.sources, self.log = run_id, mode, files, sources, run_log
+        self.state = "pending"  # pending | running | done | cancelled | error
+        self.error: str | None = None
+        self.started_at: float | None = None
+        self.finished_at: float | None = None
+        self.current: TransferFile | None = None
+        self.phase: str | None = None  # comparing | copying | verifying | second_read
+        self.phase_bytes = 0
+        self.total = sum(f.weight for f in files)
+        self._done = 0        # weight of the finished files
+        self._file_bytes = 0  # read for the current one
+        self._origins: dict[str, _Drive | _Phone] = {}
+        self._cancel, self._abort = threading.Event(), threading.Event()
+        self._lock = threading.Lock()  # counts and revisions
+        self._counts = dict.fromkeys(STATUSES, 0)
+        self._bytes = dict.fromkeys(STATUSES, 0)
+        self._deletable: dict[str, list[int]] = {}  # source id -> [files, bytes]
+        self.revision = 0
+        for f in files:
+            self._counts[f.status] += 1
+            self._bytes[f.status] += f.size
+            if f.status != "waiting":
+                self._done += f.weight
+            self.revision += 1
+            f.revision = self.revision
+
+    # -- control
+    @property
+    def finished(self) -> bool:
+        return self.state in ("done", "cancelled", "error")
+
+    def cancel(self, now: bool = False) -> None:
+        """End after the current file, or with ``now`` in the middle of it."""
+        if now:
+            self._abort.set()
+        self._cancel.set()
+
+    def tick(self, count: int) -> None:
+        """``count`` more bytes were read."""
+        self.phase_bytes += count
+        self._file_bytes += count
+        if self._abort.is_set():
+            raise _Cancelled()
+
+    def _begin(self, phase: str) -> None:
+        self.phase, self.phase_bytes = phase, 0
+        self.tick(0)
+
+    def pause(self, seconds: float) -> None:
+        if self._abort.wait(seconds):
+            raise _Cancelled()
+
+    @contextmanager
+    def phone_lock(self):
+        while not wpd.LOCK.acquire(timeout=0.2):  # e.g. a preview is being transferred
+            self.tick(0)
+        try:
+            yield
+        finally:
+            wpd.LOCK.release()
+
+    # -- results
+    def _set(self, f: TransferFile, status: str, reason: str | None = None, detail: str = "") -> None:
+        with self._lock:
+            self._counts[f.status] -= 1
+            self._bytes[f.status] -= f.size
+            f.status, f.reason, f.detail = status, reason, detail
+            self._counts[status] += 1
+            self._bytes[status] += f.size
+            if status not in ("waiting", "running"):
+                self._done += f.weight
+                self._file_bytes = 0
+            if f.deletable:
+                entry = self._deletable.setdefault(f.source, [0, 0])
+                entry[0] += 1
+                entry[1] += f.size
+            self.revision += 1
+            f.revision = self.revision
+
+    def _conclude(self, files: list[TransferFile], status: str, reason: str | None, detail: str = "") -> None:
+        """The result of ``files``: first into the log, then visible."""
+        if not files:
+            return
+        now = time.time()
+        for f in files:
+            f.finished_at = now
+        result = {"status": status, "reason": reason, "detail": detail}
+        try:
+            self.log.add(*({"event": "file", **f.describe(), **result} for f in files))
+        except Exception as exc:
+            for f in files:
+                f.deletable = False  # nothing proves the copy
+                self._set(f, status, reason or ("log_not_writable" if isinstance(exc, LogError)
+                                                else "unexpected_error"), detail)
+            raise
+        for f in files:
+            self._set(f, status, reason, detail)
+
+    def _waiting(self, source_id: str | None = None) -> list[TransferFile]:
+        return [f for f in self.files if f.status == "waiting" and source_id in (None, f.source)]
+
+    # -- the thread
+    def run(self) -> None:
+        self.started_at = time.time()
+        self.state = "running"
+        state, error = "done", None
+        try:
+            for f in self.files:
+                if self._cancel.is_set():
+                    break
+                if f.status == "waiting":
+                    self._process(f)
+            if any(f.status in ("waiting", "not_processed") for f in self.files):
+                state = "cancelled"
+        except LogError:
+            state, error = "error", "log_not_writable"
+        except Exception:  # noqa: BLE001 - reported in the status
+            log.exception("the transfer run %s failed", self.id)
+            state, error = "error", "unexpected_error"
+        self.current = self.phase = None
+        self.finished_at = time.time()
+        try:
+            rest = [f for f in self.files if f.status in ("waiting", "running")]
+            for f in rest:
+                f.deletable = False
+            try:
+                self._conclude(rest, "not_processed", error or "cancelled")
+                self.log.add({"event": "end", "state": state, "error": error, "counts": self._counts,
+                              "parts_left": sum(self._is_part(f.leftover) for f in self.files)})
+            except LogError:
+                state, error = "error", error or "log_not_writable"
+        except Exception:  # noqa: BLE001
+            log.exception("the transfer run %s could not be concluded", self.id)
+            state, error = "error", error or "unexpected_error"
+        self.log.close()
+        log.info("transfer run %s (%s): %s, %s", self.id, self.mode, f"{state} ({error})" if error else state,
+                 ", ".join(f"{count} {status}" for status, count in self._counts.items() if count))
+        self.error = error
+        self.state = state
+        for origin in self._origins.values():  # last: has to wait while a preview uses the phone
+            origin.close()
+
+    @staticmethod
+    def _is_part(path: str | None) -> bool:
+        return path is not None and path.endswith(".part") and os.path.basename(path).startswith(".ssw-")
+
+    def _process(self, f: TransferFile) -> None:
+        """One file, whatever happens. Only LogError gets out."""
+        self.phase, self.phase_bytes = None, 0
+        self.current = f
+        self._set(f, "running")
+        origin = None
+        gone = False
+        detail = ""
+        try:
+            origin = self._origin(f.source)
+            status = self._transfer(f, origin)
+            if self.mode == "move" and f.source_type == "mtp":
+                gone = not self._read_again(f, origin)
+            reason = self._judge(f)
+        except _Cancelled:
+            status, reason = "not_processed", "cancelled"
+        except SourceGone:
+            status, reason, gone = "failed", "source_disconnected", True
+        except Problem as problem:
+            status, reason, detail = problem.status, problem.reason, problem.detail
+        except LogError:
+            self._set(f, "not_processed", "log_not_writable")
+            raise
+        except Exception as exc:  # noqa: BLE001 - the next file may work
+            log.exception("transferring %s failed", one_line(f.path))
+            status, reason, detail = "failed", "unexpected_error", one_line(repr(exc))
+        self._conclude([f], status, reason, detail or f.detail)
+        if gone:
+            self._conclude(self._waiting(f.source), "skipped", "source_disconnected")
+        elif origin is not None and origin.failing >= DEVICE_ERRORS:
+            self._conclude(self._waiting(f.source), "skipped", "device_error")
+
+    def _origin(self, source_id: str) -> _Drive | _Phone:
+        origin = self._origins.get(source_id)
+        if origin is None:
+            source = self.sources[source_id]
+            origin = self._origins[source_id] = (_Phone if source.type == "mtp" else _Drive)(self, source)
+        return origin
+
+    # -- one file
+    def _transfer(self, f: TransferFile, origin: _Drive | _Phone) -> str:
+        """Until there is a checked copy: "copied" or "already_saved"."""
+        self._begin("comparing")
+        try:
+            check_path(f.target)
+            check_local_drive(f.target)
+        except (PathError, PlanError) as exc:
+            raise Problem("not_local", exc, "skipped") from None
+        if not os.path.isdir(f.target):
+            raise Problem("target_missing")
+        origin.find(f)
+        number, candidates = self._taken(f, origin)
+        if candidates:
+            f.h1 = origin.read(f, _Digest())
+        for path in candidates:
+            checked = self._digest_existing(path)
+            if checked is not None and checked[0] == f.h1:
+                f.h2, f.copy_state = checked
+                f.copy = path
+                return "already_saved"
+        self._copy(f, origin, number)
+        return "copied"
+
+    def _taken(self, f: TransferFile, origin: _Drive | _Phone) -> tuple[int, list[str]]:
+        """``Name.ext``, ``Name (1).ext`` ... up to the first free one: (its number, those that may be the copy)."""
+        candidates = []
+        for number in itertools.count():
+            path = os.path.join(f.target, numbered(f.name, number))
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                return number, candidates
+            except OSError as exc:
+                raise _target_problem(exc, path) from exc
+            try:
+                original = origin.is_original(f, path)
+            except OSError as exc:
+                raise _target_problem(exc, path, other="read_error") from exc
+            if original:  # "already saved" in itself: deleting the original would delete the only copy
+                raise Problem("same_file", path, "skipped")
+            if stat.S_ISREG(st.st_mode) and st.st_size == f.size:
+                candidates.append(path)
+
+    def _digest_existing(self, path: str) -> tuple[str, tuple] | None:
+        """(SHA-256, state) of a file in the target folder, None if it cannot be compared."""
+        self._begin("comparing")
+        try:
+            return self._digest(path)
+        except (OSError, Problem) as exc:
+            log.info("%s cannot be compared: %s", one_line(path), one_line(exc))
+            return None
+
+    def _digest(self, path: str) -> tuple[str, tuple]:
+        """(SHA-256, state) of a file as it is on the disk."""
+        before = _state(os.lstat(path))
+        digest = hashlib.sha256()
+        with closing(read_unbuffered(path)) as blocks:
+            for block in blocks:
+                digest.update(block)
+                self.tick(len(block))
+        if _state(os.lstat(path)) != before:
+            raise Problem("copy_changed")
+        return digest.hexdigest(), before
+
+    def _copy(self, f: TransferFile, origin: _Drive | _Phone, number: int) -> None:
+        self._begin("copying")
+        if _free(f.target) < f.size:
+            raise (Problem("insufficient_space") if os.path.isdir(f.target) else Problem("target_missing"))
+        compared, f.h1 = f.h1, None
+        part = os.path.join(f.target, f".ssw-{self.id}-{f.nr}.part")
+        self.log.add({"event": "part", "nr": f.nr, "part": part, "volume": volume_serial(f.target)})
+        created = False
+        try:
+            with open(part, "xb", buffering=0) as out:  # part file in the target folder, must be new
+                created = True
+                f.h1 = origin.read(f, _Writer(out, part, f.size))
+                os.fsync(out.fileno())
+            if compared not in (None, f.h1):
+                raise Problem("source_changed", "another content than a moment ago")
+            self._set_date(f, part)
+            copy = self._rename(f, part, number)
+            created = False
+        except OSError as exc:
+            raise _target_problem(exc, part, f.size) from exc
+        finally:
+            if created and not _remove_own(part):
+                f.leftover = part
+        self._verify(f, copy)
+
+    @staticmethod
+    def _set_date(f: TransferFile, part: str) -> None:
+        mtime_ns = f.source_mtime_ns
+        if mtime_ns is None and f.source_modified is not None:
+            mtime_ns = round(f.source_modified * 1000) * 1_000_000
+        if mtime_ns is None:
+            return
+        try:
+            os.utime(part, ns=(mtime_ns, mtime_ns))
+        except (OSError, OverflowError, ValueError) as exc:  # e.g. before 1601: no reason to do without the copy
+            log.warning("the date of %s cannot be kept", one_line(f.path), exc_info=True)
+            f.detail = one_line(f"date not kept: {exc}")
+
+    @staticmethod
+    def _rename(f: TransferFile, part: str, number: int) -> str:
+        """The part file gets its name, the next free one if someone was faster."""
+        for n in itertools.count(number):
+            copy = os.path.join(f.target, numbered(f.name, n))
+            try:
+                _patiently(lambda: _rename_new(part, copy))
+                return copy
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise _target_problem(exc, copy, f.size) from exc
+
+    def _verify(self, f: TransferFile, copy: str) -> None:
+        """H2. A copy that is not proven to be right does not stay, unless someone else changed it."""
+        state = None
+        proven = False
+        try:
+            state = _state(os.lstat(copy))
+            self._begin("verifying")
+            f.h2, checked = self._digest(copy)
+            if checked != state:
+                raise Problem("copy_changed")
+            if f.h2 != f.h1:
+                raise Problem("mismatch")
+            f.copy, f.copy_state = copy, checked
+            proven = True
+        except OSError as exc:
+            raise _target_problem(exc, copy, other="verify_error") from exc
+        finally:
+            if not proven and not (state is not None and _remove_own(copy, state)):
+                f.leftover = copy
+
+    def _read_again(self, f: TransferFile, origin: _Drive | _Phone) -> bool:
+        """H3. Whatever goes wrong here, the copy is fine and the original stays; False: phone gone."""
+        try:
+            self._begin("second_read")
+            f.h3 = origin.read(f, _Digest())
+            if f.h3 != f.h1:
+                f.doubt = "second_read_differs"
+        except _Cancelled:
+            f.doubt = "second_read_cancelled"
+        except SourceGone:
+            f.doubt, f.detail = "second_read_failed", "source_disconnected"
+            return False
+        except Problem as problem:
+            f.doubt = "second_read_failed"
+            f.detail = ": ".join(filter(None, (problem.reason, problem.detail)))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("reading %s again failed", one_line(f.path))
+            f.doubt, f.detail = "second_read_failed", one_line(repr(exc))
+        return True
+
+    def _judge(self, f: TransferFile) -> str | None:
+        """Decides whether the original of a saved file could be deleted; the reason if not."""
+        if self.mode != "move":
+            return None
+        if f.source_type == "mtp":
+            if f.doubt is None and not f.size:
+                f.doubt = "empty_file"  # nothing to gain, and phones report 0 for sizes they do not know
+            proven = f.h1 is not None and f.h1 == f.h2 == f.h3
+        else:
+            proven = f.h1 is not None and f.h1 == f.h2
+        f.deletable = proven and f.doubt is None
+        return None if f.deletable else f.doubt or "not_proven"
+
+    # -- for the API
+    def status(self) -> dict:
+        """Small, whatever the number of files: asked for every second."""
+        with self._lock:
+            current = self.current
+            done = self._done + (min(self._file_bytes, current.weight) if current is not None else 0)
+            counts, sizes = dict(self._counts), dict(self._bytes)
+            deletable = [{"source": source_id, "name": self.sources[source_id].name,
+                          "type": self.sources[source_id].type, "files": files, "bytes": size}
+                         for source_id, (files, size) in self._deletable.items()]
+            revision = self.revision
+        return {
+            "id": self.id, "mode": self.mode, "state": self.state, "error": self.error,
+            "cancelling": None if self.finished or not self._cancel.is_set()
+            else "now" if self._abort.is_set() else "after_file",
+            "started_at": self.started_at, "finished_at": self.finished_at,
+            "files": len(self.files), "files_done": len(self.files) - counts["waiting"] - counts["running"],
+            "bytes": self.total, "bytes_done": min(done, self.total),
+            "counts": counts, "sizes": sizes,
+            "current": None if current is None else {
+                "nr": current.nr, "name": current.name, "path": current.path, "source": current.source,
+                "source_name": current.source_name, "target": current.target, "size": current.size,
+                "phase": self.phase, "bytes": min(self.phase_bytes, current.size)},
+            "deletable": {"files": sum(d["files"] for d in deletable), "bytes": sum(d["bytes"] for d in deletable),
+                          "sources": deletable},
+            "revision": revision,
+        }
+
+    def changes(self, since: int, limit: int) -> dict:
+        """The files that changed after the revision ``since``, the oldest change first."""
+        with self._lock:
+            changed = sorted((f for f in self.files if f.revision > since), key=lambda f: f.revision)
+            files = [f.describe() for f in changed[:limit]]
+            revision = changed[:limit][-1].revision if files else self.revision
+        return {"run": self.id, "revision": revision, "more": len(changed) > limit, "files": files}
+
+
+# ---------------------------------------------------------------- before a run
+@dataclass
+class Preparation:
+    """What a run would do with the current plan."""
+    files: list[TransferFile]
+    sources: dict
+    without_target: int
+    drives: list[dict] = field(default_factory=list)
+    error: TransferError | None = None
+
+    def describe(self) -> dict:
+        waiting = [f for f in self.files if f.status == "waiting"]
+        skipped: dict[str, int] = {}
+        for f in self.files:
+            if f.status != "waiting":
+                skipped[f.reason] = skipped.get(f.reason, 0) + 1
+        return {"ready": self.error is None,
+                "error": None if self.error is None else {
+                    "code": self.error.code, "message": self.error.message, **self.error.info},
+                "files": len(waiting), "bytes": sum(f.size for f in waiting), "skipped": skipped,
+                "without_target": self.without_target, "drives": self.drives}
+
+
+def _mount_point(folder: str) -> str:
+    """The drive (or folder a drive is mounted to) ``folder`` is on."""
+    path = os.path.realpath(folder)
+    while not os.path.ismount(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    return path
+
+
+def _sizes(folder: str) -> dict[str, int]:
+    """Name -> size of everything in a target folder, folders as -1."""
+    found = {}
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            try:
+                size = entry.stat(follow_symlinks=False).st_size if entry.is_file(follow_symlinks=False) else -1
+            except OSError:
+                size = -1
+            found[os.path.normcase(entry.name)] = size
+    return found
+
+
+def _may_be_saved(f: TransferFile, existing: dict[str, int]) -> bool:
+    """There is a file of this size under the name or a numbered one: it is compared, probably not copied."""
+    for number in itertools.count():
+        size = existing.get(os.path.normcase(numbered(f.name, number)))
+        if size is None:
+            return False
+        if size == f.size:
+            return True
+
+
+# ---------------------------------------------------------------- manager
+class TransferManager:
+    """At most one run at a time. Registers itself as ``media.transfers``."""
+
+    def __init__(self, media: MediaIndexManager, plan: PlanStore) -> None:
+        self.media, self.plan = media, plan
+        self.folder = media.base / "runs"
+        self.run: TransferRun | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()  # starting
+        media.transfers = self
+
+    def _running(self) -> bool:
+        return self.run is not None and not self.run.finished
+
+    # -- before a run
+    def prepare(self, mode: str) -> Preparation:
+        """The only place that decides whether a run can start, for the check and the start."""
+        entries = self.plan.entries()
+        planned = [e for e in entries if e["target"] is not None]
+        prepared = Preparation([], {}, len(entries) - len(planned))
+        if planned:
+            prepared.sources = {s.id: s for s in self.media.provider.sources()}
+            indexed = self._indexed(planned)
+            prepared.files = [self._file(nr, e, mode, prepared.sources.get(e["source"]), indexed[e["source"]])
+                              for nr, e in enumerate(planned, 1)]
+        if self._running():
+            prepared.error = TransferError("run_running", "A run is already going on")
+        elif not planned:
+            prepared.error = TransferError("nothing_planned", "No file of the plan has a target folder")
+        try:
+            self._check_targets(prepared)
+        except TransferError as exc:
+            prepared.error = prepared.error or exc
+        return prepared
+
+    def _indexed(self, planned: list[dict]) -> dict[str, dict[str, list[dict]]]:
+        """Source id -> path -> its files in the index; a phone can have several with one name."""
+        found: dict[str, dict[str, list[dict]]] = {}
+        for entry in planned:
+            found.setdefault(entry["source"], {})[entry["path"]] = []
+        for source_id, paths in found.items():
+            try:
+                for row in self.media.media_files(source_id):
+                    if row["path"] in paths:
+                        paths[row["path"]].append(row)
+            except (UnknownSourceError, NotIndexedError):
+                pass
+            except sqlite3.Error:
+                log.warning("unreadable media index of %s", source_id)
+        return found
+
+    @staticmethod
+    def _file(nr: int, entry: dict, mode: str, source, indexed: dict[str, list[dict]]) -> TransferFile:
+        rows = indexed[entry["path"]]
+        row = next((r for r in rows if r["size"] == entry["size"]), rows[0] if rows else None)
+        f = TransferFile(nr, entry["source"], entry["source_name"],
+                         "mtp" if entry["source"].startswith("mtp-") else "local", entry["path"], entry["name"],
+                         entry["target"], row["size"] if row else entry["size"], row["mtime"] if row else None)
+        f.source_modified = f.modified
+        if f.source_type == "mtp" and mode == "move":
+            f.reads = 3
+        if len(rows) > 1:
+            f.doubt = "ambiguous"
+        names = f.path.split("/") if f.source_type == "local" else [f.name]
+        if row is None:
+            f.reason = "not_indexed"
+        elif source is None or not source.connected:
+            f.reason = "source_disconnected"
+        elif not all(valid_name(name) for name in names):
+            f.reason = "invalid_name"
+        if f.reason is not None:
+            f.status, f.finished_at = "skipped", time.time()
+        return f
+
+    @staticmethod
+    def _check_targets(prepared: Preparation) -> None:
+        """Every target folder exists and its drive has room for what is planned there."""
+        drives: dict[int, dict] = {}  # by volume, however its folders are spelled
+        existing: dict[str, dict[str, int]] = {}
+        volumes: dict[str, int] = {}
+        for target in dict.fromkeys(f.target for f in prepared.files):
+            try:
+                check_target_format(target)
+                check_local_drive(target)
+                volumes[target] = volume = os.stat(target).st_dev
+                existing[target] = _sizes(target)
+                free = shutil.disk_usage(target).free
+            except PlanError as exc:
+                raise TransferError(exc.code, f"{exc.message}: {target}", 400, target=target) from None
+            except (FileNotFoundError, NotADirectoryError):
+                raise TransferError("target_not_found", f"Target folder not found: {target}", 404,
+                                    target=target) from None
+            except OSError as exc:
+                raise TransferError("target_not_readable", f"Target folder not readable: {target} ({exc})", 409,
+                                    target=target) from None
+            drive = drives.setdefault(volume, {"drive": _mount_point(target), "files": 0, "needed": 0, "free": free})
+            drive["free"] = min(drive["free"], free)
+        for f in prepared.files:
+            if f.status == "waiting" and not _may_be_saved(f, existing[f.target]):
+                drive = drives[volumes[f.target]]
+                drive["files"] += 1
+                drive["needed"] += f.size
+        prepared.drives = [{**d, "enough": d["needed"] <= d["free"]} for d in drives.values()]
+        short = [d for d in prepared.drives if not d["enough"]]
+        if short:
+            text = ", ".join(f"{d['drive']} ({d['needed']} bytes needed, {d['free']} free)" for d in short)
+            raise TransferError("insufficient_space", f"Not enough free space on {text}", 507, drives=short)
+
+    def check(self) -> dict:
+        return self.prepare("copy").describe()  # the mode only changes how often files are read
+
+    # -- runs
+    def start(self, mode: str) -> TransferRun:
+        if mode not in MODES:
+            raise ValueError(mode)
+        with self._lock:
+            prepared = self.prepare(mode)
+            if prepared.error is not None:
+                raise prepared.error
+            run_id = secrets.token_hex(16)
+            run_log = None
+            try:
+                run_log = RunLog(self.folder / (run_id + LOG_SUFFIX), new=True)
+                run_log.add({"event": "run", "run": run_id, "mode": mode, "app": __version__,
+                             "files": len(prepared.files), "bytes": sum(f.size for f in prepared.files)},
+                            *({"event": "file", **f.describe()} for f in prepared.files if f.status != "waiting"))
+            except (OSError, LogError) as exc:
+                log.error("no log, no run: %s", one_line(exc))
+                if run_log is not None:
+                    run_log.close()
+                raise TransferError("log_not_writable", "The log could not be written to the data folder",
+                                    500) from None
+            run = TransferRun(run_id, mode, prepared.files, prepared.sources, run_log)
+            thread = threading.Thread(target=run.run, daemon=True, name="sizeseeker-transfer")
+            try:
+                thread.start()
+            except BaseException:
+                run_log.close()
+                raise
+            self.run, self._thread = run, thread
+        return run
+
+    def cancel(self, now: bool = False) -> bool:
+        run = self.run
+        if run is None or run.finished:
+            return False
+        run.cancel(now)
+        return True
+
+    def status(self) -> dict:
+        run = self.run
+        return {"run": run.status() if run is not None else None}
+
+    def changes(self, since: int, limit: int) -> dict:
+        run = self.run
+        if run is None:
+            return {"run": None, "revision": 0, "more": False, "files": []}
+        return run.changes(since, limit)
+
+    def wait(self, timeout: float = 60) -> None:
+        """Until the run has ended (tests)."""
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def log_text(self, run_id: str) -> bytes | None:
+        """The log of any run, also before the last start of the app; None if there is none."""
+        if not RUN_ID.fullmatch(run_id):
+            return None
+        try:
+            return (self.folder / (run_id + LOG_SUFFIX)).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    # -- part files of runs that broke off
+    def clean_up_in_background(self) -> threading.Thread:
+        """Called by the app when it starts; a sleeping drive must not hold that up."""
+        thread = threading.Thread(target=self.clean_up, daemon=True, name="sizeseeker-transfer-cleanup")
+        thread.start()
+        return thread
+
+    def clean_up(self) -> None:
+        """Removes part files that are still there because the app or the PC was switched off."""
+        try:
+            names = sorted(os.listdir(self.folder))
+        except OSError:
+            return
+        for name in names:
+            run_id = name.removesuffix(LOG_SUFFIX)
+            if name == run_id or not RUN_ID.fullmatch(run_id):
+                continue
+            try:
+                self._clean_up(run_id, self.folder / name)
+            except Exception:  # noqa: BLE001 - tried again at the next start
+                log.warning("could not clean up after the run %s", run_id, exc_info=True)
+
+    @staticmethod
+    def _clean_up(run_id: str, path: Path) -> None:
+        """Only acts on a log nobody writes to, and keeps it for itself meanwhile."""
+        if _log_closed(path):
+            return
+        try:
+            run_log = RunLog(path, new=False)
+        except OSError:
+            return  # the run is going on, here or in another instance of the app
+        with closing(run_log):
+            events = read_log(path)
+            results = {part: _clean_part(run_id, part, volume) for part, volume in _parts_left(events).items()}
+            removed = [part for part, result in results.items() if result == "removed"]
+            lines = [{"event": "part_removed", "part": part} for part in removed]
+            if "later" not in results.values():
+                lines.append({"event": "closed", "interrupted": not any(e.get("event") == "end" for e in events)})
+            if lines:
+                run_log.add(*lines)
+        for part in removed:
+            log.info("removed the unfinished copy %s", one_line(part))
+
+
+def _parts_left(events: list[dict]) -> dict[str, int | None]:
+    """The part files (-> serial number of their volume) that were announced in a log, but neither
+    concluded nor removed."""
+    left: dict[str, int | None] = {}
+    by_nr: dict[int, str] = {}
+    for event in events:
+        kind, nr, part = event.get("event"), event.get("nr"), event.get("part")
+        if kind == "part" and isinstance(part, str) and isinstance(nr, int):
+            by_nr[nr] = part
+            left[part] = event.get("volume")
+        elif kind == "file" and isinstance(nr, int) and nr in by_nr and event.get("leftover") != by_nr[nr]:
+            left.pop(by_nr[nr], None)
+        elif kind == "part_removed" and isinstance(part, str):
+            left.pop(part, None)
+    return left
+
+
+def _clean_part(run_id: str, path: str, volume) -> str:
+    """Removes a part file named in the log of this run: "removed", "gone", "refused" or "later" (no drive)."""
+    if not re.fullmatch(rf"\.ssw-{run_id}-[0-9]+\.part", os.path.basename(path)):
+        return "refused"
+    folder = os.path.dirname(path)
+    try:
+        check_target_format(folder)
+    except PlanError:
+        return "refused"
+    try:
+        check_local_drive(folder)
+        if not os.path.isdir(folder) or volume_serial(folder) != volume:
+            return "later"
+        st = os.lstat(path)
+    except PlanError:
+        return "later"  # another drive has the letter now
+    except FileNotFoundError:
+        return "gone"
+    except OSError:
+        return "later"
+    if not stat.S_ISREG(st.st_mode):
+        return "refused"
+    return "removed" if _remove_own(path) else "later"
