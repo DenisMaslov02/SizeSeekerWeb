@@ -330,6 +330,14 @@ class PhoneFiles:
             raise PhoneListingError("the phone did not list everything")
         raise NotOnPhoneError("file_missing")
 
+    def unique(self, path: str, size: int, modified: float | None) -> bool:
+        """Right after :meth:`find`: was that the only file that fits? No, if the phone did not list
+        everything in its folder."""
+        folder, _, name = path.rpartition("/")
+        listing = self._folders.get(folder)
+        return listing is not None and listing.complete and 1 == sum(
+            _same_file(info, name, size, modified) for files in listing.files for info in files.get(name, ()))
+
     def recall(self, dev, path: str, size: int, modified: float | None, known: str | None = None):
         """Like :meth:`find`, but lists nothing: None if no id is known that still belongs to the file."""
         folder, _, name = path.rpartition("/")
