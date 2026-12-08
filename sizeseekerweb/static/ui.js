@@ -1,5 +1,5 @@
-// Small helpers shared by the views (app.js, media.js).
-import { t } from "./i18n.js";
+// Small helpers shared by the views (app.js, media.js, transfer.js).
+import { formatNumber, formatSize, t } from "./i18n.js";
 
 export const POLL_IDLE_MS = 4000; // the media area asks this often while nothing is going on ...
 export const SOURCES_EVERY = 4; // ... and every so many times for the sources, too (device plugged in?)
@@ -54,6 +54,34 @@ export function icon(name, cls = "icon") {
   return span;
 }
 
+/** replaceChildren that skips null/false (like el). */
+export function fill(node, ...children) {
+  node.replaceChildren(...children.flat().filter((child) => child != null && child !== false));
+}
+
+export function bar() {
+  const fill = el("span", { class: "bar-fill", style: { width: "0%" } });
+  return { node: el("span", { class: "bar level-neutral", "aria-hidden": "true" }, fill), fill };
+}
+
+/** Re-runs ``render`` and puts the focus (and the cursor) back on the element with the same data-focus key. */
+export function keepFocus(container, render) {
+  const active = document.activeElement;
+  const key = active && container.contains(active) ? active.dataset.focus : null;
+  const cursor = key && active.selectionStart != null ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+  render();
+  const node = key && [...container.querySelectorAll("[data-focus]")].find((other) => other.dataset.focus === key);
+  if (!node) return;
+  node.focus({ preventScroll: true });
+  if (cursor) node.setSelectionRange(...cursor);
+}
+
+/** "3 Dateien · 12 MB" */
+export function filesText(items) {
+  const size = items.reduce((sum, item) => sum + (item.size || 0), 0);
+  return t(items.length === 1 ? "mBasketSumOne" : "mBasketSum", { count: formatNumber(items.length), size: formatSize(size) });
+}
+
 let crumbParts = []; // [text, href, the nodes that show it]
 let crumbMore = null; // "…" for the folders in front that do not fit
 
@@ -91,10 +119,12 @@ function fitCrumbs() {
 new ResizeObserver(fitCrumbs).observe(crumbs);
 
 export class ApiError extends Error {
-  constructor(message, status, code) {
+  /** ``info``: everything the server said about it, e.g. the drives without enough space. */
+  constructor(message, status, code, info = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    this.info = info;
   }
 }
 
@@ -117,7 +147,7 @@ export async function api(method, url, body, extra = {}) {
   const data = await response.json().catch(() => null);
   if (!response.ok) {
     const detail = data?.detail;
-    throw new ApiError(detail?.message || response.statusText, response.status, detail?.code);
+    throw new ApiError(detail?.message || response.statusText, response.status, detail?.code, detail ?? {});
   }
   return data;
 }

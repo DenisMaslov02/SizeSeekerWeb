@@ -1,7 +1,7 @@
-/* Media area ("Medien"), see media.js. Colours come from style.css (light and dark). */
+/* Media area ("Medien"), see media.js and transfer.js. Colours come from style.css (light and dark). */
 
-:root { --recording: #6d28d9; }
-@media (prefers-color-scheme: dark) { :root { --recording: #c4a5ff; } }
+:root { --recording: #6d28d9; --alert-bg: #fef2f2; --alert-text: #991b1b; --danger: #c81e1e; }
+@media (prefers-color-scheme: dark) { :root { --recording: #c4a5ff; --alert-bg: #3b1618; --alert-text: #fecaca; } }
 
 main.wide { max-width: none; padding: 14px 20px 24px; }
 
@@ -23,6 +23,7 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 }
 .m-step[aria-current] .m-step-num { background: var(--accent); color: var(--accent-text); }
 .m-step-count { padding: 0 8px; border-radius: 999px; background: var(--surface-2); color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
+.m-step-count.busy { background: var(--accent); color: var(--accent-text); font-weight: 600; }
 
 /* ---------------------------------------------------------------- columns */
 .m-layout { display: flex; gap: 16px; align-items: flex-start; }
@@ -338,9 +339,84 @@ button.m-target-name:hover { background: var(--surface-2); }
   background: var(--accent); color: var(--accent-text); font-size: 11px; font-weight: 700;
 }
 
-/* ---------------------------------------------------------------- step 3: overview */
-.m-over { max-width: 1000px; }
+/* ---------------------------------------------------------------- step 3: overview and runs */
+.m-run-cols { display: flex; gap: 16px; align-items: flex-start; }
+.m-over { flex: 1 1 0; min-width: 0; padding: 20px; }
+.m-over h1, .m-card h1 { margin: 0 0 6px; font-size: 20px; }
+.m-run h1:focus, .m-run h2:focus, .m-run .loading:focus { outline: none; }
+.m-run .intro { margin-bottom: 14px; }
+.m-run-side {
+  flex: 0 0 408px; min-width: 0; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); align-content: start;
+  position: sticky; top: 66px; max-height: calc(100vh - 78px); margin: -4px; padding: 4px; overflow-y: auto; /* padding: room for the focus ring */
+}
+.m-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 16px; }
+.m-card > * { margin: 0; overflow-wrap: anywhere; }
+.m-card .hint { margin: 0; }
+.m-card h2 { font-size: 16px; }
+.m-card .btn { justify-content: center; text-align: center; }
+.m-card.danger { border: 2px solid var(--danger); }
+.m-run-main { min-height: 42px; }
+.m-run-lost { max-width: 760px; }
+
+.m-modes legend { float: left; width: 100%; padding: 0; font-size: 16px; font-weight: 700; } /* float: inside the border */
+.m-modes legend + * { clear: both; }
+.m-mode, .m-run-check { display: flex; gap: 10px; align-items: flex-start; font-size: 14px; cursor: pointer; }
+.m-mode { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.m-mode:hover { background: var(--surface-2); }
+.m-mode.chosen { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.m-mode input, .m-run-check input { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); }
+.m-run-facts, .m-run-total { font-weight: 600; font-variant-numeric: tabular-nums; }
+.m-run-blocked:empty { display: none; }
+.m-run-blocked p { margin: 0 0 8px; }
+.m-run-blocked p:last-child { margin: 0; }
+.m-run .warning ul { margin: 4px 0 0; padding-left: 20px; }
+.m-run .warning p { margin: 0; }
+.m-run-alert { margin: 0 0 14px; padding: 10px 14px; border-radius: 8px; background: var(--alert-bg); color: var(--alert-text); border: 1px solid currentColor; }
+.btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }
+.btn.danger:hover { filter: brightness(1.1); }
+.btn[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+
+.m-run-left, .m-run-counts { font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.m-run-current { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 8px; background: var(--surface-2); font-size: 14px; font-variant-numeric: tabular-nums; }
+.m-run-current .bar { background: var(--border); }
+.m-run-current small { color: var(--muted); }
+.m-run-now { display: grid; gap: 6px; }
+
+.m-run-body { padding: 4px 12px 12px; }
+.m-run-body .m-over-files { padding: 0; }
+.m-run-body > ul:focus { outline: none; }
+.m-run-more { margin-top: 8px; }
+.m-run-files { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
+.m-run-file {
+  display: grid; grid-template-columns: minmax(0, 1fr) 76px minmax(0, 230px); gap: 12px; align-items: center; padding: 6px 10px;
+  border: 1px solid var(--border); border-radius: 8px; content-visibility: auto; contain-intrinsic-size: auto 54px;
+}
+.m-run-file.result { grid-template-columns: minmax(0, 1fr) 76px; align-items: start; }
+.m-run-file .m-size { text-align: right; }
+.m-run-progress { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.m-run-progress .bar { height: 6px; }
+.m-run-status, .m-run-why { font-size: 12px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.m-run-why { font-size: 13px; }
+.m-run-file[data-level="good"] .bar-fill { background: var(--low); }
+.m-run-file[data-level="bad"] .bar-fill { background: var(--high); }
+.m-run-file[data-level="bad"] { border-color: var(--high); }
+.m-basket-text small.m-run-path, .m-run-path { white-space: normal; overflow-wrap: anywhere; }
+.m-run-plain { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); font-size: 13px; }
+.m-run .warning ul.m-run-plain { margin: 0; padding: 0; }
+.m-run-plain li { display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.m-run-plain small { color: var(--muted); }
+.m-run .warning .m-run-plain small { color: inherit; }
+.m-over-target.bad { border-color: var(--high); }
+
+.m-del-sources { list-style: none; padding: 0; display: grid; gap: 6px; }
+.m-del-sources li { display: flex; flex-direction: column; padding: 8px 12px; border-left: 4px solid var(--border); background: var(--surface-2); border-radius: 0 8px 8px 0; font-size: 14px; }
+.m-del-sources li.permanent { border-left-color: var(--danger); }
+.m-del-label { font-size: 14px; font-weight: 600; }
+.m-del-buttons { display: grid; gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.m-card .m-run-alert { margin: 0; }
+
 .m-over h2 { margin: 22px 0 8px; font-size: 17px; }
+.m-over > h2:first-child { margin-top: 0; }
 .m-over .m-table-wrap { margin-bottom: 4px; }
 .m-over-target { margin-bottom: 8px; border: 1px solid var(--border); border-radius: 8px; }
 .m-over-target summary { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; cursor: pointer; }
@@ -351,7 +427,6 @@ button.m-target-name:hover { background: var(--surface-2); }
 .m-over-sum { color: var(--muted); font-size: 14px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .m-over-files { padding: 4px 12px 12px; }
 .m-negative { color: var(--high); font-weight: 700; }
-.m-over-later { margin: 22px 0 16px; padding: 14px 16px; border: 1px dashed var(--border); border-radius: 8px; background: var(--surface-2); }
 
 /* ---------------------------------------------------------------- dialogs */
 .m-confirm {
@@ -395,6 +470,12 @@ button.m-target-name:hover { background: var(--surface-2); }
   .m-dist.viewing .m-dist-basket, .m-dist.viewing .m-dist-targets { flex: 1 1 340px; }
   .m-dist .m-col { max-height: 70vh; }
 
+  /* step 3: the cards below the plan, but above the files of a run or a result */
+  .m-run-cols { flex-direction: column; align-items: stretch; }
+  .m-run-cols:not(.planning) { flex-direction: column-reverse; justify-content: flex-end; }
+  .m-run-side { flex: none; position: static; max-height: none; }
+  .m-over { flex: none; }
+
   /* the details slide in from the right over the gallery */
   .m-details {
     position: fixed; z-index: 3; top: var(--topbar-height, 57px); right: 0; bottom: var(--basket-bar); width: min(380px, 100%);
@@ -425,6 +506,7 @@ button.m-target-name:hover { background: var(--surface-2); }
   html:has(.m-layout:not([hidden]) > .m-basket) { scroll-padding-bottom: calc(var(--basket-bar) + 8px); }
   body:has(.m-layout:not([hidden]) > .m-basket) .toast { z-index: 6; bottom: calc(var(--basket-bar) + 12px); }
 }
+@media (max-width: 600px) { .m-run-file { grid-template-columns: minmax(0, 1fr) 76px; } .m-run-progress { grid-column: 1 / -1; } }
 @media (max-width: 750px) { .m-sources:not(.m-choosing) { max-height: 36vh; } } /* above the gallery now, which stays in sight */
 @keyframes m-slide-in { from { transform: translateX(100%); } }
 @media (prefers-reduced-motion: reduce) { .m-details { animation: none; } }
