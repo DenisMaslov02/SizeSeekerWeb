@@ -4,7 +4,8 @@
 // Reads are synchronous from the local copy. The copy is loaded from the plan
 // API (GET /api/media/plan) and written back as a whole (PUT) shortly after a
 // change. With two open tabs the last write wins; a tab that gets the focus
-// loads the stored plan again. The plan is only remembered, nothing is executed.
+// loads the stored plan again. The plan is only remembered here; transfer.js has
+// the server execute what is stored, after save().
 // When a target folder is renamed, the server changes the stored plan itself and
 // the local copy follows (renameTarget).
 //
@@ -55,7 +56,8 @@ class BasketStore {
   #timer = null;
   #loading = null;
   #writing = null; // the last write, also when it is over
-  #held = false; // the server is renaming a target folder: what is changed here meanwhile is written afterwards
+  #held = null; // promise while the server renames a target folder: what is changed here meanwhile is written afterwards
+  #refused = 0; // counts writes the server did not accept
   #maxEntries = null;
 
   /** Adds one entry or a list of entries; already contained files are skipped. */
@@ -84,10 +86,14 @@ class BasketStore {
 
   /** Removes the file (source, path); true if it was in the basket. */
   remove(source, path) {
-    const key = basketKey(source, path);
-    if (!this.#items.delete(key)) return false;
-    this.#changed("remove", [key]);
-    return true;
+    return this.removeAll([basketKey(source, path)]) > 0;
+  }
+
+  /** Removes the files with these keys; the number of those that were in the basket. */
+  removeAll(keys) {
+    const removed = keys.filter((key) => this.#items.delete(key));
+    if (removed.length) this.#changed("remove", removed);
+    return removed.length;
   }
 
   /** Sets the target folder of the files with these keys (null: no target); the number of changed files. */
@@ -213,6 +219,7 @@ class BasketStore {
       if (err.status >= 400 && err.status < 500) {
         // refused: show again what is really stored
         this.#dirty = this.#failed = false;
+        this.#refused += 1;
         showToast(this.#refusal(err), true);
         await this.#load(); // not load(): that may be waiting for this very write
         return;
@@ -224,6 +231,25 @@ class BasketStore {
     }
   }
 
+  /** Writes every change made here, also those made meanwhile, as far as the server can be reached. */
+  async #settle() {
+    if (!this.#loaded) await this.load();
+    if (!this.#loaded) return;
+    do {
+      await this.#held;
+      await this.#loading;
+      await this.#writing;
+      await this.flush();
+    } while (!this.#failed && (this.#dirty || this.#saving || this.#loading));
+  }
+
+  /** Writes every change now. True: the stored plan is the one shown here; false: something was not accepted. */
+  async save() {
+    const before = this.#refused;
+    await this.#settle();
+    return this.#loaded && !this.#dirty && this.#refused === before;
+  }
+
   /**
    * Renames a target folder. ``rename()`` has the server do it, which changes the stored plan as well, and
    * returns the new path. Before that every change made here is written, and afterwards the plan is loaded:
@@ -231,17 +257,12 @@ class BasketStore {
    */
   async renameTarget(path, rename) {
     const unsaved = () => new ApiError("The basket cannot be saved", 0, "basket_not_saved");
-    if (!this.#loaded) await this.load();
-    if (!this.#loaded) throw unsaved();
-    do {
-      await this.#loading;
-      await this.#writing;
-      await this.flush();
-    } while (!this.#failed && (this.#dirty || this.#saving || this.#loading));
-    if (this.#dirty) throw unsaved();
+    await this.#settle();
+    if (!this.#loaded || this.#dirty) throw unsaved();
     const moved = [];
     let refused = false;
-    this.#held = true;
+    let release;
+    this.#held = new Promise((resolve) => (release = resolve));
     try {
       const now = await rename();
       for (const [key, entry] of this.#items) {
@@ -255,7 +276,8 @@ class BasketStore {
       refused = err.status >= 400 && err.status < 500; // nothing happened
       throw err;
     } finally {
-      this.#held = false;
+      this.#held = null;
+      release();
       if (moved.length) this.#emit("load", moved);
       if (this.#dirty) this.#schedule(SAVE_DELAY_MS);
       else if (!refused) this.load();
