@@ -14,8 +14,9 @@ Every source has a stable id that survives unplugging and re-plugging:
                   (``8&1d71bd98&0&0000``) that is not guaranteed to stay the
                   same on another port or in another USB mode.
 
-Sources are only ever read: ``os.scandir``/``stat`` locally, :mod:`wpd` for
-phones. The only file written here is the list of added folders
+Sources are only ever read here: ``os.scandir``/``stat`` locally, :mod:`wpd` for
+phones. :meth:`MtpSource.open_for_delete` only hands out the session in which
+:mod:`media_transfer` deletes moved originals. The only file written here is the list of added folders
 (``<data dir>/media/sources.json``). A folder in it that :func:`system.check_path`
 refuses (added by an earlier version, e.g. ``\\\\server\\share``) is listed as not
 ``allowed`` and not connected, without ever looking at it.
@@ -31,6 +32,7 @@ import shutil
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
@@ -154,6 +156,11 @@ class MediaSource:
         :class:`PhoneFiles`, never straight from the index."""
         raise NotImplementedError
 
+    def open_for_delete(self):
+        """MTP only: like :meth:`open`, but with ``delete_object`` (see :class:`wpd.DeletingDevice`).
+        Nobody but the last step of moving files may call this."""
+        raise NotImplementedError
+
 
 class LocalSource(MediaSource):
     type = "local"
@@ -211,6 +218,7 @@ class MtpSource(MediaSource):
         self.id = "mtp-" + _hash(stable.lower())
         self.name = device.name or device.model or "Phone"
         self._total, self._free = device.total, device.free
+        self._model, self._serial = device.model, device.serial
 
     def space(self):
         return self._total, self._free
@@ -219,6 +227,17 @@ class MtpSource(MediaSource):
         from . import wpd
 
         return wpd.open_device(self.device_id)  # GENERIC_READ
+
+    @contextmanager
+    def open_for_delete(self):
+        from . import wpd
+
+        with wpd.open_for_deleting(self.device_id) as dev:
+            found = dev.device_properties()
+            # the id Windows gave the device may belong to another phone at the same port by now
+            if (found.get("model") or "", found.get("serial") or "") != (self._model, self._serial):
+                raise OSError("another phone than the one the files are from")
+            yield dev
 
     def walk(self, cancel=None, progress=None, want=None):
         from . import wpd
@@ -291,6 +310,13 @@ class _PhoneFolder:
                  if _same_file(info, name, size, modified)]
         return min(found, key=lambda f: f[0].modified is None, default=(None, {}))
 
+    def presence(self, name: str, size: int, modified: float | None) -> str:
+        """"there", "gone" (nothing with this name) or "changed" (only something else with this name)."""
+        found = [info for files in self.files for info in files.get(name, ())]
+        if not found:
+            return "gone"
+        return "there" if any(_same_file(info, name, size, modified) for info in found) else "changed"
+
 
 class PhoneFiles:
     """Finds indexed files on one phone: path relative to the source -> current object.
@@ -337,6 +363,23 @@ class PhoneFiles:
         listing = self._folders.get(folder)
         return listing is not None and listing.complete and 1 == sum(
             _same_file(info, name, size, modified) for files in listing.files for info in files.get(name, ()))
+
+    def find_only(self, dev, path: str, size: int, modified: float | None):
+        """Like :meth:`find`, but strict enough for deleting: the only file that fits, and name, size and
+        date are all known and right. Also raises NotOnPhoneError with "ambiguous" and "no_date"."""
+        found = self.find(dev, path, size, modified)
+        if not self.unique(path, size, modified):
+            raise NotOnPhoneError("ambiguous")
+        if modified is None or found.modified is None or found.size is None:
+            raise NotOnPhoneError("no_date")
+        return found
+
+    def list_all(self, dev, folder: str) -> _PhoneFolder:
+        """Everything in a folder, listed now. PhoneListingError if it was not found or something is missing."""
+        listing = self._list(dev, folder)
+        if not listing.files or not listing.complete:
+            raise PhoneListingError("the phone did not list everything")
+        return listing
 
     def recall(self, dev, path: str, size: int, modified: float | None, known: str | None = None):
         """Like :meth:`find`, but lists nothing: None if no id is known that still belongs to the file."""

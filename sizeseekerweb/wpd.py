@@ -1,12 +1,19 @@
-"""Thin, strictly read-only access to Windows Portable Devices (MTP phones).
+"""Thin access to Windows Portable Devices (MTP phones): reading, and deleting single files.
 
-Derived from ``spikes/mtp_probe.py``. Read-only by construction:
+Derived from ``spikes/mtp_probe.py``. :func:`open_device` and :class:`Device`, which the
+whole app uses, are read-only by construction:
 
 * devices are opened with ``WPD_CLIENT_DESIRED_ACCESS = GENERIC_READ``;
 * only ``IPortableDeviceManager`` getters, ``IPortableDeviceContent.EnumObjects``,
   ``IPortableDeviceProperties.GetValues`` and
   ``IPortableDeviceResources.GetSupportedResources`` / ``GetStream(STGM_READ)``
-  are used. Nothing on the device is created, changed, moved or removed.
+  are used.
+
+:func:`open_for_deleting` is the one exception, for the last step of moving files
+(:mod:`media_transfer`) and nothing else. Its :class:`DeletingDevice` can also delete:
+one object per call, never with what is in it, and only an object the device itself
+describes as the expected file right before. There is no recycle bin on a phone.
+Nothing on a device is ever created, changed or moved.
 
 Only one transfer stream may be open per device at a time (otherwise
 0x800700AA), so every stream is released as soon as it is read, and every
@@ -35,11 +42,15 @@ from datetime import datetime, timedelta
 log = logging.getLogger(__name__)
 
 GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000  # only for DeletingDevice
 FILE_SHARE_READ = 0x1
 FILE_SHARE_WRITE = 0x2
 SECURITY_IMPERSONATION = 0x00020000
 STGM_READ = 0x0
 VT_DATE = 7
+VT_ERROR = 10
+VT_LPWSTR = 31
+DELETE_NO_RECURSION = 0  # PORTABLE_DEVICE_DELETE_NO_RECURSION
 RPC_E_CHANGED_MODE = 0x80010106
 ROOT = "DEVICE"
 # Answers that are part of everyday use and get a short log line; everything else is logged in full.
@@ -47,6 +58,17 @@ LOCKED_FOLDER = {0x80042009}  # data folders of some Android apps
 UNREADABLE_OBJECT = {
     0x80004005,               # E_FAIL: pictures without a thumbnail
     0x80042009,
+}
+# The device does not let anybody delete: trying its other files is pointless. The 0x8004.... codes are the
+# answers of MTP itself (0x2000 + n), passed on by Windows the way 0x80042009 above is.
+DELETING_REFUSED = {
+    0x80070005,               # E_ACCESSDENIED
+    0x80070013,               # ERROR_WRITE_PROTECT
+    0x80070032,               # ERROR_NOT_SUPPORTED
+    0x80004001,               # E_NOTIMPL
+    0x80042005,               # Operation_Not_Supported
+    0x8004200E,               # Store_Read_Only
+    0x8004200F,               # Access_Denied
 }
 CHUNK = 256 * 1024
 
@@ -60,6 +82,10 @@ MEDIA_FMTID = "{2ED8BA05-0AD3-42DC-B0D0-BC95AC396AC8}"  # WPD_MEDIA_PROPERTIES_V
 MEDIA_DURATION_PID = 19  # WPD_MEDIA_DURATION, milliseconds
 CT_FOLDER = "{27E2E392-A111-48E0-AB0C-E17705A05F85}"
 CT_FUNCTIONAL = "{99ED0160-17FF-4C44-9D98-1D7A6F941921}"
+CT_IMAGE = "{EF2107D5-A52A-4243-A26B-62D4176D7603}"
+CT_VIDEO = "{9261B03C-3D78-4519-85E3-02C5E1F50BB9}"
+CT_GENERIC_FILE = "{0085E0A6-8D34-45D7-BC5C-447E59C73D48}"
+DELETABLE_TYPES = {CT_IMAGE, CT_VIDEO, CT_GENERIC_FILE}  # everything else is no file or not known to be one
 
 LOCK = threading.RLock()
 """Serialises every WPD access of the app (re-entrant, so callers may hold it
@@ -100,6 +126,23 @@ class ObjectInfo:
     size: int | None
     modified: float | None  # WPD_OBJECT_DATE_MODIFIED as epoch seconds (local time)
     is_folder: bool
+    content_type: str | None = None  # WPD_OBJECT_CONTENT_TYPE
+
+
+class NotDeletedError(Exception):
+    """Nothing was deleted, the device was not even asked to. ``reason`` is a code for the UI."""
+
+    def __init__(self, reason: str, detail="") -> None:
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason, self.detail = reason, str(detail)
+
+
+class DeleteError(OSError):
+    """The device answered that it did not delete the object."""
+
+    def __init__(self, code: int) -> None:
+        self.hresult = code & 0xFFFFFFFF
+        super().__init__(f"the device did not delete the object (0x{self.hresult:08X})")
 
 
 def hresult(exc: BaseException) -> int | None:
@@ -175,6 +218,45 @@ def _keys(*keys):
     return coll
 
 
+_UNION = "__MIDL____MIDL_itf_PortableDeviceApi_0001_00000001"  # the value in a PROPVARIANT
+
+
+def _clear(pv) -> None:
+    try:
+        ctypes.windll.ole32.PropVariantClear(ctypes.byref(pv))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _items(coll) -> list[tuple[int, object]]:
+    """(type, value) of everything in an IPortableDevicePropVariantCollection; only texts and errors have a value."""
+    count = ctypes.c_ulong(0)
+    coll.GetCount(ctypes.byref(count))
+    items = []
+    for i in range(count.value):
+        pv = _api()[2].tag_inner_PROPVARIANT()
+        coll.GetAt(i, ctypes.byref(pv))
+        try:
+            value = getattr(pv, _UNION)
+            items.append((pv.vt, value.pwszVal if pv.vt == VT_LPWSTR else value.scode if pv.vt == VT_ERROR else None))
+        finally:
+            _clear(pv)
+    return items
+
+
+def _one_object(object_id: str):
+    """An IPortableDevicePropVariantCollection with exactly this object id."""
+    _comtypes, _cc, api, types = _api()
+    coll = _create(types.PortableDevicePropVariantCollection, api.IPortableDevicePropVariantCollection)
+    pv = api.tag_inner_PROPVARIANT()
+    pv.vt = VT_LPWSTR
+    getattr(pv, _UNION).pwszVal = object_id  # belongs to Python: the collection makes its own copy
+    coll.Add(ctypes.byref(pv))
+    if _items(coll) != [(VT_LPWSTR, object_id)]:
+        raise OSError("the list of objects is not what it should be")
+    return coll
+
+
 def _str(values, key) -> str | None:
     try:
         return values.GetStringValue(ctypes.byref(key))
@@ -211,14 +293,10 @@ def _date(values, key) -> float | None:
         return None
     try:
         if pv.vt == VT_DATE:
-            union = getattr(pv, "__MIDL____MIDL_itf_PortableDeviceApi_0001_00000001")
-            return ole_date_to_epoch(float(union.date))
+            return ole_date_to_epoch(float(getattr(pv, _UNION).date))
         return None
     finally:
-        try:
-            ctypes.windll.ole32.PropVariantClear(ctypes.byref(pv))
-        except Exception:  # noqa: BLE001
-            pass
+        _clear(pv)
 
 
 def _manager_string(mgr, method: str, device_id: str) -> str:
@@ -321,18 +399,21 @@ def _list_devices() -> list[DeviceInfo] | None:
 class Device:
     """A WPD device opened with GENERIC_READ. Use :func:`open_device`."""
 
+    _access = GENERIC_READ
+    _client = "SizeSeekerWeb (read-only)"
+
     @_locked
     def __init__(self, device_id: str) -> None:
         _init_thread()
         _comtypes, _cc, api, types = _api()
         info = _create(types.PortableDeviceValues, api.IPortableDeviceValues)
         ci = CLIENT_INFO_FMTID
-        info.SetStringValue(ctypes.byref(_key(ci, 2)), "SizeSeekerWeb (read-only)")
+        info.SetStringValue(ctypes.byref(_key(ci, 2)), self._client)
         info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 3)), 1)
         info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 4)), 0)
         info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 5)), 0)
         info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 8)), SECURITY_IMPERSONATION)
-        info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 9)), GENERIC_READ)
+        info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 9)), self._access)
         info.SetUnsignedIntegerValue(ctypes.byref(_key(ci, 10)), FILE_SHARE_READ | FILE_SHARE_WRITE)
         self.id = device_id
         self._device = _create(api.PortableDevice, api.IPortableDevice)
@@ -407,6 +488,7 @@ class Device:
             size=_u64(values, _key(OBJECT_FMTID, 11)),
             modified=_date(values, _key(OBJECT_FMTID, 19)),
             is_folder=ctype in (CT_FOLDER, CT_FUNCTIONAL),
+            content_type=ctype,
         )
 
     @_locked
@@ -499,6 +581,65 @@ def open_device(device_id: str):
     if _api() is None:
         raise OSError("Windows Portable Devices are not available")
     device = Device(device_id)
+    try:
+        yield device
+    finally:
+        device.close()
+
+
+# ---------------------------------------------------------------- deleting
+class DeletingDevice(Device):
+    """A phone that is also opened for writing, to delete files. Use :func:`open_for_deleting`."""
+
+    _access = GENERIC_READ | GENERIC_WRITE  # the phone, only to delete originals with checked copies
+    _client = "SizeSeekerWeb"
+
+    @_locked
+    def delete_object(self, object_id: str, expected: ObjectInfo) -> bool:
+        """Deletes one file for good. ``expected``: what this session said about it when it was looked up.
+
+        True: the device confirmed it for this object. False: the call succeeded, but the device said
+        nothing (usable) about the object. NotDeletedError: refused here, the device was not asked. Every
+        other error leaves open whether the object still exists. Never call it again after an error.
+        """
+        if object_id == ROOT:
+            raise NotDeletedError("not_a_file")
+        try:
+            info = self.object_info(object_id)
+            objects = _one_object(object_id)
+        except Exception as exc:  # noqa: BLE001 - COM errors
+            raise NotDeletedError("device_error", exc) from exc
+        if info.is_folder:
+            raise NotDeletedError("not_a_file")
+        if info.content_type not in DELETABLE_TYPES:
+            raise NotDeletedError("unknown_type", info.content_type)
+        if (info.name, info.size, info.modified) != (expected.name, expected.size, expected.modified):
+            raise NotDeletedError("file_changed")
+        results = ctypes.POINTER(_api()[2].IPortableDevicePropVariantCollection)()
+        # one original on the phone, never with children; raises if the call as a whole fails
+        code = self._content._IPortableDeviceContent__com_Delete(DELETE_NO_RECURSION, objects, ctypes.byref(results))
+        items = _items(results) if results else []
+        for kind, value in items:
+            if kind == VT_ERROR and value != 0:
+                raise DeleteError(value)
+        return code == 0 and items == [(VT_ERROR, 0)]
+
+
+@contextmanager
+def open_for_deleting(device_id: str):
+    """Open a phone for the duration of the ``with`` block so that single files can be deleted.
+
+    Only for the last step of moving files. Refuses everything that is not an MTP device: Windows
+    lists USB drives among the portable devices as well.
+    """
+    if _api() is None:
+        raise OSError("Windows Portable Devices are not available")
+    with LOCK:
+        with open_device(device_id) as device:  # asks read-only first
+            protocol = device.device_properties().get("protocol") or ""
+        if not protocol.strip().upper().startswith("MTP"):
+            raise OSError("not an MTP device")
+        device = DeletingDevice(device_id)
     try:
         yield device
     finally:
