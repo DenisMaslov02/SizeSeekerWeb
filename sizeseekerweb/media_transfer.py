@@ -1,13 +1,17 @@
-"""Copies the files of the plan into their target folders and checks every copy.
+"""Copies the files of the plan into their target folders, checks every copy and, as the last
+step of moving and only when the user asks for it, deletes the originals.
 
 The only module that writes, renames or removes anything on the user's drives:
 
 * a copy is written to ``.ssw-<run id>-<nr>.part`` in its target folder, which has to
   exist, and then renamed. Nothing that exists is ever replaced: if the name is taken by
   another content, the copy becomes ``Name (1).ext``, ``Name (2).ext`` ...;
-* removed are only these part files and an own copy that turned out to be wrong.
+* removed are only these part files and an own copy that turned out to be wrong;
+* originals are only read by a run. :class:`Deletion` puts those on drives of the PC into the
+  recycle bin, and has those on a phone, where there is none, deleted by
+  :meth:`wpd.DeletingDevice.delete_object`.
 
-Originals are only read. Every file ends with a status and, if something was in the way,
+Every file ends with a status and, if something was in the way,
 a reason (both are codes for the UI):
 
 ``copied``         written, then read back from the disk itself: H2 = H1
@@ -17,7 +21,20 @@ a reason (both are codes for the UI):
 H1 is the SHA-256 of the original while it is copied, H2 the one of the copy. Files that are
 to be moved from a phone are read there a second time (H3). Only a run in the mode "move"
 finds out which originals could be deleted (``deletable``), and any doubt means no. A run
-lives in memory: after a restart of the app only its log is left.
+lives in memory: after a restart of the app only its log is left, and nothing can be deleted.
+
+Deleting needs a run that is done, the confirmation typed by the user and the numbers of the
+files. Right before each of them, its copy has to be exactly the checked one and is kept open, so
+that nobody can change or remove it meanwhile; the original is looked up again and has to be
+exactly the one that was read. So of files that are each other's copy one always stays. What
+happened to an original is told by ``original``:
+
+``recycled``             in the recycle bin, where it was seen afterwards
+``deleted``              on a phone: deleted, and not listed there any more
+``kept``                 nothing happened to it, see the reason
+``still_there``          the phone was asked to delete it, but still lists it
+``unconfirmed``          nobody knows
+``deleted_permanently``  gone without being in the recycle bin, which must not happen: everything stops
 
 The log, ``<data dir>/media/runs/<run id>.jsonl``, is only ever appended to. Every line is on
 the disk before the run goes on, and without the log it does not go on.
@@ -41,7 +58,7 @@ import stat
 import sys
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -68,8 +85,13 @@ LOG_SUFFIX = ".jsonl"
 STATUSES = ("waiting", "running", "copied", "already_saved", "skipped", "failed", "not_processed")
 SAVED = ("copied", "already_saved")
 
+CONFIRMATION = "L\u00d6SCHEN"  # what the user has to type, character by character
+DELETE_ERRORS = 3              # originals in a row a phone fails to delete: the rest is not tried
+TURN = 0.005                   # seconds between two originals on a phone in which others can use it
 BIN_RESERVE = 64 * 1024 * 1024  # of a recycle bin stay free, or 1 %: how Windows rounds is not known
 MAX_PATH = 260                 # Windows does not recycle files with longer paths, it destroys them
+UNFINISHED = ("waiting", "deleting", "checking")
+ORIGINALS = (*UNFINISHED, "recycled", "deleted", "kept", "still_there", "unconfirmed", "deleted_permanently")
 
 
 class TransferError(RuntimeError):
@@ -182,6 +204,10 @@ if sys.platform == "win32":
 
     def _rename_new(old: str, new: str) -> None:
         os.rename(old, new)  # own part file -> its final name next to it; never replaces on Windows
+
+    def _hold(path: str) -> int:
+        """A file descriptor that keeps everybody from changing, renaming or deleting the file."""
+        return msvcrt.open_osfhandle(_open_handle(path, GENERIC_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL), 0)
 else:
     def read_unbuffered(path: str):
         with open(path, "rb", buffering=0) as file:
@@ -202,6 +228,9 @@ else:
     def _rename_new(old: str, new: str) -> None:
         os.link(old, new)  # a rename would replace ``new`` here
         os.unlink(old)     # own part file
+
+    def _hold(path: str) -> int:
+        return os.open(path, os.O_RDONLY)
 
 
 def _patiently(action):
@@ -592,7 +621,8 @@ def _log_closed(path: Path) -> bool:
         event = json.loads(last)
     except ValueError:
         return False
-    return isinstance(event, dict) and event.get("event") in ("end", "closed") and not event.get("parts_left")
+    return (isinstance(event, dict) and event.get("event") in ("end", "delete_end", "closed")
+            and not event.get("parts_left"))
 
 
 # ---------------------------------------------------------------- one file
@@ -622,24 +652,35 @@ class TransferFile:
     source_path: str | None = None      # local originals only
     source_modified: float | None = None
     source_mtime_ns: int | None = None  # local originals only
+    source_state: tuple | None = None   # local originals only, _state()
     copy: str | None = None
     copy_state: tuple | None = None     # _state(): device, file id, size, date
     leftover: str | None = None         # an own file that could not be removed
     finished_at: float | None = None
     revision: int = 0
+    # what became of the original
+    original: str | None = None         # one of ORIGINALS, None: nobody asked to delete it
+    original_reason: str | None = None
+    original_detail: str = ""
+    recycled: str | None = None         # its path in the recycle bin
+    tried: bool = False                 # deleting it began once; there is no second try
 
     @property
     def weight(self) -> int:
         return self.size * self.reads
 
     def describe(self) -> dict:
-        """For the log and the API."""
+        """For the log and, with :meth:`describe_original`, the API."""
         return {"nr": self.nr, "status": self.status, "reason": self.reason, "detail": self.detail,
                 "source": self.source, "source_name": self.source_name, "source_type": self.source_type,
                 "path": self.path, "name": self.name, "size": self.size, "modified": self.source_modified,
                 "target": self.target, "copy": self.copy, "leftover": self.leftover,
                 "h1": self.h1, "h2": self.h2, "h3": self.h3, "deletable": self.deletable,
                 "finished_at": self.finished_at}
+
+    def describe_original(self) -> dict:
+        return {"original": self.original, "original_reason": self.original_reason,
+                "original_detail": self.original_detail, "recycled": self.recycled}
 
 
 class _Digest:
@@ -715,6 +756,7 @@ class _Drive:
             raise Problem("file_changed", status="skipped")
         self.state = _state(st)
         f.source_path, f.source_modified, f.source_mtime_ns = path, st.st_mtime, st.st_mtime_ns
+        f.source_state = self.state
 
     def _lstat(self, path: str) -> os.stat_result:
         try:
@@ -868,6 +910,7 @@ class TransferRun:
         self._counts = dict.fromkeys(STATUSES, 0)
         self._bytes = dict.fromkeys(STATUSES, 0)
         self._deletable: dict[str, list[int]] = {}  # source id -> [files, bytes]
+        self.deletion: Deletion | None = None  # the last one
         self.revision = 0
         for f in files:
             self._counts[f.status] += 1
@@ -979,7 +1022,7 @@ class TransferRun:
             try:
                 self._conclude(rest, "not_processed", error or "cancelled")
                 self.log.add({"event": "end", "state": state, "error": error, "counts": self._counts,
-                              "parts_left": sum(self._is_part(f.leftover) for f in self.files)})
+                              "parts_left": self.parts_left()})
             except LogError:
                 state, error = "error", error or "log_not_writable"
         except Exception:  # noqa: BLE001
@@ -996,6 +1039,9 @@ class TransferRun:
     @staticmethod
     def _is_part(path: str | None) -> bool:
         return path is not None and path.endswith(".part") and os.path.basename(path).startswith(".ssw-")
+
+    def parts_left(self) -> int:
+        return sum(self._is_part(f.leftover) for f in self.files)
 
     def _process(self, f: TransferFile) -> None:
         """One file, whatever happens. Only LogError gets out."""
@@ -1216,6 +1262,7 @@ class TransferRun:
                           "type": self.sources[source_id].type, "files": files, "bytes": size}
                          for source_id, (files, size) in self._deletable.items()]
             revision = self.revision
+        deletion = self.deletion
         return {
             "id": self.id, "mode": self.mode, "state": self.state, "error": self.error,
             "cancelling": None if self.finished or not self._cancel.is_set()
@@ -1230,6 +1277,7 @@ class TransferRun:
                 "phase": self.phase, "bytes": min(self.phase_bytes, current.size)},
             "deletable": {"files": sum(d["files"] for d in deletable), "bytes": sum(d["bytes"] for d in deletable),
                           "sources": deletable},
+            "deletion": deletion.status() if deletion is not None else None,
             "revision": revision,
         }
 
@@ -1237,9 +1285,470 @@ class TransferRun:
         """The files that changed after the revision ``since``, the oldest change first."""
         with self._lock:
             changed = sorted((f for f in self.files if f.revision > since), key=lambda f: f.revision)
-            files = [f.describe() for f in changed[:limit]]
+            files = [{**f.describe(), **f.describe_original()} for f in changed[:limit]]
             revision = changed[:limit][-1].revision if files else self.revision
         return {"run": self.id, "revision": revision, "more": len(changed) > limit, "files": files}
+
+
+# ---------------------------------------------------------------- deleting the originals
+def parse_confirmation(body: bytes) -> list[int]:
+    """The numbers of the files in ``{"confirm": "L\u00d6SCHEN", "files": [1, 2]}``, and nothing but exactly that."""
+    def once(pairs: list[tuple]) -> dict:
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("a field twice")
+        return dict(pairs)
+
+    try:
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=once)
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict) or data.keys() != {"confirm", "files"}:
+        raise TransferError("invalid_request", "Exactly the fields confirm and files are needed", 400)
+    if not isinstance(data["confirm"], str) or data["confirm"] != CONFIRMATION:
+        raise TransferError("not_confirmed", "Deleting was not confirmed", 400)
+    files = data["files"]
+    if not isinstance(files, list) or not files or any(type(nr) is not int for nr in files) or (
+            len(set(files)) != len(files)):
+        raise TransferError("invalid_request", "files must be a list of different numbers", 400)
+    return files
+
+
+def _by_source(files: list[TransferFile]) -> dict[str, list[TransferFile]]:
+    """In the order in which they are deleted: a phone is only opened once."""
+    groups: dict[str, list[TransferFile]] = {}
+    for f in sorted(files, key=lambda f: f.nr):
+        groups.setdefault(f.source, []).append(f)
+    return groups
+
+
+def _check_copy(f: TransferFile) -> None:
+    """The copy is there and exactly the one that was checked (device, file id, size, date)."""
+    try:
+        st = os.lstat(f.copy)
+    except (FileNotFoundError, NotADirectoryError):
+        raise Problem("copy_missing") from None
+    except OSError as exc:
+        raise Problem("copy_unreadable", exc) from None
+    if not stat.S_ISREG(st.st_mode) or _state(st) != f.copy_state:
+        raise Problem("copy_changed")
+
+
+@contextmanager
+def _copy_held(f: TransferFile):
+    """The checked copy, which nobody can change, rename or delete until the end of the block."""
+    try:
+        check_path(f.copy)
+        check_local_drive(f.copy)
+        fd = _patiently(lambda: _hold(f.copy))
+    except (FileNotFoundError, NotADirectoryError):
+        raise Problem("copy_missing") from None
+    except (OSError, PathError, PlanError) as exc:
+        raise Problem("copy_unreadable", exc) from None
+    try:
+        _check_copy(f)  # after opening it: the path cannot lead to another file any more
+        yield
+    finally:
+        try:
+            os.close(fd)
+        except OSError:  # its drive is gone
+            log.info("could not close %s", one_line(f.copy), exc_info=True)
+
+
+class _ToBin:
+    """Originals on a drive of the PC: one after the other into the recycle bin."""
+
+    def __init__(self, drive: _Drive) -> None:
+        self.drive = drive
+        self.over: str | None = None  # why the other originals of this source are not tried
+        self.asked = False            # Windows may have done something to the current one
+
+    def turn(self):
+        return nullcontext()
+
+    def finish(self) -> None:
+        pass
+
+    def find(self, f: TransferFile) -> None:
+        """The original is still the plain file that was read, and not the copy."""
+        path = f.source_path
+        try:
+            check_path(path)
+            check_local_drive(path)
+        except (PathError, PlanError) as exc:
+            raise Problem("not_local", exc) from None
+        st = self.drive._lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise Problem("not_a_file")
+        if _state(st) != f.source_state:
+            raise Problem("file_changed")
+        try:
+            same = self.drive.is_original(f, f.copy)
+        except OSError as exc:
+            raise Problem("read_error", exc) from None
+        if same:
+            raise Problem("same_file", f.copy)
+
+    def delete(self, f: TransferFile) -> tuple[str, str | None, str]:
+        """(original, reason, detail)"""
+        path = f.source_path
+        problem = _bin_state(path).problem(path, f.size)
+        if problem is not None:
+            raise problem
+        self.asked = True
+        done = _shell_recycle(path, f.source_state)
+        detail = ", ".join(filter(None, (done.refused, done.error)))
+        try:
+            gone = _state(os.lstat(path))[:2] != f.source_state[:2]  # a new file with the name is not the original
+        except (FileNotFoundError, NotADirectoryError):
+            gone = True
+        except OSError as exc:
+            return "unconfirmed", "read_error", one_line(exc)
+        if not gone:
+            return "kept", "no_recycle_bin" if done.refused == "not_recycled" else "recycle_failed", detail
+        if self._in_bin(f, done.item):
+            f.recycled = done.item
+            return ("recycled", None, "") if done.error is None else ("unconfirmed", "recycle_failed", detail)
+        try:
+            self.drive._check_there()
+        except SourceGone:
+            self.over = "source_disconnected"
+            return "unconfirmed", "source_disconnected", detail
+        return "deleted_permanently", "not_in_recycle_bin", detail
+
+    @staticmethod
+    def _in_bin(f: TransferFile, item: str | None) -> bool:
+        if not item:
+            return False
+        try:
+            st = os.lstat(item)
+        except OSError:
+            return False
+        return stat.S_ISREG(st.st_mode) and (st.st_size, st.st_mtime_ns) == (f.size, f.source_mtime_ns)
+
+
+class _OnPhone:
+    """Originals on a phone: deleted for good, one object per call.
+
+    The session that can write is only opened for this and closed before the results are checked in a
+    normal one. It stays open from one original to the next, because looking a file up means listing its
+    folder, which takes many seconds for thousands of photos; :data:`wpd.LOCK` is released in between.
+    Ids are only used in the session that listed them. After an error the next original starts with a
+    new session and a new search, and nothing is asked to be deleted twice.
+    """
+
+    def __init__(self, deletion: "Deletion", source) -> None:
+        self.deletion, self.source = deletion, source
+        self.over: str | None = None
+        self.asked = False
+        self.failing = 0  # originals in a row
+        self.called: list[TransferFile] = []  # the phone was asked to delete them
+        self._dev = self._found = None
+        self._opened = ExitStack()
+        self._files = PhoneFiles()
+
+    @contextmanager
+    def turn(self):
+        while not wpd.LOCK.acquire(timeout=0.2):  # e.g. a preview is being transferred
+            if self.deletion.cancelling:
+                raise _Cancelled()
+        try:
+            yield
+        finally:
+            wpd.LOCK.release()
+            time.sleep(TURN)
+
+    def _close(self) -> None:
+        self._dev = self._found = None
+        self._files = PhoneFiles()
+        try:
+            self._opened.close()
+        except Exception:  # noqa: BLE001 - an unplugged phone cannot be closed either
+            log.debug("closing %s failed", one_line(self.source.name), exc_info=True)
+
+    def _open(self) -> None:
+        for attempt in range(2):
+            try:
+                self._dev = self._opened.enter_context(self.source.open_for_delete())
+                return
+            except Exception as exc:  # noqa: BLE001 - COM errors
+                log.info("could not open %s for deleting: %s", one_line(self.source.name), one_line(exc))
+                if wpd.hresult(exc) in wpd.DELETING_REFUSED:
+                    self.over = "phone_refuses"
+                    raise Problem("phone_refuses", exc) from None
+                if not attempt:
+                    time.sleep(OPEN_PAUSE)
+        raise SourceGone()
+
+    def _failed(self) -> None:
+        self._close()
+        self.failing += 1
+        if self.failing >= DELETE_ERRORS:
+            self.over = "device_error"
+
+    def find(self, f: TransferFile) -> None:
+        """Only by its path, in this session; the only one that fits, with size and date as when it was read."""
+        for _ in range(2):  # nothing is deleted here: the session may just have ended since the last original
+            if self._dev is None:
+                self._open()
+            try:
+                self._found = self._files.find_only(self._dev, f.path, f.size, f.source_modified)
+                return
+            except NotOnPhoneError as exc:
+                raise Problem(str(exc)) from None
+            except Exception as exc:  # noqa: BLE001 - COM errors: says nothing about the file
+                log.info("looking up %s failed", one_line(f.path), exc_info=True)
+                failure = exc
+                self._close()
+        self._failed()
+        raise Problem("device_error", failure)
+
+    def delete(self, f: TransferFile) -> tuple[str, str | None, str]:
+        found, self._found = self._found, None
+        self.asked = True
+        try:
+            confirmed = self._dev.delete_object(found.id, found)  # an original with a checked copy, for good
+        except wpd.NotDeletedError as exc:
+            self.asked = False
+            if exc.reason == "device_error":
+                self._failed()
+            raise Problem(exc.reason, exc.detail) from None
+        except Exception as exc:  # noqa: BLE001 - COM errors: it may be deleted or not
+            log.warning("deleting %s from the phone failed", one_line(f.path), exc_info=True)
+            self.called.append(f)
+            detail = Problem("", exc).detail
+            if wpd.hresult(exc) in wpd.DELETING_REFUSED:
+                self.over = "phone_refuses"
+                return "kept", "phone_refuses", detail
+            self._failed()
+            return "unconfirmed", "device_error", detail
+        self.failing = 0
+        self.called.append(f)
+        return "checking", None, "" if confirmed else "no result for this file"
+
+    def finish(self) -> None:
+        """Closes the session that can write, and looks in a normal one what is really gone."""
+        with wpd.LOCK:
+            self._close()
+        if not self.called:
+            return
+        folders: dict[str, list[TransferFile]] = {}
+        for f in self.called:
+            folders.setdefault(f.path.rpartition("/")[0], []).append(f)
+        phone, opened, files = PhoneSession(self.source), False, PhoneFiles()
+        for attempt in range(2):
+            try:
+                with wpd.LOCK:
+                    phone.__enter__()
+                opened = True
+                break
+            except Exception as exc:  # noqa: BLE001 - COM errors
+                log.info("could not open %s: %s", one_line(self.source.name), one_line(exc))
+                if not attempt:
+                    time.sleep(OPEN_PAUSE)
+        try:
+            for folder, deleted in folders.items():
+                listing, problem = None, "source_disconnected"
+                if opened:
+                    try:
+                        with wpd.LOCK:
+                            listing = files.list_all(phone.dev, folder)
+                    except Exception:  # noqa: BLE001 - says nothing about the files
+                        log.info("listing %s again failed", one_line(folder), exc_info=True)
+                        problem = "check_failed"
+                self.deletion.conclude("delete_checked", [
+                    (f, *self._checked(f, listing, problem)) for f in deleted])
+        finally:
+            with wpd.LOCK:
+                phone.__exit__()
+
+    @staticmethod
+    def _checked(f: TransferFile, listing, problem: str) -> tuple[str, str | None, str]:
+        """(original, reason, detail). Only what the phone did not object to and what is not listed any
+        more is deleted: after an error a phone may list only a part of its files for a while."""
+        presence = listing.presence(f.path.rpartition("/")[2], f.size, f.source_modified) if listing else None
+        reason, detail = f.original_reason, f.original_detail
+        if f.original == "checking":
+            if presence == "gone":
+                return "deleted", reason, detail
+            if presence == "there":
+                return "still_there", reason, detail
+            return "unconfirmed", reason or ("file_changed" if presence == "changed" else problem), detail
+        if presence == "gone":
+            return "unconfirmed", "gone_after_error", detail
+        if presence == "there" and f.original == "unconfirmed":
+            return "still_there", reason, detail
+        return f.original, reason, detail
+
+
+class Deletion:
+    """Deletes the originals of ``files`` of a finished run, one after the other, in a background thread.
+
+    The caller made sure that the user wants that and that all of them are ``deletable``. ``run_log`` is
+    the log of the run, opened again: without a line in it no original is touched.
+    """
+
+    def __init__(self, run: TransferRun, files: list[TransferFile], sources: dict, run_log: RunLog) -> None:
+        self.run_, self.files, self.sources, self.log = run, files, sources, run_log
+        self.state = "running"  # running | done | cancelled | error
+        self.error: str | None = None  # log_not_writable | deleted_permanently | copy_lost | unexpected_error
+        self.phase = "deleting"  # deleting | checking
+        self.started_at = time.time()
+        self.finished_at: float | None = None
+        self.current: TransferFile | None = None
+        self.bytes = sum(f.size for f in files)
+        self._counts, self._sizes = dict.fromkeys(ORIGINALS, 0), dict.fromkeys(ORIGINALS, 0)
+        self._counts["waiting"], self._sizes["waiting"] = len(files), self.bytes
+        self._recycled: set[tuple] = set()  # device and file id
+        self._cancel = threading.Event()
+
+    @property
+    def finished(self) -> bool:
+        return self.state != "running"
+
+    @property
+    def cancelling(self) -> bool:
+        return self._cancel.is_set()
+
+    def cancel(self) -> None:
+        """End after the current file."""
+        self._cancel.set()
+
+    # -- results
+    def _set(self, f: TransferFile, original: str, reason: str | None = None, detail: str = "") -> None:
+        with self.run_._lock:
+            self._counts[f.original] -= 1
+            self._sizes[f.original] -= f.size
+            f.original, f.original_reason, f.original_detail = original, reason, detail
+            self._counts[original] += 1
+            self._sizes[original] += f.size
+            self.run_.revision += 1
+            f.revision = self.run_.revision
+
+    def _write(self, *events: dict) -> bool:
+        """False: not on the disk, and nothing may be deleted any more."""
+        try:
+            self.log.add(*events)
+            return True
+        except LogError:
+            self.error = self.error or "log_not_writable"
+            return False
+
+    def conclude(self, event: str, results: list[tuple]) -> None:
+        """(file, original, reason, detail) each: into the log, then visible, even if the log failed."""
+        if results:
+            self._write(*({"event": event, "nr": f.nr, "original": original, "reason": reason, "detail": detail,
+                           "recycled": f.recycled} for f, original, reason, detail in results))
+        for result in results:
+            self._set(*result)
+
+    # -- the thread
+    def run(self) -> None:
+        try:
+            with self.run_._lock:
+                for f in self.files:
+                    f.original, f.original_reason, f.original_detail = "waiting", None, ""
+                    self.run_.revision += 1
+                    f.revision = self.run_.revision
+            for source_id, files in _by_source(self.files).items():
+                self._delete_all(files, _OnPhone(self, self.sources[source_id]) if files[0].source_type == "mtp"
+                                 else _ToBin(self.run_._origins[source_id]))
+        except Exception:  # noqa: BLE001 - reported in the status
+            log.exception("deleting the originals of the run %s failed", self.run_.id)
+            self.error = self.error or "unexpected_error"
+        self.current = None
+        state = "done"
+        try:
+            rest = [f for f in self.files if f.original == "waiting"]
+            if rest:
+                state = "cancelled"
+            self.conclude("delete", [(f, "kept", "stopped" if self.error else "cancelled", "") for f in rest])
+            self.conclude("delete", [(f, "unconfirmed", "unexpected_error", f.original_detail) for f in self.files
+                                     if f.original in UNFINISHED])
+            self._write({"event": "delete_end", "state": "error" if self.error else state, "error": self.error,
+                         "counts": self._counts, "parts_left": self.run_.parts_left()})
+        except Exception:  # noqa: BLE001
+            log.exception("deleting the originals of the run %s could not be concluded", self.run_.id)
+            self.error = self.error or "unexpected_error"
+        self.log.close()
+        self.finished_at = time.time()
+        if self.error:
+            state = "error"
+        log.log(logging.ERROR if self.error else logging.INFO, "originals of the run %s: %s, %s", self.run_.id,
+                f"{state} ({self.error})" if self.error else state,
+                ", ".join(f"{count} {original}" for original, count in self._counts.items() if count))
+        self.state = state
+
+    def _delete_all(self, files: list[TransferFile], place: _ToBin | _OnPhone) -> None:
+        """The originals of one source."""
+        try:
+            for nr, f in enumerate(files):
+                if self.error or self.cancelling:
+                    break
+                if place.over:
+                    self.conclude("delete", [(f, "kept", place.over, "") for f in files[nr:]])
+                    break
+                try:
+                    with place.turn():
+                        self._delete(f, place)
+                except _Cancelled:
+                    break
+        finally:
+            self.current, self.phase = None, "checking"
+            place.finish()
+            self.phase = "deleting"
+
+    def _delete(self, f: TransferFile, place: _ToBin | _OnPhone) -> None:
+        """One original. In this order: log, copy, original, deleting, copy, log."""
+        if not self._write({"event": "delete_begin", "nr": f.nr, "source": f.source, "path": f.path, "size": f.size,
+                            "modified": f.source_modified, "copy": f.copy, "h1": f.h1}):
+            return
+        f.tried = True
+        self.current = f
+        self._set(f, "deleting")
+        place.asked = False
+        original, reason, detail = "kept", None, ""
+        try:
+            with _copy_held(f):
+                place.find(f)
+                original, reason, detail = place.delete(f)
+                try:
+                    _check_copy(f)
+                except Problem as problem:  # nothing can do that but a drive that is unplugged
+                    self.error = "copy_lost"
+                    reason, detail = "copy_lost", problem.reason
+        except SourceGone:
+            reason = place.over = "source_disconnected"
+        except Problem as problem:
+            reason, detail = problem.reason, problem.detail
+            if reason == "copy_missing" and f.copy_state[:2] in self._recycled:
+                reason = "last_copy"  # its copy was an original as well
+        except Exception as exc:  # noqa: BLE001 - a bug: better stop
+            log.exception("deleting %s failed", one_line(f.path))
+            self.error = "unexpected_error"
+            original, reason, detail = "unconfirmed" if place.asked else "kept", "unexpected_error", one_line(repr(exc))
+        if original == "deleted_permanently":
+            self.error = "deleted_permanently"
+            log.error("%s is gone, but not in the recycle bin; its copy is %s", one_line(f.source_path),
+                      one_line(f.copy))
+        elif original == "recycled":
+            self._recycled.add(f.source_state[:2])
+        self.conclude("delete", [(f, original, reason, detail)])
+
+    # -- for the API
+    def status(self) -> dict:
+        with self.run_._lock:
+            counts, sizes, current = dict(self._counts), dict(self._sizes), self.current
+        return {
+            "state": self.state, "error": self.error, "phase": None if self.finished else self.phase,
+            "cancelling": self.cancelling and not self.finished,
+            "started_at": self.started_at, "finished_at": self.finished_at,
+            "files": len(self.files), "files_done": len(self.files) - sum(counts[o] for o in UNFINISHED),
+            "bytes": self.bytes, "bytes_done": self.bytes - sum(sizes[o] for o in UNFINISHED),
+            "counts": counts, "sizes": sizes,
+            "current": None if current is None else {
+                "nr": current.nr, "name": current.name, "path": current.path, "source": current.source,
+                "source_name": current.source_name, "size": current.size},
+        }
 
 
 # ---------------------------------------------------------------- before a run
@@ -1298,18 +1807,21 @@ def _may_be_saved(f: TransferFile, existing: dict[str, int]) -> bool:
 
 # ---------------------------------------------------------------- manager
 class TransferManager:
-    """At most one run at a time. Registers itself as ``media.transfers``."""
+    """At most one run or deletion at a time. Registers itself as ``media.transfers``."""
 
     def __init__(self, media: MediaIndexManager, plan: PlanStore) -> None:
         self.media, self.plan = media, plan
         self.folder = media.base / "runs"
         self.run: TransferRun | None = None
         self._thread: threading.Thread | None = None
-        self._lock = threading.Lock()  # starting
+        self._lock = threading.Lock()  # starting a run or a deletion
         media.transfers = self
 
     def _running(self) -> bool:
         return self.run is not None and not self.run.finished
+
+    def _deleting(self) -> bool:
+        return self.run is not None and self.run.deletion is not None and not self.run.deletion.finished
 
     # -- before a run
     def prepare(self, mode: str) -> Preparation:
@@ -1324,6 +1836,8 @@ class TransferManager:
                               for nr, e in enumerate(planned, 1)]
         if self._running():
             prepared.error = TransferError("run_running", "A run is already going on")
+        elif self._deleting():
+            prepared.error = TransferError("delete_running", "Originals are being deleted")
         elif not planned:
             prepared.error = TransferError("nothing_planned", "No file of the plan has a target folder")
         try:
@@ -1440,10 +1954,14 @@ class TransferManager:
         return run
 
     def cancel(self, now: bool = False) -> bool:
+        """The run, or deleting its originals, which always ends after the current one."""
         run = self.run
-        if run is None or run.finished:
+        if run is not None and run.deletion is not None and not run.deletion.finished:
+            run.deletion.cancel()
+        elif run is not None and not run.finished:
+            run.cancel(now)
+        else:
             return False
-        run.cancel(now)
         return True
 
     def status(self) -> dict:
@@ -1456,8 +1974,110 @@ class TransferManager:
             return {"run": None, "revision": 0, "more": False, "files": []}
         return run.changes(since, limit)
 
+    # -- deleting the originals
+    def _moved(self, run_id: str) -> TransferRun:
+        """The run, if its originals can be deleted now: the last one since the app started, and done."""
+        run = self.run
+        if run is None or run_id != run.id:
+            raise TransferError("unknown_run", "Originals can only be deleted right after their run", 404)
+        if self._running():
+            raise TransferError("run_running", "The run is still going on")
+        if self._deleting():
+            raise TransferError("delete_running", "Originals are being deleted already")
+        if run.mode != "move":
+            raise TransferError("wrong_mode", "The run only copied, its originals stay")
+        if run.state != "done":
+            raise TransferError("run_not_done", "The run did not get to its end, its originals stay")
+        if run.deletion is not None and run.deletion.error:
+            raise TransferError("delete_stopped", "Deleting was stopped because of an error, the other originals stay")
+        return run
+
+    def delete(self, run_id: str, body: bytes) -> Deletion:
+        """Starts deleting the originals named in ``body``, see :func:`parse_confirmation`. All or nothing:
+        TransferError if a single one of them must not be deleted."""
+        numbers = parse_confirmation(body)
+        with self._lock:
+            run = self._moved(run_id)
+            files = {f.nr: f for f in run.files}
+            refused = [nr for nr in numbers if nr not in files or not files[nr].deletable]
+            if refused:
+                raise TransferError("not_deletable", "Not all of these files were checked in this run", files=refused)
+            refused = [nr for nr in numbers if files[nr].tried]
+            if refused:
+                raise TransferError("already_tried", "Some of these files were to be deleted before", files=refused)
+            chosen = [files[nr] for nr in numbers]
+            sources = run.sources
+            if any(f.source_type == "mtp" for f in chosen):  # a phone may be at another port by now
+                sources = {**sources, **{s.id: s for s in self.media.provider.sources() if s.type == "mtp"}}
+            run_log = None
+            try:
+                run_log = RunLog(self.folder / (run.id + LOG_SUFFIX), new=False)
+                run_log.add({"event": "delete_start", "files": sorted(numbers), "bytes": sum(f.size for f in chosen)})
+            except (OSError, LogError) as exc:
+                log.error("no log, no deleting: %s", one_line(exc))
+                if run_log is not None:
+                    run_log.close()
+                raise TransferError("log_not_writable", "The log could not be written to the data folder",
+                                    500) from None
+            deletion = Deletion(run, chosen, sources, run_log)
+            thread = threading.Thread(target=deletion.run, daemon=True, name="sizeseeker-delete")
+            try:
+                thread.start()
+            except BaseException:
+                run_log.close()
+                raise
+            run.deletion, self._thread = deletion, thread
+        return deletion
+
+    def delete_preview(self, run_id: str) -> dict:
+        """What would be deleted and how. Only reads and only informs: everything is checked again before
+        every single original."""
+        run = self._moved(run_id)
+        sources, refused = [], []
+
+        def refuse(f: TransferFile, reason: str | None, detail: str) -> None:
+            refused.append({"nr": f.nr, "name": f.name, "path": f.path, "source": f.source,
+                            "source_name": f.source_name, "size": f.size, "reason": reason, "detail": detail})
+
+        bins: dict[str, BinState] = {}  # by folder
+        volumes: dict[str | None, BinState] = {}
+        gone: set = set()  # paths and file ids of the originals so far
+        for source_id, files in _by_source([f for f in run.files if f.status in SAVED and not f.tried]).items():
+            phone = files[0].source_type == "mtp"
+            chosen = []
+            for f in files:
+                if not f.deletable:
+                    refuse(f, f.reason, f.detail)
+                    continue
+                if f.copy_state[:2] in gone:
+                    refuse(f, "last_copy", f.copy)
+                    continue
+                if not phone:
+                    path = os.path.normcase(f.source_path)
+                    if path in gone:
+                        refuse(f, "file_missing", "the same file is in the list twice")
+                        continue
+                    folder = os.path.dirname(path)
+                    if folder not in bins:
+                        state = _bin_state(f.source_path)
+                        bins[folder] = volumes.setdefault(state.volume, state) if state.volume else state
+                    problem = bins[folder].problem(f.source_path, f.size)
+                    if problem is not None:
+                        refuse(f, problem.reason, problem.detail)
+                        continue
+                    bins[folder].used += f.size
+                    gone |= {path, f.source_state[:2]}
+                chosen.append(f)
+            if chosen:
+                source = run.sources[source_id]
+                sources.append({"source": source_id, "name": source.name, "type": source.type,
+                                "how": "permanent" if phone else "recycle_bin", "files": len(chosen),
+                                "bytes": sum(f.size for f in chosen), "numbers": [f.nr for f in chosen]})
+        return {"run": run.id, "files": sum(s["files"] for s in sources), "bytes": sum(s["bytes"] for s in sources),
+                "sources": sources, "refused": refused}
+
     def wait(self, timeout: float = 60) -> None:
-        """Until the run has ended (tests)."""
+        """Until the run or the deletion has ended (tests)."""
         if self._thread is not None:
             self._thread.join(timeout)
 
@@ -1507,7 +2127,8 @@ class TransferManager:
             removed = [part for part, result in results.items() if result == "removed"]
             lines = [{"event": "part_removed", "part": part} for part in removed]
             if "later" not in results.values():
-                lines.append({"event": "closed", "interrupted": not any(e.get("event") == "end" for e in events)})
+                steps = [e.get("event") for e in events if e.get("event") in ("end", "delete_start", "delete_end")]
+                lines.append({"event": "closed", "interrupted": not steps or steps[-1] == "delete_start"})
             if lines:
                 run_log.add(*lines)
         for part in removed:

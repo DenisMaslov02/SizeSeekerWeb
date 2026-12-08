@@ -8,7 +8,8 @@ of ``PUT /api/media/plan`` are only remembered, the one of
 ``path`` through the index as well: a file that is not indexed is a 404, a path
 that is not plainly relative a 400. Files in target folders are not indexed;
 their tiles are served for tokens issued by ``browse``, never for a path.
-``POST /api/media/runs`` copies what the stored plan says, see :mod:`media_transfer`.
+``POST /api/media/runs`` copies what the stored plan says, and ``POST /api/media/runs/{id}/delete``
+deletes originals of exactly that run, named by their numbers, see :mod:`media_transfer`.
 """
 
 from __future__ import annotations
@@ -284,14 +285,17 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
         """What starting a run would do right now. Changes nothing."""
         return transfers.check()
 
-    @router.post("/runs", status_code=202)
-    def start_run(body: RunBody):
+    def transfer(fn):
         try:
-            transfers.start(body.mode)
+            return fn()
         except TransferError as exc:
             refused = error(exc.status, exc.code, exc.message)
             refused.detail.update(exc.info)  # e.g. the drives without enough space
             raise refused from None
+
+    @router.post("/runs", status_code=202)
+    def start_run(body: RunBody):
+        transfer(lambda: transfers.start(body.mode))
         return transfers.status()
 
     @router.get("/runs/current")
@@ -313,5 +317,21 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
         if text is None:
             raise error(404, "not_found", "Unknown run")
         return Response(text, media_type="text/plain; charset=utf-8")
+
+    # ------------------------------------------------------------ deleting the originals after moving
+    @router.get("/runs/{run_id}/delete")
+    def preview_delete(run_id: str):
+        """What can be deleted and where it would go. Changes nothing."""
+        return transfer(lambda: transfers.delete_preview(run_id))
+
+    @router.post("/runs/{run_id}/delete", status_code=202)
+    async def delete_originals(run_id: str, request: Request):
+        body = bytearray()  # checked byte by byte, without the conversions of a model
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY:
+                raise error(413, "invalid_request", "The request is too large")
+        await run_in_threadpool(transfer, lambda: transfers.delete(run_id, bytes(body)))
+        return transfers.status()
 
     return router
