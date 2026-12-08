@@ -483,6 +483,23 @@ def test_a_copy_with_another_file_id_after_renaming(s, monkeypatch):
     assert run.files[0].copy_state == media_transfer._state(os.lstat(s.target / "red.jpg"))
 
 
+def test_a_copy_somebody_touched_right_after_renaming(s, monkeypatch):
+    """The content is still right, but it is not the file any more that was written."""
+    damage(monkeypatch, lambda path: os.utime(path, (MTIME + 60, MTIME + 60)))
+    s.plan((s.index_phone(), RED))
+    run = s.run("move")
+    assert results(run) == [("failed", "copy_changed")] and not run.files[0].deletable
+    assert s.names() == {"red.jpg": content("red")} and run.files[0].leftover == str(s.target / "red.jpg")
+
+
+def test_only_plain_files_are_removed(tmp_path):
+    """os.remove() would remove a junction."""
+    (tmp_path / "folder").mkdir()
+    if not make_junction(tmp_path / "x.part", tmp_path / "folder"):
+        pytest.skip("no junctions here")
+    assert media_transfer._remove_own(str(tmp_path / "x.part")) is False and os.path.lexists(tmp_path / "x.part")
+
+
 @pytest.mark.parametrize("meanwhile", ["edited", "a folder", "nothing"])
 def test_every_try_to_remove_the_copy_looks_at_it_again(s, monkeypatch, meanwhile):
     """Another program has it open at the first try, and may have written to it at the second."""

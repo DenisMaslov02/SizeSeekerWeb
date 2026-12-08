@@ -21,7 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import sizeseekerweb
-from sizeseekerweb import media_transfer, wpd
+from sizeseekerweb import media_plan, media_transfer, wpd
 from sizeseekerweb.app import create_app
 from sizeseekerweb.media_index import MediaIndexManager
 from sizeseekerweb.media_plan import PlanStore
@@ -36,6 +36,7 @@ from sizeseekerweb.media_transfer import (
     TransferManager,
     parse_confirmation,
 )
+from sizeseekerweb.system import PathError
 
 from . import test_media_transfer
 from .conftest import BASE_URL, PORT, WRITE_HEADERS, make_junction, stop_previews
@@ -532,6 +533,71 @@ def test_a_link_is_no_copy(w):
     assert originals(run) == [("kept", "copy_changed")]
 
 
+@pytest.mark.parametrize("what", ["folder", "junction"])
+def test_only_a_plain_file_is_a_copy(tmp_path, what):
+    """Even if everything else fits."""
+    path = tmp_path / "a.jpg"
+    (tmp_path / "folder").mkdir()
+    if what == "folder":
+        path.mkdir()
+    elif not make_junction(path, tmp_path / "folder"):
+        pytest.skip("no junctions here")
+    f = SimpleNamespace(copy=str(path), copy_state=media_transfer._state(os.lstat(path)))
+    with pytest.raises(media_transfer.Problem) as caught:
+        media_transfer._check_copy(f)
+    assert caught.value.reason == "copy_changed"
+
+
+# ---------------------------------------------------------------- drives that are not local any more
+def not_local(monkeypatch, folder, how):
+    """From now on ``folder`` is on a network drive, behind a link to one, or a network path itself."""
+    def inside(path):
+        return str(path).startswith(str(folder))
+
+    def check(path):
+        if inside(path):
+            raise PathError("not_local", "a network path")
+        check_path(path)
+
+    check_path, drive_type, realpath = media_transfer.check_path, media_plan.drive_type, os.path.realpath
+    if how == "drive":
+        monkeypatch.setattr(media_plan, "drive_type", lambda path: "network" if inside(path) else drive_type(path))
+    elif how == "link":
+        monkeypatch.setattr(os.path, "realpath", lambda path, **kwargs: (
+            r"\\server.invalid\share" if inside(path) else realpath(path, **kwargs)))
+    else:
+        monkeypatch.setattr(media_transfer, "check_path", check)
+
+
+@pytest.mark.parametrize("how", ["drive", "link", "path"])
+@pytest.mark.parametrize("place", ["target", "cam"])
+def test_a_run_only_uses_local_drives(w, monkeypatch, place, how):
+    """Checked for every file: the start of the run may be hours ago."""
+    cam = w.index_cam(a__jpg=b"a")
+    w.plan((cam, "a.jpg"))
+    real = media_transfer.TransferRun._process
+
+    def process(self, f):
+        not_local(monkeypatch, getattr(w, place), how)
+        real(self, f)
+
+    monkeypatch.setattr(media_transfer.TransferRun, "_process", process)
+    run = w.run("move")
+    assert results(run) == [("skipped", "not_local")] and not run.files[0].deletable
+    assert w.names() == {} and events(w, run, "part") == []
+
+
+@pytest.mark.parametrize("how", ["drive", "link", "path"])
+@pytest.mark.parametrize("place, reason", [("target", "copy_unreadable"), ("cam", "not_local")])
+def test_originals_and_copies_have_to_be_on_local_drives(w, monkeypatch, place, reason, how):
+    run = w.moved((w.index_cam(a__jpg=b"a"), "a.jpg"))
+    assert run.files[0].deletable
+    with nothing_deleted(w):
+        not_local(monkeypatch, getattr(w, place), how)
+        assert w.delete(run).state == "done"
+    assert originals(run) == [("kept", reason)]
+
+
 @windows_only
 def test_the_copy_is_kept_open_while_the_original_is_deleted(w):
     phone, cam = w.index_phone(), w.index_cam(a__jpg=b"a" * 50)
@@ -887,6 +953,30 @@ def test_the_guard_stops_windows_from_destroying_a_file(tmp_path):
 
 
 @windows_only
+def test_windows_is_asked_to_recycle_and_nothing_else(tmp_path, monkeypatch):
+    """The numbers are those of shellapi.h and shobjidl_core.h. Windows itself is not asked here."""
+    calls = []
+
+    class Operation:
+        def __getattr__(self, name):
+            return lambda *args: calls.append((name, *args))
+
+    comtypes = SimpleNamespace(COINIT_APARTMENTTHREADED=2, CLSCTX_INPROC_SERVER=1, CoInitializeEx=lambda flags: None,
+                               CoCreateInstance=lambda *args: Operation())
+    guard = SimpleNamespace(done=Recycling("item"))
+    monkeypatch.setattr(media_transfer, "_shell", lambda: (comtypes, None, None, lambda path, state: guard, str.upper))
+    assert media_transfer._shell_recycle("c:\\a.jpg", ()) == Recycling("item")
+    flags = (0x4        # FOF_SILENT
+             | 0x10     # FOF_NOCONFIRMATION
+             | 0x40     # FOF_ALLOWUNDO
+             | 0x400    # FOF_NOERRORUI
+             | 0x2000   # FOF_NO_CONNECTED_ELEMENTS
+             | 0x80000  # FOFX_RECYCLEONDELETE
+             | 0x100000)  # FOFX_EARLYFAILURE
+    assert calls == [("SetOperationFlags", flags), ("DeleteItem", "C:\\A.JPG", guard), ("PerformOperations",)]
+
+
+@windows_only
 def test_the_guard_only_lets_the_expected_file_pass(tmp_path):
     """Called the way Windows calls it, without any operation."""
     comtypes, _operation, _interface, Guard, shell_item = media_transfer._shell()
@@ -994,6 +1084,18 @@ def test_ids_from_the_run_or_the_index_are_never_used(w, monkeypatch):
     w.delete(run)
     assert originals(run) == [("deleted", None)]
     assert w.phone.listed.count(f"[{CAMERA}]") == 2  # looked up for deleting, listed again for checking
+
+
+def test_a_phone_at_another_port_by_now(w):
+    """Windows gave it another id: the source the run had does not lead to it any more."""
+    run = w.moved((w.index_phone(), RED))
+    old, w.phone = w.phone, DeletingPhone(w.phone.files)
+    assert old.id == w.phone.id
+    old.unplugged = True
+    w.media.provider._phones = lambda: [w.phone]
+    assert w.delete(run).state == "done"
+    assert originals(run) == [("deleted", None)] and w.phone.deleted == ["red.jpg"]
+    assert old.sessions == old.asked == [] and RED in old.files
 
 
 def test_the_file_on_the_phone_has_to_be_the_one_that_was_read(w):
