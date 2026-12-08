@@ -451,6 +451,72 @@ def test_a_copy_somebody_else_wrote_to_is_not_removed(s, monkeypatch, when):
     assert run.files[0].leftover == str(s.target / "red.jpg") == s.log(run)[-2]["leftover"]
 
 
+@pytest.mark.parametrize("same", ["nothing", "size and date"])
+def test_a_file_that_took_the_place_of_the_copy_is_not_removed(s, monkeypatch, same):
+    """Right after the copy got its name, before anybody looked at it."""
+    foreign = b"foreign, the only one" if same == "nothing" else b"F" * 5000
+
+    def swap(path):
+        os.rename(path, s.tmp / "moved.jpg")
+        put(path, foreign)
+        if same != "nothing":
+            os.utime(path, (MTIME, MTIME))
+
+    damage(monkeypatch, swap)
+    s.plan((s.index_phone(), RED))
+    run = s.run("move")
+    assert results(run) == [("failed", "copy_changed")] and not run.files[0].deletable and run.files[0].copy is None
+    assert s.names() == {"red.jpg": foreign} and run.files[0].leftover == str(s.target / "red.jpg")
+
+
+def test_a_copy_with_another_file_id_after_renaming(s, monkeypatch):
+    """Which is what FAT does to a file that gets a longer name: the content decides."""
+    def swap(path):
+        os.rename(path, s.tmp / "moved.jpg")
+        put(path, content("red"))
+        os.utime(path, (MTIME, MTIME))
+
+    damage(monkeypatch, swap)
+    s.plan((s.index_phone(), RED))
+    run = s.run("move")
+    assert results(run) == [("copied", None)] and run.files[0].deletable and s.names() == {"red.jpg": content("red")}
+    assert run.files[0].copy_state == media_transfer._state(os.lstat(s.target / "red.jpg"))
+
+
+@pytest.mark.parametrize("meanwhile", ["edited", "a folder", "nothing"])
+def test_every_try_to_remove_the_copy_looks_at_it_again(s, monkeypatch, meanwhile):
+    """Another program has it open at the first try, and may have written to it at the second."""
+    copy, tries, real = s.target / "red.jpg", [], os.remove
+
+    def remove(path):
+        if str(path) != str(copy):
+            return real(path)
+        tries.append(path)
+        if len(tries) == 1:
+            if meanwhile == "edited":
+                copy.write_bytes(b"edited by another program")
+            elif meanwhile == "a folder":
+                os.rename(copy, s.tmp / "moved.jpg")
+                copy.mkdir()
+            raise PermissionError(errno.EACCES, "in use")
+        real(path)
+
+    def broken(path):
+        raise OSError(errno.EIO, "bad sector")
+        yield
+
+    monkeypatch.setattr(media_transfer, "read_unbuffered", broken)
+    monkeypatch.setattr(media_transfer.os, "remove", remove)
+    s.plan((s.index_phone(), RED))
+    run = s.run()
+    assert results(run) == [("failed", "verify_error")]
+    if meanwhile == "nothing":
+        assert s.names() == {} and len(tries) == 2 and run.files[0].leftover is None
+    else:
+        assert s.names() == {"red.jpg": b"edited by another program" if meanwhile == "edited" else None}
+        assert len(tries) == 1 and run.files[0].leftover == str(copy)
+
+
 def test_a_copy_that_cannot_be_read_back_is_removed(s, monkeypatch):
     def broken(path):
         raise OSError(errno.EIO, "bad sector")

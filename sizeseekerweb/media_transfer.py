@@ -256,14 +256,17 @@ def _state(st: os.stat_result) -> tuple:
 def _remove_own(path: str, state: tuple | None = None) -> bool:
     """Removes a file this module made; False if it is (or may be) still there.
 
-    ``state``: only if it is still exactly that file.
+    ``state``: only if it is still exactly that file, at every try.
     """
-    try:
+    def remove() -> bool:
         st = os.lstat(path)
         if not stat.S_ISREG(st.st_mode) or (state is not None and _state(st) != state):
             return False
-        _patiently(lambda: os.remove(path))  # own part file or own wrong copy in a target folder
+        os.remove(path)  # own part file or own wrong copy in a target folder
         return True
+
+    try:
+        return _patiently(remove)
     except FileNotFoundError:
         return os.path.isdir(os.path.dirname(path))  # else its drive is gone, and the file with it
     except OSError:
@@ -1168,6 +1171,7 @@ class TransferRun:
             if compared not in (None, f.h1):
                 raise Problem("source_changed", "another content than a moment ago")
             self._set_date(f, part)
+            written = _state(os.lstat(part))
             copy = self._rename(f, part, number)
             created = False
         except OSError as exc:
@@ -1175,7 +1179,7 @@ class TransferRun:
         finally:
             if created and not _remove_own(part):
                 f.leftover = part
-        self._verify(f, copy)
+        self._verify(f, copy, written)
 
     @staticmethod
     def _set_date(f: TransferFile, part: str) -> None:
@@ -1203,18 +1207,26 @@ class TransferRun:
             except OSError as exc:
                 raise _target_problem(exc, copy, f.size) from exc
 
-    def _verify(self, f: TransferFile, copy: str) -> None:
-        """H2. A copy that is not proven to be right does not stay, unless someone else changed it."""
-        state = None
+    def _verify(self, f: TransferFile, copy: str, written: tuple) -> None:
+        """H2. A copy that is not proven to be right does not stay, unless someone else changed it.
+
+        ``written``: the state of the part file before it got its name. On FAT that may change the file id,
+        then only the content can tell whose file it is, and a wrong one stays.
+        """
+        state = None  # of the copy, if it is certainly the own one
         proven = False
         try:
-            state = _state(os.lstat(copy))
+            found = _state(os.lstat(copy))
+            if found[2:] != written[2:]:
+                raise Problem("copy_changed")
+            if found == written:
+                state = found
             self._begin("verifying")
             f.h2, checked = self._digest(copy)
-            if checked != state:
+            if checked != found:
                 raise Problem("copy_changed")
             if f.h2 != f.h1:
-                raise Problem("mismatch")
+                raise Problem("copy_changed" if state is None else "mismatch")
             f.copy, f.copy_state = copy, checked
             proven = True
         except OSError as exc:
