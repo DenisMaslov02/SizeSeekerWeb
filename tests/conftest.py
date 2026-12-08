@@ -3,6 +3,7 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
+from sizeseekerweb import media_plan
 from sizeseekerweb.app import create_app
 from sizeseekerweb.indexer import IndexManager
 from sizeseekerweb.media_index import MediaIndexManager
@@ -75,6 +76,12 @@ def isolated_data_dir(tmp_path, monkeypatch):
     # create_app() without an explicit media manager uses system.data_dir():
     # point it at tmp_path so no test ever touches the real %LOCALAPPDATA%.
     monkeypatch.setenv("SIZESEEKERWEB_DATA", str(tmp_path / "appdata"))
+
+
+@pytest.fixture(autouse=True)
+def isolated_user_folder(tmp_path, monkeypatch):
+    # Windows shows phones in the folder of the user: no test may ever look at the real one.
+    monkeypatch.setattr(media_plan, "user_folders", lambda: {str(tmp_path / "profile")})
 
 
 @pytest.fixture

@@ -265,6 +265,7 @@ class BasketStore {
   #refusal(err) {
     if (err.code === "too_many_entries" || err.code === "plan_too_large") return t("mPlanFull", { count: formatNumber(this.#maxEntries) });
     if (["target_not_found", "invalid_target", "not_local"].includes(err.code)) return t("mPlanTargetRefused");
+    if (err.code === "on_phone") return t("mPlanTargetOnPhone");
     return t("mPlanRefused", { message: err.message });
   }
 }

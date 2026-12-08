@@ -14,6 +14,9 @@ The only module that writes, renames or removes anything on the user's drives:
   existing one, and :meth:`TransferManager.rename_folder` gives one another name in the same place. Never on
   a phone, and no folder is ever deleted or replaced.
 
+The folder in which Windows shows the files of phones (:func:`media_plan.on_phone`) is a phone in all of this:
+never a target, and what is copied from there is not deleted.
+
 Every file ends with a status and, if something was in the way,
 a reason (both are codes for the UI):
 
@@ -69,7 +72,15 @@ from pathlib import Path
 
 from . import __version__, wpd
 from .media_index import MediaIndexManager, NotIndexedError, UnknownSourceError
-from .media_plan import PlanError, PlanStore, check_local_drive, check_target_format, path_below
+from .media_plan import (
+    PlanError,
+    PlanStore,
+    check_local_drive,
+    check_pc_folder,
+    check_target_format,
+    on_phone,
+    path_below,
+)
 from .media_preview import PhoneSession
 from .media_sources import NotOnPhoneError, PhoneFiles, is_system_dir, volume_serial
 from .system import PathError, check_path, one_line
@@ -118,6 +129,11 @@ class Problem(Exception):
         super().__init__(reason)
         self.reason, self.status = reason, status
         self.detail = one_line(detail) or (type(detail).__name__ if isinstance(detail, Exception) else "")
+
+
+def _refused(exc: PathError | PlanError, status: str = "failed") -> Problem:
+    """A path that must not be used."""
+    return Problem("on_phone" if exc.code == "on_phone" else "not_local", exc, status)
 
 
 class SourceGone(Exception):
@@ -765,6 +781,8 @@ class _Drive:
         self.state = _state(st)
         f.source_path, f.source_modified, f.source_mtime_ns = path, st.st_mtime, st.st_mtime_ns
         f.source_state = self.state
+        if on_phone(path):
+            f.doubt = "on_phone"
 
     def _lstat(self, path: str) -> os.stat_result:
         try:
@@ -1096,9 +1114,9 @@ class TransferRun:
         self._begin("comparing")
         try:
             check_path(f.target)
-            check_local_drive(f.target)
+            check_pc_folder(f.target)
         except (PathError, PlanError) as exc:
-            raise Problem("not_local", exc, "skipped") from None
+            raise _refused(exc, "skipped") from None
         if not os.path.isdir(f.target):
             raise Problem("target_missing")
         origin.find(f)
@@ -1355,12 +1373,12 @@ def _copy_held(f: TransferFile):
     """The checked copy, which nobody can change, rename or delete until the end of the block."""
     try:
         check_path(f.copy)
-        check_local_drive(f.copy)
+        check_pc_folder(f.copy)
         fd = _patiently(lambda: _hold(f.copy))
     except (FileNotFoundError, NotADirectoryError):
         raise Problem("copy_missing") from None
     except (OSError, PathError, PlanError) as exc:
-        raise Problem("copy_unreadable", exc) from None
+        raise Problem("on_phone" if getattr(exc, "code", None) == "on_phone" else "copy_unreadable", exc) from None
     try:
         _check_copy(f)  # after opening it: the path cannot lead to another file any more
         yield
@@ -1390,9 +1408,9 @@ class _ToBin:
         path = f.source_path
         try:
             check_path(path)
-            check_local_drive(path)
+            check_pc_folder(path)
         except (PathError, PlanError) as exc:
-            raise Problem("not_local", exc) from None
+            raise _refused(exc) from None
         st = self.drive._lstat(path)
         if not stat.S_ISREG(st.st_mode):
             raise Problem("not_a_file")
@@ -1849,7 +1867,7 @@ def _check_folder(path: str) -> None:
     try:
         check_path(path)
         check_target_format(path)
-        check_local_drive(path)
+        check_pc_folder(path)
     except PathError as exc:
         raise TransferError(exc.code, str(exc), 400) from None
     except PlanError as exc:
@@ -1868,9 +1886,12 @@ def _check_folder(path: str) -> None:
 def _child(parent: str, name: str) -> str:
     """The path of ``name``, which was checked before, in ``parent``."""
     try:
-        return check_target_format(os.path.join(parent, name))
+        path = check_target_format(os.path.join(parent, name))
     except PlanError:
         raise TransferError("path_too_long", "The path gets too long", 400) from None
+    if on_phone(path):
+        raise TransferError("on_phone", "Windows uses this folder for phones", 400)
+    return path
 
 
 def _folder_error(exc: OSError, path: str) -> TransferError:
@@ -1989,7 +2010,7 @@ class TransferManager:
         for target in dict.fromkeys(f.target for f in prepared.files):
             try:
                 check_target_format(target)
-                check_local_drive(target)
+                check_pc_folder(target)
                 volumes[target] = volume = os.stat(target).st_dev
                 existing[target] = _sizes(target)
                 free = shutil.disk_usage(target).free
@@ -2310,12 +2331,12 @@ def _clean_part(run_id: str, path: str, volume) -> str:
     except PlanError:
         return "refused"
     try:
-        check_local_drive(folder)
+        check_pc_folder(folder)
         if not os.path.isdir(folder) or volume_serial(folder) != volume:
             return "later"
         st = os.lstat(path)
     except PlanError:
-        return "later"  # another drive has the letter now
+        return "later"  # another drive has the letter now, or a link leads to a phone
     except FileNotFoundError:
         return "gone"
     except OSError:

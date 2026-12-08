@@ -2356,6 +2356,7 @@ const FOLDER_ERRORS = {
   drive_root: "mFolderDrive",
   link_folder: "mFolderLink",
   system_folder: "mFolderSystem",
+  on_phone: "mFolderOnPhone",
   app_folder: "mFolderApp",
   folder_in_use: "mFolderInUse",
   folder_locked: "mFolderLocked",

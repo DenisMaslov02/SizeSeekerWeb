@@ -12,6 +12,7 @@ from sizeseekerweb.media_preview import DEVICE_FAILED, INDEX_OUTDATED, SOURCE_GO
 
 MEDIA_JS = (STATIC_DIR / "media.js").read_text(encoding="utf-8")
 APP_JS = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+BASKET_JS = (STATIC_DIR / "basket.js").read_text(encoding="utf-8")
 I18N_JS = (STATIC_DIR / "i18n.js").read_text(encoding="utf-8")
 
 
@@ -84,10 +85,16 @@ def test_every_reason_why_a_folder_is_not_created_or_renamed_has_a_text():
         media_transfer.TransferManager.create_folder, media_transfer.TransferManager.rename_folder, PlanStore.follow_rename))
     codes = set(re.findall(r'(?:refuse|TransferError|PlanError|: )\("(\w+)"', python)) - {"folder_error"}  # says it itself
     codes |= {"invalid_path", "not_local"}  # of system.check_path
+    assert "on_phone" in codes
     assert {"name_empty", "name_exists", "folder_in_use", "folder_locked", "plan_not_saved", "drive_root"} <= codes
     assert codes - {"renamed_not_saved"} == known.keys() - {"basket_not_saved"}
     assert 'err.code !== "renamed_not_saved"' in MEDIA_JS and texts("mFolderRenamedNotSaved")
     assert len(set(known.values())) == len(known) and all(texts(key) for key in known.values())
+
+
+def test_a_target_on_a_phone_is_refused_with_a_text_of_its_own():
+    assert 'if (err.code === "on_phone") return t("mPlanTargetOnPhone");' in BASKET_JS
+    assert all(text != other for text, other in zip(texts("mPlanTargetOnPhone"), texts("mPlanTargetRefused")))
 
 
 def test_texts_for_creating_and_renaming_folders():

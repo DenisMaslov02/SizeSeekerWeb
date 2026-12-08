@@ -39,7 +39,7 @@ from .media_names import date_unreliable, media_kind, natural_key, sort_entries
 from .media_preview import NotCachedError
 from .media_sources import FILE_ATTRIBUTE_HIDDEN, SKIPPED_DRIVE_TYPES, drive_type, is_system_dir
 from .scanner import normalize_path
-from .system import PathError, check_path, one_line, volume_label
+from .system import PathError, check_path, one_line, user_folders, volume_label
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +54,7 @@ MAX_TOKENS = 20_000            # all tokens together, the oldest go first
 MAX_FILES = 5_000              # media files listed per target folder
 SUMMARY_SECONDS = 1.5          # a summary counts no longer than this ...
 SUMMARY_ENTRIES = 20_000       # ... and no more files and folders than this
+PHONES = "CrossDevice"         # in the folder of the user, see on_phone()
 
 REQUIRED = {"source", "path", "name", "size", "kind", "source_name"}
 OPTIONAL = {"added_at", "target"}
@@ -95,6 +96,34 @@ def check_local_drive(path: str) -> None:
         raise PlanError("not_local", "Only folders on local drives")
     if not _on_drive(os.path.realpath(path)):
         raise PlanError("not_local", "Only folders on local drives")
+
+
+def on_phone(path: str) -> bool:
+    """Is ``path`` the folder in which Windows 11 shows the files of phones, or in it, however it is spelled or linked?
+
+    It looks like any folder of the PC, but what is there is on the phone: a file found there is no copy of
+    the one on the phone, it is that one. Lists nothing. For paths that passed check_local_drive().
+    """
+    ways = {path, *(_resolved(str(p)) for p in (Path(path), *Path(path).parents))}  # a link may lead out again
+    folders = {os.path.join(_resolved(folder), PHONES) for folder in user_folders()}
+    if not folders:  # nobody knows where it is: the name has to do
+        return any(os.path.normcase(PHONES) in os.path.normcase(way).split(os.sep) for way in ways)
+    folders |= {_resolved(folder) for folder in folders}
+    return any(path_below(way, folder) is not None for way in ways for folder in folders)
+
+
+def _resolved(path: str) -> str:
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return path
+
+
+def check_pc_folder(path: str) -> None:
+    """For everything that is written to or deleted from: a local drive, and not a phone that looks like one."""
+    check_local_drive(path)
+    if on_phone(path):
+        raise PlanError("on_phone", "This is on a phone, only folders of the PC are possible")
 
 
 def _encodable(text: str) -> bool:
@@ -202,15 +231,15 @@ class PlanStore:
     def replace(self, body: bytes) -> int:
         """Validate and store a whole plan; the number of entries.
 
-        Target folders that are new in the plan must exist. Those stored before
-        may be missing: otherwise an unplugged target drive would block every
-        other change of the basket.
+        Target folders that are new in the plan must exist and not be on a phone.
+        Those stored before may be missing: otherwise an unplugged target drive would
+        block every other change of the basket. :mod:`media_transfer` checks all again.
         """
         entries = parse_plan(body)
         with self._lock:
             known = {e["target"] for e in self._entries}
             for target in {e["target"] for e in entries} - known - {None}:
-                check_local_drive(target)
+                check_pc_folder(target)
                 if not os.path.isdir(target):
                     raise PlanError("target_not_found", f"Target folder not found: {target}", 404)
             self._write(entries)

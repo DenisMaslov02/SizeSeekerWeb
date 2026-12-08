@@ -59,6 +59,21 @@ def data_dir() -> Path:
     return path
 
 
+def user_folders() -> set[str]:
+    """The folder of the user (``C:\\Users\\name``), as Windows knows it and as the environment says."""
+    folders = {os.path.expanduser("~")}
+    if sys.platform == "win32":
+        import ctypes
+        import uuid
+
+        profile = uuid.UUID("{5E6C858F-0E22-4760-9AFE-EA3317B67173}").bytes_le  # FOLDERID_Profile
+        found = ctypes.c_wchar_p()
+        if ctypes.windll.shell32.SHGetKnownFolderPath(profile, 0, None, ctypes.byref(found)) == 0 and found.value:
+            folders.add(found.value)
+        ctypes.windll.ole32.CoTaskMemFree(found)
+    return {folder for folder in folders if os.path.isabs(folder)}
+
+
 def list_drive_roots() -> list[str]:
     if hasattr(os, "listdrives"):  # Windows, Python 3.12+
         try:
