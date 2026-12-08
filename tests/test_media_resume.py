@@ -643,7 +643,8 @@ def test_main_starts_and_stops_the_watcher(monkeypatch):
             time.sleep(0.2)
 
     previews = SimpleNamespace(watch=lambda: events.append("watch"), stop_watching=lambda: events.append("stop"))
-    app = SimpleNamespace(state=SimpleNamespace(media=SimpleNamespace(previews=previews)))
+    transfers = SimpleNamespace(clean_up_in_background=lambda: events.append("clean up"))
+    app = SimpleNamespace(state=SimpleNamespace(media=SimpleNamespace(previews=previews, transfers=transfers)))
     monkeypatch.setattr(main_module, "setup_logging", lambda to_console: None)
     monkeypatch.setattr(main_module, "running_instance", lambda port: False)
     monkeypatch.setattr(main_module, "port_free", lambda port: True)
@@ -652,7 +653,7 @@ def test_main_starts_and_stops_the_watcher(monkeypatch):
     monkeypatch.setattr("sizeseekerweb.app.create_app", lambda port: app)
     monkeypatch.setattr("sizeseekerweb.app.scan_on_start", lambda app: False)
     assert main_module.main(["--no-browser", "--no-tray"]) == 0
-    assert events == ["watch", "stop"]
+    assert events == ["watch", "clean up", "stop"]
 
 
 # ---------------------------------------------------------------- the device list

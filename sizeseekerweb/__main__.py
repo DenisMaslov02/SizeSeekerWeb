@@ -106,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     if scan_on_start(app):
         log.info("scanning all drives on start")
     app.state.media.previews.watch()  # goes on with missing previews
+    app.state.media.transfers.clean_up_in_background()  # unfinished copies of a run that broke off
 
     if not args.no_browser:
         webbrowser.open(url)
