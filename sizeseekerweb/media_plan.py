@@ -3,6 +3,8 @@
 Nothing here copies, moves, creates, renames or deletes media or target
 folders - the plan is only remembered. The one file written is
 ``<data dir>/media/plan.json`` (plus its temp file next to it).
+When :mod:`media_transfer` renames a target folder, the plan follows
+(:meth:`PlanStore.follow_rename`).
 
 :class:`TargetBrowser` lists target folders read-only. Preview tiles of the
 files found there are handed out by random, short-lived tokens, so that no
@@ -37,7 +39,7 @@ from .media_names import date_unreliable, media_kind, natural_key, sort_entries
 from .media_preview import NotCachedError
 from .media_sources import FILE_ATTRIBUTE_HIDDEN, SKIPPED_DRIVE_TYPES, drive_type, is_system_dir
 from .scanner import normalize_path
-from .system import PathError, check_path, volume_label
+from .system import PathError, check_path, one_line, volume_label
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +104,14 @@ def _encodable(text: str) -> bool:
     except UnicodeEncodeError:
         return False
     return True
+
+
+def path_below(path: str, folder: str) -> list[str] | None:
+    """The names that lead from ``folder`` to ``path`` ([]: it is the folder itself), None if it is somewhere
+    else. Only whole names count (``Foto`` is not above ``Fotos``), on Windows without regard to case."""
+    names, above = ([name for name in p.split(os.sep) if name] for p in (path, folder))
+    same = [os.path.normcase(n) for n in names[:len(above)]] == [os.path.normcase(n) for n in above]
+    return names[len(above):] if same else None
 
 
 # ---------------------------------------------------------------- validation
@@ -206,6 +216,43 @@ class PlanStore:
             self._write(entries)
             self._entries = entries
         return len(entries)
+
+    def follow_rename(self, old: str, new: str, rename) -> int:
+        """Renames a folder and takes the target folders at or below ``old`` along; the number of entries.
+
+        ``rename(old, new)`` does it on the disk (see :mod:`media_transfer`), and nobody can read or replace
+        the plan meanwhile. If the plan cannot be stored, the folder gets its old name back.
+        """
+        with self._lock:
+            real = os.path.realpath(old)
+            moved = {}  # target -> what it is called afterwards
+            for target in {e["target"] for e in self._entries} - {None}:
+                rest = path_below(target, old)
+                if rest is None:  # spelled in another way, e.g. behind a link?
+                    rest = path_below(os.path.realpath(target), real)
+                if rest is not None:
+                    moved[target] = os.path.join(new, *rest)
+            for target in moved.values():
+                check_target_format(target)  # or the stored plan could not be read any more
+            count = sum(e["target"] in moved for e in self._entries)
+            entries = [{**e, "target": moved.get(e["target"], e["target"])} for e in self._entries]
+            rename(old, new)
+            if entries != self._entries:
+                try:
+                    self._write(entries)
+                except Exception:
+                    log.exception("could not write the plan, the folder gets its old name back")
+                    try:
+                        rename(new, old)
+                    except OSError:
+                        log.exception("%s could not be called %s again", one_line(new), one_line(old))
+                        self._entries = entries  # what is true on the disk; stored with the next change
+                        raise PlanError("renamed_not_saved", "The folder was renamed, but the plan could not be "
+                                        "written to the data folder", 500) from None
+                    raise PlanError("plan_not_saved", "The plan could not be written to the data folder, "
+                                    "the folder kept its name", 500) from None
+                self._entries = entries
+        return count
 
     def _write(self, entries: list[dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)  # <data dir>/media only

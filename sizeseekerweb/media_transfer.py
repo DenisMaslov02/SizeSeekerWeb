@@ -9,7 +9,10 @@ The only module that writes, renames or removes anything on the user's drives:
 * removed are only these part files and an own copy that turned out to be wrong;
 * originals are only read by a run. :class:`Deletion` puts those on drives of the PC into the
   recycle bin, and has those on a phone, where there is none, deleted by
-  :meth:`wpd.DeletingDevice.delete_object`.
+  :meth:`wpd.DeletingDevice.delete_object`;
+* for the target folders the user wants, :meth:`TransferManager.create_folder` makes one new folder in an
+  existing one, and :meth:`TransferManager.rename_folder` gives one another name in the same place. Never on
+  a phone, and no folder is ever deleted or replaced.
 
 Every file ends with a status and, if something was in the way,
 a reason (both are codes for the UI):
@@ -58,6 +61,7 @@ import stat
 import sys
 import threading
 import time
+import unicodedata
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -65,9 +69,9 @@ from pathlib import Path
 
 from . import __version__, wpd
 from .media_index import MediaIndexManager, NotIndexedError, UnknownSourceError
-from .media_plan import PlanError, PlanStore, check_local_drive, check_target_format
+from .media_plan import PlanError, PlanStore, check_local_drive, check_target_format, path_below
 from .media_preview import PhoneSession
-from .media_sources import NotOnPhoneError, PhoneFiles, volume_serial
+from .media_sources import NotOnPhoneError, PhoneFiles, is_system_dir, volume_serial
 from .system import PathError, check_path, one_line
 
 log = logging.getLogger(__name__)
@@ -95,7 +99,8 @@ ORIGINALS = (*UNFINISHED, "recycled", "deleted", "kept", "still_there", "unconfi
 
 
 class TransferError(RuntimeError):
-    """A run cannot be started; ``code`` is for the API, ``info`` goes into the answer as well."""
+    """A run cannot be started, a folder not be created or renamed; ``code`` is for the API, ``info`` goes
+    into the answer as well."""
 
     def __init__(self, code: str, message: str, status: int = 409, **info) -> None:
         super().__init__(message)
@@ -1805,16 +1810,94 @@ def _may_be_saved(f: TransferFile, existing: dict[str, int]) -> bool:
             return True
 
 
+# ---------------------------------------------------------------- target folders
+def check_folder_name(name: str) -> None:
+    """May a folder be called that? TransferError if not: a name is never shortened or changed instead."""
+    def refuse(code: str, message: str):
+        raise TransferError(code, message, 400)
+
+    if not name.strip():
+        refuse("name_empty", "The name is empty")
+    if any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") for c in name):
+        refuse("name_control_character", "The name contains control characters")
+    if _FORBIDDEN.search(name):
+        refuse("name_forbidden_character", 'Not allowed in names: \\ / : * ? " < > |')
+    if name.startswith(" "):
+        refuse("name_leading_space", "The name starts with a space")
+    if name.endswith((".", " ")):  # "." and ".." as well
+        refuse("name_trailing", "The name ends with a dot or a space")
+    if _RESERVED.fullmatch(name):
+        refuse("name_reserved", "Windows uses this name itself")
+    if len(name.encode("utf-16-le")) // 2 > MAX_NAME:
+        refuse("name_too_long", f"The name is longer than {MAX_NAME} characters")
+
+
+def _check_folder(path: str) -> None:
+    """An existing folder on a local drive that does not belong to Windows; TransferError if not."""
+    try:
+        check_path(path)
+        check_target_format(path)
+        check_local_drive(path)
+    except PathError as exc:
+        raise TransferError(exc.code, str(exc), 400) from None
+    except PlanError as exc:
+        raise TransferError("invalid_path" if exc.code == "invalid_target" else exc.code, exc.message, 400) from None
+    if not os.path.isdir(path):
+        raise TransferError("not_found", "Folder not found", 404)
+    try:
+        system = any(is_system_dir(p) for way in (Path(path), Path(os.path.realpath(path)))
+                     for p in (way, *way.parents) if p.name)  # not the drive itself, which is marked like that
+    except OSError as exc:
+        raise _folder_error(exc, path) from None
+    if system:
+        raise TransferError("system_folder", "This folder belongs to Windows", 400)
+
+
+def _child(parent: str, name: str) -> str:
+    """The path of ``name``, which was checked before, in ``parent``."""
+    try:
+        return check_target_format(os.path.join(parent, name))
+    except PlanError:
+        raise TransferError("path_too_long", "The path gets too long", 400) from None
+
+
+def _folder_error(exc: OSError, path: str) -> TransferError:
+    """Why the folder ``path`` could not be made."""
+    reason = "name_exists" if isinstance(exc, FileExistsError) else _target_problem(exc, path).reason
+    code, message, status = {
+        "name_exists": ("name_exists", "There is something with this name already", 409),
+        "target_missing": ("not_found", "Folder not found", 404),
+        "path_too_long": ("path_too_long", "The path gets too long", 400),
+        "target_not_writable": ("target_not_writable", "No permission to write here", 403),
+        "insufficient_space": ("insufficient_space", "The drive is full", 507),
+    }.get(reason, ("folder_error", f"Windows reports: {one_line(exc.strerror or exc)}", 500))
+    return TransferError(code, message, status)
+
+
+def _rename_folder(old: str, new: str) -> None:
+    """FileExistsError if the name is taken. ``fotos`` -> ``Fotos`` is no other name for Windows."""
+    if os.path.normcase(old) != os.path.normcase(new) and os.path.lexists(new):
+        raise FileExistsError(errno.EEXIST, "exists", new)
+    _patiently(lambda: os.rename(old, new))  # a folder -> its new name next to it; never replaces on Windows
+
+
+def _related(a: str, b: str) -> bool:
+    """Is one of the folders the other one or above it, however they are spelled?"""
+    return any(path_below(x, y) is not None or path_below(y, x) is not None
+               for x in {a, os.path.realpath(a)} for y in {b, os.path.realpath(b)})
+
+
 # ---------------------------------------------------------------- manager
 class TransferManager:
-    """At most one run or deletion at a time. Registers itself as ``media.transfers``."""
+    """At most one run or deletion at a time, and no folder is renamed meanwhile that it uses.
+    Registers itself as ``media.transfers``."""
 
     def __init__(self, media: MediaIndexManager, plan: PlanStore) -> None:
         self.media, self.plan = media, plan
         self.folder = media.base / "runs"
         self.run: TransferRun | None = None
         self._thread: threading.Thread | None = None
-        self._lock = threading.Lock()  # starting a run or a deletion
+        self._lock = threading.Lock()  # starting a run or a deletion, renaming a folder
         media.transfers = self
 
     def _running(self) -> bool:
@@ -2089,6 +2172,59 @@ class TransferManager:
             return (self.folder / (run_id + LOG_SUFFIX)).read_bytes()
         except FileNotFoundError:
             return None
+
+    # -- target folders
+    def create_folder(self, parent: str, name: str) -> dict:
+        """Makes exactly one folder, in one that exists."""
+        _check_folder(parent)
+        check_folder_name(name)
+        path = _child(parent, name)
+        try:
+            os.mkdir(path)  # new target folder, wanted by the user; fails if there is anything with this name
+        except OSError as exc:
+            raise _folder_error(exc, path) from None
+        log.info("created the folder %s", one_line(path))
+        return {"path": path, "name": name}
+
+    def rename_folder(self, path: str, name: str) -> dict:
+        """Gives a folder another name. Files planned for it or a folder below follow: ``moved`` is their number."""
+        _check_folder(path)
+        if os.path.dirname(path) == path or os.path.ismount(path):
+            raise TransferError("drive_root", "Drives cannot be renamed here", 400)
+        if os.path.islink(path) or os.path.isjunction(path):
+            raise TransferError("link_folder", "Links cannot be renamed here", 400)
+        if _related(path, str(self.media.base.parent)):
+            raise TransferError("app_folder", "SizeSeekerWeb keeps its own data there", 400)
+        check_folder_name(name)
+        new = _child(os.path.dirname(path), name)
+        with self._lock:  # a run that starts afterwards finds the new paths in the plan
+            if any(_related(path, folder) for folder in self._folders_in_use()):
+                raise TransferError("folder_in_use", "Files are being copied or deleted there right now")
+            try:
+                moved = self.plan.follow_rename(path, new, _rename_folder)
+            except PlanError as exc:
+                if exc.code == "invalid_target":
+                    raise TransferError("path_too_long", "The path of a planned target gets too long", 400) from None
+                raise TransferError(exc.code, exc.message, exc.status) from None
+            except PermissionError:
+                raise TransferError("folder_locked", "Windows refuses that: no permission, or another program uses "
+                                    "the folder or a file in it") from None
+            except OSError as exc:
+                raise (_folder_error(exc, new) if os.path.lexists(path)
+                       else TransferError("not_found", "Folder not found", 404)) from None
+        log.info("renamed the folder %s to %s, %d planned files", one_line(path), one_line(name), moved)
+        return {"path": new, "name": name, "moved": moved}
+
+    def _folders_in_use(self) -> set[str]:
+        """Where the run or deletion that is going on reads and writes."""
+        if not (self._running() or self._deleting()):
+            return set()
+        folders = {f.target for f in self.run.files}
+        for f in self.run.files:
+            source = self.run.sources.get(f.source)
+            if f.source_type == "local" and source is not None:
+                folders.add(os.path.join(source.path, *f.path.split("/")[:-1]))
+        return folders
 
     # -- part files of runs that broke off
     def clean_up_in_background(self) -> threading.Thread:

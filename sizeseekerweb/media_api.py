@@ -10,6 +10,7 @@ that is not plainly relative a 400. Files in target folders are not indexed;
 their tiles are served for tokens issued by ``browse``, never for a path.
 ``POST /api/media/runs`` copies what the stored plan says, and ``POST /api/media/runs/{id}/delete``
 deletes originals of exactly that run, named by their numbers, see :mod:`media_transfer`.
+``POST`` and ``PATCH /api/media/browse/folder`` create and rename a single target folder, also there.
 """
 
 from __future__ import annotations
@@ -70,6 +71,16 @@ class FileBody(BaseModel):
 
 class RunBody(BaseModel):
     mode: Literal["copy", "move"]
+
+
+class NewFolderBody(BaseModel):
+    parent: str
+    name: str
+
+
+class RenameBody(BaseModel):
+    path: str
+    name: str
 
 
 def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
@@ -279,12 +290,6 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     def browse_thumb(request: Request, token: str = Query(..., max_length=64)):
         return jpeg(request, *call(lambda: browser.thumb(token)))
 
-    # ------------------------------------------------------------ copying and checking
-    @router.get("/runs/check")
-    def check_run():
-        """What starting a run would do right now. Changes nothing."""
-        return transfers.check()
-
     def transfer(fn):
         try:
             return fn()
@@ -292,6 +297,21 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
             refused = error(exc.status, exc.code, exc.message)
             refused.detail.update(exc.info)  # e.g. the drives without enough space
             raise refused from None
+
+    @router.post("/browse/folder", status_code=201)
+    def create_folder(body: NewFolderBody):
+        return transfer(lambda: transfers.create_folder(body.parent, body.name))
+
+    @router.patch("/browse/folder")
+    def rename_folder(body: RenameBody):
+        """The plan follows: ``moved`` is the number of files whose target changed with it."""
+        return transfer(lambda: transfers.rename_folder(body.path, body.name))
+
+    # ------------------------------------------------------------ copying and checking
+    @router.get("/runs/check")
+    def check_run():
+        """What starting a run would do right now. Changes nothing."""
+        return transfers.check()
 
     @router.post("/runs", status_code=202)
     def start_run(body: RunBody):
