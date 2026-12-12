@@ -19,7 +19,10 @@ It is the web successor of [SizeSeeker](https://github.com/DenisMaslov02/sizesee
   the folder in SizeSeekerWeb
 - **Duplicates** found automatically after indexing: copied folders (matched by their contents, so
   "Project - Kopie" is found too) and files with the same name and size, 1 MB and up, sorted by wasted space.
-  "Check contents" compares checksums per group and recognises hard links. Nothing is deleted by the app.
+  "Check contents" compares checksums per group and recognises hard links. The duplicate search only shows what it
+  finds, it never deletes anything.
+- **Media gallery**: collect pictures and videos from drives, SD cards and phones, give them target folders, then copy
+  or move them with every copy checked – see [below](#media-gallery)
 - **Drive overview** with free/used space for every drive, **"Scan all"** to pre-scan all local disks one
   after another (folders then open instantly), and an option to do that automatically whenever the app starts –
   handy for slow HDDs
@@ -33,6 +36,46 @@ It is the web successor of [SizeSeeker](https://github.com/DenisMaslov02/sizesee
 - **Tray icon** with "Open" and "Quit"
 
 Colors of the percentage bars follow the original SizeSeeker: up to 10 % green, above 10 % blue, from 80 % red.
+
+## Media gallery
+
+The "Media" area brings pictures and videos from A to B in three steps. Nothing is copied before you start it in step 3.
+
+1. **Collect** – open a source: a drive, an SD card, a phone connected by USB (MTP) or any folder of the PC you add.
+   Index it once, then browse tiles with previews and put files into the basket, also from several folders and sources.
+   In the details of a video, **Play** shows it in the page and **Open in Windows player** in the default program for
+   its type, which also helps with formats the browser cannot play. A video on a phone is transferred to the PC first,
+   with progress and cancel; the two watched last stay there until the next start of the app. Nothing changes on the phone.
+   The details also show six stills of the video. For drives and folders of the PC they are made in the background once
+   all tiles are there. That can take hours; it pauses while files are copied or a video is played, and can be cancelled
+   and continued. For a video on a phone they are made when you ask for them.
+2. **Distribute** – give the files in the basket a target folder by clicking or dragging. You can look into target
+   folders, create new ones and rename them; files that are planned for a renamed folder follow. Targets are always
+   folders on drives of the PC, never on a phone.
+3. **Review & run** – shows the plan for every target folder and the free space before and after. The run cannot start
+   if a drive does not have enough space. Choose what happens to the originals:
+
+- **Copy** (the default): the originals stay where they are. Every copy is read back from the disk after writing and
+  compared with the original by checksum (SHA-256). It keeps the modification date. Existing files are never overwritten:
+  if the folder has a file with the same name and the same content, the file counts as saved already; with another
+  content, the copy becomes `Name (1).jpg`. Repeating a run therefore only copies what is missing.
+- **Move**: first the same as copying, and nothing is deleted meanwhile. Originals on a phone are read a second time and
+  compared again. Only when that run got to its end, the app asks whether to delete the originals that have a checked
+  copy, and you have to type `LÖSCHEN` to confirm. Right before each original is deleted, the app makes sure that it and
+  its copy have not changed. Whenever there is any doubt, the original stays, and the result says why.
+
+| Originals on | are deleted |
+|---|---|
+| a phone | **for good** – phones have no recycle bin |
+| a drive of the PC | into the Windows recycle bin; if the drive has none or it is too full, the original stays |
+
+A run goes on when you close the page, and the page shows it again when you come back. "Cancel" ends it after the current
+file, "Cancel at once" in the middle of it; the unfinished copy is removed. Originals can only be deleted right after
+their own run: not after another run, and not after the app was restarted.
+
+Every run writes a **log** with the source, target, checksums and result of every file and of every deletion. It is linked
+in the result and kept as `%LOCALAPPDATA%\SizeSeekerWeb\media\runs\<run id>.jsonl` (one JSON object per line); the app
+itself never deletes it (uninstalling does). Without a log nothing is copied or deleted.
 
 ## Install (Windows)
 
@@ -71,6 +114,25 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 
 This creates `dist\SizeSeekerWeb\` (PyInstaller, no console window) and `dist\SizeSeekerWeb-Setup-<version>.exe`
 (Inno Setup). Pushing a tag like `v1.0.0` builds the installer in GitHub Actions and attaches it to a release.
+
+### ffmpeg (video previews)
+
+The media gallery uses **ffmpeg/ffprobe** for video tiles, durations and stills. The installer bundles a pinned
+**LGPL** build (no `--enable-gpl`, no `--enable-nonfree`) for win64 from
+[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) (formerly BtbN/FFmpeg-Builds):
+release `autobuild-2026-11-30-12-45`, archive `ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip` (FFmpeg 9.1 branch,
+commit `b19b76de55`). FFmpeg is licensed under the LGPL v3 (`--enable-version3`); its license text ships as
+`ffmpeg\LICENSE.txt` next to the executables, and the source code is available from <https://ffmpeg.org/> and the
+FFmpeg-Builds release above. ffmpeg runs as a separate program; SizeSeekerWeb only calls it.
+
+`packaging\build.ps1` downloads that archive, checks its SHA256 (the build stops on a mismatch), and extracts
+`ffmpeg.exe`, `ffprobe.exe` and `LICENSE.txt` into `packaging\ffmpeg\` (not in git; skipped when the pinned version is
+already there). Version, file name and checksum are constants at the top of the script.
+
+**Developers:** run `powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -FfmpegOnly` once; the app finds
+`packaging\ffmpeg\` when run from source. Otherwise ffmpeg/ffprobe on `PATH` are used. Without any ffmpeg the app works
+as before, only videos get no previews (`GET /api/media/previews` shows `"ffmpeg": false`). Tests that need ffmpeg are
+skipped when none is found.
 
 ## How it works
 
@@ -121,7 +183,28 @@ web page you visit cannot start scans or open Explorer windows. A strict Content
 | POST | `/api/duplicates/{id}/verify` | compare the contents of one group |
 | GET / DELETE | `/api/duplicates/verify` | progress / cancel of the running check |
 
-POST/DELETE requests need the header `X-SizeSeeker: 1`.
+Media gallery, plan, target folders and runs:
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/media/play?source=&path=` | can the video be played now, or does it have to be transferred from the phone first |
+| POST | `/api/media/play` `{"source", "path"}` | transfer a video from a phone for playing |
+| GET / DELETE | `/api/media/frames/job` | progress / cancel of the transfer |
+| GET | `/api/media/video?source=&path=` | the video itself, also in parts (`Range`) |
+| POST | `/api/media/open` `{"source", "path"}` | open the video in the default program of Windows; only videos |
+| GET / PUT | `/api/media/plan` | the basket with the target folder of every file |
+| GET | `/api/media/browse?path=` | subfolders, pictures and videos of a target folder |
+| POST | `/api/media/browse/folder` `{"parent", "name"}` | create a target folder |
+| PATCH | `/api/media/browse/folder` `{"path", "name"}` | rename a target folder; the plan follows |
+| GET | `/api/media/runs/check` | what a run would do now: files, skipped files, space needed and free |
+| POST | `/api/media/runs` `{"mode": "copy"\|"move"}` | copy and check what the stored plan says; deletes nothing |
+| GET / DELETE | `/api/media/runs/current` | progress / cancel after the current file (`?now=true`: at once) |
+| GET | `/api/media/runs/current/files?since=&limit=` | files of the run that changed after the revision `since` |
+| GET | `/api/media/runs/{id}/log` | log of a run |
+| GET | `/api/media/runs/{id}/delete` | which originals of a finished move can be deleted, and how |
+| POST | `/api/media/runs/{id}/delete` `{"confirm": "LÖSCHEN", "files": [1, 2]}` | delete these originals |
+
+All requests other than GET need the header `X-SizeSeeker: 1`.
 
 ## Tests
 

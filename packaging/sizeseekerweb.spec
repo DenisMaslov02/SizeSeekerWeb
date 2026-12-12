@@ -3,11 +3,21 @@
 from pathlib import Path
 
 ROOT = Path(SPECPATH).parent
+FFMPEG = ROOT / "packaging" / "ffmpeg"  # filled by packaging/build.ps1 (pinned LGPL build)
+
+missing = [n for n in ("ffmpeg.exe", "ffprobe.exe", "LICENSE.txt") if not (FFMPEG / n).is_file()]
+if missing:
+    raise SystemExit(f"packaging/ffmpeg is missing {', '.join(missing)} - run packaging/build.ps1")
 
 a = Analysis(
     [str(ROOT / "packaging" / "launcher.py")],
     pathex=[str(ROOT)],
-    datas=[(str(ROOT / "sizeseekerweb" / "static"), "sizeseekerweb/static")],
+    # video previews: found by media_preview.tool_dirs() in <_MEIPASS>/ffmpeg
+    binaries=[(str(FFMPEG / "ffmpeg.exe"), "ffmpeg"), (str(FFMPEG / "ffprobe.exe"), "ffmpeg")],
+    datas=[
+        (str(ROOT / "sizeseekerweb" / "static"), "sizeseekerweb/static"),
+        (str(FFMPEG / "LICENSE.txt"), "ffmpeg"),
+    ],
     hiddenimports=["pystray._win32"],
     excludes=["tkinter", "unittest", "pytest"],
     noarchive=False,

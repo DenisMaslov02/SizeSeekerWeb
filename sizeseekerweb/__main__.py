@@ -73,6 +73,25 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def make_server(app, port: int):
+    """Build the uvicorn server for the app."""
+    import uvicorn
+
+    # Selector loop instead of the Windows default (Proactor): when Chrome drops a video
+    # connection mid-send on a seek, Proactor raises ConnectionResetError in
+    # _call_connection_lost, skips the cleanup and the server never finishes closing.
+    config = uvicorn.Config(
+        app,
+        host=HOST,
+        port=port,
+        log_config=None,
+        access_log=False,
+        lifespan="off",
+        loop="asyncio:SelectorEventLoop",
+    )
+    return uvicorn.Server(config)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     setup_logging(to_console=args.no_tray)
@@ -86,13 +105,10 @@ def main(argv: list[str] | None = None) -> int:
         show_error(f"Port {args.port} is used by another program.\nStart with --port <number> or set SIZESEEKERWEB_PORT.")
         return 1
 
-    import uvicorn
-
     from .app import create_app, scan_on_start
 
     app = create_app(args.port)
-    config = uvicorn.Config(app, host=HOST, port=args.port, log_config=None, access_log=False, lifespan="off")
-    server = uvicorn.Server(config)
+    server = make_server(app, args.port)
     thread = threading.Thread(target=server.run, name="sizeseeker-server", daemon=True)
     thread.start()
 
@@ -105,6 +121,8 @@ def main(argv: list[str] | None = None) -> int:
     log.info("SizeSeekerWeb %s listening on %s", __version__, url)
     if scan_on_start(app):
         log.info("scanning all drives on start")
+    app.state.media.previews.watch()  # goes on with missing previews
+    app.state.media.transfers.clean_up_in_background()  # unfinished copies of a run that broke off
 
     if not args.no_browser:
         webbrowser.open(url)
@@ -120,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
 
         run_tray(url)  # blocks until "Quit"
 
+    app.state.media.previews.stop_watching()
     server.should_exit = True
     thread.join(10)
     log.info("stopped")

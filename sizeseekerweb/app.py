@@ -13,6 +13,8 @@ from pydantic import BaseModel, StrictBool
 from . import __version__, system
 from .duplicates import VerifyBusyError
 from .indexer import IndexBusyError, IndexManager, NotIndexedError, local_drive_roots
+from .media_api import media_router
+from .media_index import MediaIndexManager
 from .settings import Settings
 from .scanner import ScanBusyError, ScanManager, normalize_path, norm_key
 
@@ -34,8 +36,10 @@ def _error(status: int, code: str, message: str) -> HTTPException:
 
 
 def _checked_dir(path: str) -> str:
-    if not path or not os.path.isabs(path):
-        raise _error(400, "invalid_path", "Path must be absolute")
+    try:
+        system.check_path(path)
+    except system.PathError as exc:
+        raise _error(400, exc.code, str(exc)) from None
     path = normalize_path(path)
     if not os.path.isdir(path):
         raise _error(404, "not_found", "Folder not found")
@@ -47,8 +51,9 @@ class SettingsBody(BaseModel):
 
 
 def create_app(port: int, manager: ScanManager | None = None, index: IndexManager | None = None,
-               settings: Settings | None = None, scan_roots=None) -> FastAPI:
+               settings: Settings | None = None, scan_roots=None, media: MediaIndexManager | None = None) -> FastAPI:
     manager = manager or ScanManager()
+    media = media or MediaIndexManager(system.data_dir())
     index = index or IndexManager(system.data_dir())
     settings = settings or Settings(system.data_dir() / "settings.json")
     scan_roots = scan_roots or local_drive_roots  # "scan all": the same disks as the search index
@@ -60,6 +65,7 @@ def create_app(port: int, manager: ScanManager | None = None, index: IndexManage
     app.state.index = index
     app.state.settings = settings
     app.state.scan_roots = scan_roots
+    app.state.media = media
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -247,11 +253,15 @@ def create_app(port: int, manager: ScanManager | None = None, index: IndexManage
     def reveal(body: PathBody):
         try:
             system.reveal_in_explorer(body.path)
+        except system.PathError as exc:
+            raise _error(400, exc.code, str(exc)) from None
         except FileNotFoundError:
             raise _error(404, "not_found", "Path not found") from None
         except NotImplementedError as exc:
             raise _error(501, "unsupported", str(exc)) from None
         return {"ok": True}
+
+    app.include_router(media_router(media, _error, _checked_dir))
 
     # ------------------------------------------------------------------ UI
     @app.get("/", include_in_schema=False)

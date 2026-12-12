@@ -1,12 +1,13 @@
 import { formatDuration, formatNumber, formatPercent, formatSize, formatTime, getLang, setLang, t } from "./i18n.js";
 import { squarify } from "./treemap.js";
+import { POLL_IDLE_MS, SOURCES_EVERY, api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
+import { renderMedia } from "./media.js";
 
 const view = document.getElementById("view");
-const crumbs = document.getElementById("crumbs");
-const toast = document.getElementById("toast");
 
 const TREEMAP_MAX = 120;
 const POLL_MS = 400;
+const PHONES_MS = POLL_IDLE_MS * SOURCES_EVERY; // as often as the media area looks for sources
 
 // UI state that survives navigation between folders.
 const ui = { filter: "", sort: "size-desc", tab: "contents", query: "", searchKind: "all", dupQuery: "", dupKind: "all" };
@@ -14,39 +15,7 @@ const SEARCH_LIMIT = 200;
 let renderToken = 0;
 
 // ------------------------------------------------------------------ helpers
-function el(tag, attrs = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(attrs)) {
-    if (value == null || value === false) continue;
-    if (key === "class") node.className = value;
-    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
-    else if (key === "style") for (const [prop, v] of Object.entries(value)) node.style.setProperty(prop, v);
-    else node.setAttribute(key, value === true ? "" : value);
-  }
-  for (const child of children.flat()) {
-    if (child == null || child === false) continue;
-    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
-  }
-  return node;
-}
-
-const ICONS = {
-  drive: '<path d="M3 13h18v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M5 13 7.5 5h9L19 13"/><circle cx="17" cy="16.5" r="1"/>',
-  dir: '<path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
-  file: '<path d="M6 3h8l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4"/>',
-  image: '<rect x="3" y="4" width="18" height="16" rx="1"/><circle cx="9" cy="10" r="2"/><path d="m21 17-5-5-9 8"/>',
-  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
-  other: '<circle cx="12" cy="12" r="8"/><path d="M12 8v5M12 16h.01"/>',
-  up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
-  reveal: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
-  refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/>',
-};
-
-function icon(name, cls = "icon") {
-  const span = el("span", { class: cls, "aria-hidden": "true" });
-  span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.other}</svg>`;
-  return span;
-}
+// el, icon, api, showCrumbs, showToast and reveal live in ui.js (shared with media.js).
 
 /** Same thresholds as the original SizeSeeker: <=10 % green, >10 % blue, >=80 % red. */
 function levelClass(percent) {
@@ -63,54 +32,6 @@ function bar(percent, label, neutral = false) {
     { class: `bar ${neutral ? "level-neutral" : levelClass(percent)}`, role: "img", "aria-label": label ?? formatPercent(percent) },
     el("span", { class: "bar-fill", style: { width: `${Math.min(width, 100)}%` } }),
   );
-}
-
-class ApiError extends Error {
-  constructor(message, status, code) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-async function api(method, url, body) {
-  const options = { method, headers: {} };
-  if (method !== "GET") {
-    options.headers["X-SizeSeeker"] = "1";
-    if (body !== undefined) {
-      options.headers["Content-Type"] = "application/json";
-      options.body = JSON.stringify(body);
-    }
-  }
-  let response;
-  try {
-    response = await fetch(url, options);
-  } catch {
-    throw new ApiError(t("serverDown"), 0, "offline");
-  }
-  const data = await response.json().catch(() => null);
-  if (!response.ok) {
-    const detail = data?.detail;
-    throw new ApiError(detail?.message || response.statusText, response.status, detail?.code);
-  }
-  return data;
-}
-
-function showToast(message, isError = false) {
-  toast.textContent = message;
-  toast.className = isError ? "toast error" : "toast";
-  toast.hidden = false;
-  clearTimeout(showToast.timer);
-  showToast.timer = setTimeout(() => (toast.hidden = true), 3500);
-}
-
-async function reveal(path) {
-  try {
-    await api("POST", "/api/reveal", { path });
-    showToast(t("revealed"));
-  } catch (err) {
-    showToast(t("error", { message: err.message }), true);
-  }
 }
 
 function folderHref(path) {
@@ -133,23 +54,15 @@ function message(text, ...actions) {
 
 // ------------------------------------------------------------------ breadcrumbs
 function renderCrumbs(path) {
-  const items = [el("a", { href: "#/" }, t("drives"))];
-  if (path) {
-    const parts = path.split("\\").filter(Boolean);
-    let acc = "";
-    parts.forEach((part, index) => {
-      acc = index === 0 ? `${part}\\` : `${acc}${index > 1 ? "\\" : ""}${part}`;
-      items.push(el("span", { class: "sep", "aria-hidden": "true" }, "›"));
-      const last = index === parts.length - 1;
-      items.push(last ? el("span", { "aria-current": "page" }, part) : el("a", { href: folderHref(acc) }, part));
-    });
-  }
-  crumbs.replaceChildren(...items);
+  let acc = "";
+  showCrumbs(path.split("\\").filter(Boolean).map((part, index) => {
+    acc = index === 0 ? `${part}\\` : `${acc}${index > 1 ? "\\" : ""}${part}`;
+    return [part, folderHref(acc)];
+  }));
 }
 
 // ------------------------------------------------------------------ drives
 async function renderDrives(token) {
-  renderCrumbs(null);
   document.title = "SizeSeekerWeb";
   setView(el("p", { class: "loading" }, t("loading")));
   let drives;
@@ -162,32 +75,87 @@ async function renderDrives(token) {
   if (token !== renderToken) return;
   const badges = new Map();
   const cards = drives.map((d) => {
-    const percent = d.total ? (d.used * 100) / d.total : 0;
     const badge = el("span", { class: "scanned-badge", hidden: true }, t("scannedBadge"));
     badges.set(d.path.toLowerCase(), badge);
-    return el(
-      "li",
-      {},
-      el(
-        "a",
-        { class: "drive", href: folderHref(d.path) },
-        icon("drive", "icon drive-icon"),
-        el("span", { class: "drive-name" }, d.path.replace(/\\$/, ""), d.label ? el("small", {}, d.label) : null),
-        bar(percent, t("used", { percent: formatPercent(percent) })),
-        el("span", { class: "drive-meta" }, t("free", { free: formatSize(d.free), total: formatSize(d.total) }), el("span", {}, t("used", { percent: formatPercent(percent) }))),
-        badge,
-      ),
-    );
+    return driveCard(folderHref(d.path), "drive", d.path.replace(/\\$/, ""), d.label, driveSpace(d.used, d.free, d.total), badge);
   });
   const markScanned = (roots) => {
     const done = new Set(roots.map((r) => r.toLowerCase()));
     for (const [path, badge] of badges) badge.hidden = !done.has(path);
   };
-  setView(
-    searchPanel(token),
-    drivesHeader(token, markScanned),
-    drives.length ? el("ul", { class: "drives" }, cards) : message(t("noDrives")),
+  const list = el("ul", { class: "drives" }, cards);
+  const none = drives.length ? null : message(t("noDrives"));
+  setView(searchPanel(token), drivesHeader(token, markScanned), none ?? list);
+  watchPhones(token, list, none); // asking a phone takes a moment or fails: the drives do not wait for it
+}
+
+let sourcesRequest = null; // the one going on; a page opened again meanwhile waits for it, too
+
+/** Keeps the phones behind the drives up to date while the page is shown; everything else stays as it is. */
+async function watchPhones(token, list, none) {
+  const cards = new Map(); // source id -> { li, facts }
+  while (token === renderToken) {
+    sourcesRequest ??= api("GET", "/api/media/sources").catch(() => null).finally(() => (sourcesRequest = null));
+    const sources = await sourcesRequest;
+    if (token !== renderToken) return;
+    if (sources) showPhones(sources.filter((s) => s.type === "mtp" && s.connected), cards, list, none);
+    await new Promise((resolve) => setTimeout(resolve, PHONES_MS));
+  }
+}
+
+function showPhones(phones, cards, list, none) {
+  const ids = new Set(phones.map((p) => p.id));
+  for (const [id, { li }] of cards) {
+    if (ids.has(id)) continue;
+    if (li.contains(document.activeElement)) view.focus({ preventScroll: true });
+    li.remove();
+    cards.delete(id);
+  }
+  for (const phone of phones) {
+    const facts = JSON.stringify([phone.name, phone.free, phone.total]);
+    const known = cards.get(phone.id);
+    if (known?.facts === facts) continue;
+    const li = phoneCard(phone);
+    if (known) {
+      known.li.firstChild.replaceChildren(...li.firstChild.childNodes); // the link stays, and the focus with it
+      known.facts = facts;
+    } else {
+      list.append(li);
+      cards.set(phone.id, { li, facts });
+    }
+  }
+  if (!none) return;
+  if (cards.size) none.replaceWith(list);
+  else list.replaceWith(none);
+}
+
+function driveCard(href, iconName, name, label, ...details) {
+  return el(
+    "li",
+    {},
+    el(
+      "a",
+      { class: "drive", href },
+      icon(iconName, "icon drive-icon"),
+      el("span", { class: "drive-name" }, name, label ? el("small", {}, label) : null),
+      ...details,
+    ),
   );
+}
+
+function driveSpace(used, free, total) {
+  const percent = total ? (used * 100) / total : 0;
+  const usedText = t("used", { percent: formatPercent(percent) });
+  return [
+    bar(percent, usedText),
+    el("span", { class: "drive-meta" }, t("free", { free: formatSize(free), total: formatSize(total) }), el("span", {}, usedText)),
+  ];
+}
+
+/** Phones have no drive letter and are never scanned: they open in the media gallery. */
+function phoneCard({ id, name, free, total }) {
+  const known = total && free != null; // not while the phone is locked
+  return driveCard(`#/media/${encodeURIComponent(id)}`, "phone", name, t("mTypePhone"), known ? driveSpace(total - free, free, total) : null);
 }
 
 function drivesHeader(token, markScanned) {
@@ -443,7 +411,7 @@ function searchPanel(token) {
 const DUP_PAGE = 50;
 
 async function renderDuplicates(token) {
-  crumbs.replaceChildren(el("a", { href: "#/" }, t("drives")), el("span", { class: "sep", "aria-hidden": "true" }, "›"), el("span", { "aria-current": "page" }, t("dupTitle")));
+  showCrumbs([[t("dupTitle")]]);
   document.title = `${t("dupTitle")} – SizeSeekerWeb`;
   const meta = el("p", { class: "meta" });
   const intro = el("p", { class: "intro" });
@@ -917,9 +885,26 @@ async function renderLargest(panel, data, token) {
 }
 
 // ------------------------------------------------------------------ router
+function syncNav(media) {
+  for (const link of document.querySelectorAll("[data-nav]")) {
+    link.textContent = t(link.dataset.nav);
+    const active = (link.dataset.nav === "media") === media;
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  view.classList.toggle("wide", media);
+}
+
 function route() {
   const token = ++renderToken;
   const hash = location.hash || "#/";
+  const media = /^#\/media(\/|$)/.test(hash);
+  syncNav(media);
+  showCrumbs(); // pages with a path below the section add it
+  if (media) {
+    renderMedia(hash.slice("#/media".length)); // keeps its own layout and focus between media routes
+    return;
+  }
   const match = hash.match(/^#\/folder\/(.+)$/);
   if (match) {
     let path;
