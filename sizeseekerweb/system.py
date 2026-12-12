@@ -1,4 +1,4 @@
-"""Operating-system helpers: drives, file types, revealing paths in Explorer."""
+"""Operating-system helpers: drives, file types, revealing paths in Explorer, opening videos."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import string
 import subprocess
 import sys
 from pathlib import Path
+
+from .media_names import MEDIA_VIDEO_EXTENSIONS
 
 IMAGE_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".svg", ".webp", ".heic", ".ico",
@@ -138,3 +140,23 @@ def reveal_in_explorer(path: str) -> None:
     before = foreground.explorer_windows()
     subprocess.Popen(command)  # noqa: S603 - fixed program, validated path
     foreground.focus_explorer_async(before, folder)
+
+
+def open_video(path: str) -> None:
+    """Open a video like a double click does: starts the program the user has set for this type of video.
+
+    The only place where the app has Windows open a file. What that does depends on the
+    type alone, so nothing but the extensions of videos gets there: no programs, scripts,
+    shortcuts or folders. The caller decides which videos may be opened.
+    """
+    check_path(path)
+    path = os.path.normpath(path)
+    if ":" in path[2:]:  # an NTFS stream: the type of "x.exe:y.mp4" is not the one of the file
+        raise PathError("invalid_path", "No colon allowed after the drive letter")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    if sys.platform != "win32":
+        raise NotImplementedError("Opening videos is only available on Windows")
+    if os.path.splitext(path)[1].lower() not in MEDIA_VIDEO_EXTENSIONS:
+        raise PathError("wrong_kind", "Only videos can be opened")
+    os.startfile(path)  # without a verb: what a double click does
