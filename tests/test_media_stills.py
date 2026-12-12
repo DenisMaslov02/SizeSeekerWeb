@@ -33,6 +33,7 @@ from .conftest import BASE_URL, PORT, WRITE_HEADERS
 from .test_media_index import index_folder, phone_registry
 from .test_media_preview import FAKE_TOOLS, FakeRunner, gallery, jpeg_bytes, previews_for, put  # noqa: F401
 from .test_media_resume import Phone
+from .test_ui_texts import MEDIA_JS, error_texts, texts
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows priorities")
 
@@ -869,3 +870,30 @@ def test_a_transfer_from_the_phone_does_not_stop_the_stills(s):
     until(lambda: s.previews.run.finished)
     s.previews.job = None
     assert len(have_stills(s)) == 3
+
+
+# ---------------------------------------------------------------- the page
+def test_both_counts_are_shown():
+    for text in texts("mPreviewsBoth"):
+        assert set(re.findall(r"\{(\w+)\}", text)) == {"done", "total", "stills", "stillsTotal"}
+    assert texts("mPreviewsBoth")[0] == "Kacheln {done}/{total} · Standbilder {stills}/{stillsTotal}"
+    for key in ("mPreviewsRunning", "mPreviewsDone", "mPreviewsIncomplete", "mPreviewsCancelled", "mPreviewsFailed"):
+        assert all("{counts}" in text and "{name}" in text for text in texts(key))  # other sources may wait
+
+
+def test_done_is_only_said_if_no_stills_are_missing():
+    assert re.search(r'run\.stills_errors > 0 \? "mPreviewsIncomplete" : "mPreviewsDone"', MEDIA_JS)
+    assert "fertig" not in texts("mPreviewsIncomplete")[0] and "done" not in texts("mPreviewsIncomplete")[1]
+    assert all("{count}" in text for text in texts("mPreviewsIncomplete") + texts("mStillsNone"))
+
+
+def test_the_page_tells_what_the_stills_wait_for():
+    block = re.search(r"const PAUSED_FOR = \{(.*?)\};", MEDIA_JS).group(1)
+    keys = dict(re.findall(r'(\w+): "(\w+)"', block))
+    assert keys.keys() == {"transfer", "playing"}
+    assert all(text.startswith(("Standbilder pausieren, solange", "Stills pause while")) for key in keys.values()
+               for text in texts(key))
+
+
+def test_a_full_data_drive_has_a_text():
+    assert all(text.endswith(".") for text in texts(error_texts()[DATA_DRIVE_FULL]))

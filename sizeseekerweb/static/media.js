@@ -140,6 +140,7 @@ const ERROR_TEXTS = {
   previews_running: "mPreviewsBusy",
   media_index_running: "mIndexBusy",
   insufficient_space: "mNoSpace",
+  data_drive_full: "mDataDriveFull",
   not_transferred: "mNotTransferred",
   open_failed: "mOpenFailed",
   unsupported: "mOpenUnsupported",
@@ -676,14 +677,14 @@ function updateIndexBox() {
   s.idxNote.hidden = !notes.length;
 }
 
-/** The tiles that are still missing, e.g. after "Abbrechen"; those that are there are not made again. */
+/** The tiles and stills that are still missing, e.g. after "Abbrechen"; those that are there are not made again. */
 async function resumePreviews() {
   const me = shell;
   if (me.resuming) return; // not disabled meanwhile: the button would lose the focus
   me.resuming = true;
   try {
     await api("POST", "/api/media/previews", { source: state.sourceId });
-    me.runBusy = true; // a few tiles may be done before the first poll
+    me.runBusy = me.tilesBusy = true; // a few tiles may be done before the first poll
   } catch (err) {
     showToast(errorText(err), true);
   }
@@ -695,12 +696,23 @@ function updatePreviewBox(p) {
   const { prevResume, prevCancel, prevLine } = shell.status;
   const active = document.activeElement;
   const source = sourceById(state.sourceId);
-  // the server counts nothing while a run is going on or waiting, or the source is being indexed
+  // the server counts nothing while the source cannot be started: it is at work or waits already, is being
+  // indexed, or tiles of another one are being made (during stills of another one it can: its tiles go first)
   prevResume.hidden = !(source?.connected && source.index && p.missing?.source === source.id && p.missing.count > 0);
   showRun(p);
   // "Abbrechen" and "Vorschauen fortsetzen" take turns: so does the focus
   if (active === prevCancel && prevLine.hidden && !prevResume.hidden) prevResume.focus({ preventScroll: true });
   if (active === prevResume && prevResume.hidden && !prevLine.hidden) prevCancel.focus({ preventScroll: true });
+}
+
+const PAUSED_FOR = { transfer: "mStillsPausedTransfer", playing: "mStillsPausedPlaying" }; // a request is over too soon
+
+/** "12 von 60", for a source whose videos get stills as well "Kacheln 60/60 · Standbilder 2/9". */
+function previewCounts(run) {
+  return t(run.stills_total ? "mPreviewsBoth" : "mPreviewsCount", {
+    done: formatNumber(run.done), total: formatNumber(run.total),
+    stills: formatNumber(run.stills_done - run.stills_errors), stillsTotal: formatNumber(run.stills_total),
+  });
 }
 
 function showRun(p) {
@@ -709,11 +721,14 @@ function showRun(p) {
   const name = (id) => sourceById(id)?.name ?? id;
   if (run && running(run)) {
     s.prevLine.hidden = false;
-    s.prevText.textContent = t("mPreviewsRunning", { name: name(run.source), done: formatNumber(run.done), total: formatNumber(run.total) });
-    s.prevBar.fill.style.width = `${run.total ? (run.done * 100) / run.total : 0}%`;
-    const queued = p.pending.length ? t("mPreviewsQueued", { count: p.pending.length }) : "";
-    s.prevNote.textContent = queued;
-    s.prevNote.hidden = !queued;
+    s.prevText.textContent = t("mPreviewsRunning", { name: name(run.source), counts: previewCounts(run) });
+    const [done, total] = run.stage === "stills" ? [run.stills_done, run.stills_total] : [run.done, run.total];
+    s.prevBar.fill.style.width = `${total ? (done * 100) / total : 0}%`;
+    const notes = [];
+    if (Object.hasOwn(PAUSED_FOR, run.waiting ?? "")) notes.push(t(PAUSED_FOR[run.waiting]));
+    if (p.pending.length) notes.push(t("mPreviewsQueued", { count: p.pending.length }));
+    s.prevNote.textContent = notes.join(" ");
+    s.prevNote.hidden = !notes.length;
     return;
   }
   s.prevLine.hidden = true;
@@ -721,13 +736,15 @@ function showRun(p) {
   // also a run that stopped early while this page was not open
   if (run && (shell.runNote || (run.source === state.sourceId && run.state !== "done"))) {
     if (run.state === "done") {
-      note = t("mPreviewsDone", { name: name(run.source), done: formatNumber(run.done), total: formatNumber(run.total) });
+      const key = run.stills_errors > 0 ? "mPreviewsIncomplete" : "mPreviewsDone";
+      note = t(key, { name: name(run.source), counts: previewCounts(run), count: formatNumber(run.stills_errors) });
       if (run.no_preview > 0) note += ` ${t("mPreviewsNone", { count: formatNumber(run.no_preview) })}`;
+      if (run.stills_none > 0) note += ` ${t("mStillsNone", { count: formatNumber(run.stills_none) })}`;
     }
-    if (run.state === "cancelled") note = t("mPreviewsCancelled", { done: formatNumber(run.done), total: formatNumber(run.total) });
+    if (run.state === "cancelled") note = t("mPreviewsCancelled", { name: name(run.source), counts: previewCounts(run) });
     if (run.state === "error") {
       const message = runError(run.error).replace(/[^.!?]$/, "$&."); // another sentence follows
-      note = t("mPreviewsFailed", { done: formatNumber(run.done), total: formatNumber(run.total), message });
+      note = t("mPreviewsFailed", { name: name(run.source), counts: previewCounts(run), message });
     }
   }
   s.prevNote.textContent = note;
@@ -794,32 +811,40 @@ async function poll() {
   const oldRun = state.previews?.run;
   state.previews = prev;
   const run = prev.run;
+  const tiling = running(run) && run.stage !== "stills"; // the stills that follow can take hours
   if (running(run)) {
     me.runBusy = true;
     me.runNote = false;
-    if (run.source === state.sourceId && oldRun?.done !== run.done && performance.now() - me.retriedAt > RETRY_GIVEN_UP_MS) retryFailed();
   } else if (run && me.runBusy) {
     me.runBusy = false;
     me.runNote = true;
+  }
+  if (tiling) {
+    me.tilesBusy = true;
+    if (run.source === state.sourceId && oldRun?.done !== run.done && performance.now() - me.retriedAt > RETRY_GIVEN_UP_MS) retryFailed();
+  } else if (run && me.tilesBusy) {
+    me.tilesBusy = false;
     if (run.source === state.sourceId) {
       retryFailed();
       refreshFolderInPlace();
     }
   }
-  if (run && !running(run) && run.started_at !== me.coversAfter) { // also a run too short to be seen running
+  if (run && !tiling && run.started_at !== me.coversAfter) { // also a run too short to be seen running
     me.coversAfter = run.started_at;
     if (run.source === state.sourceId) retryCovers();
   }
   updatePreviewBox(prev);
   updateNotes(prev);
 
-  const busy = running(b) || running(run) || running(prev.job) || prev.pending.length > 0;
+  const stills = running(run) && !tiling;
+  const busy = running(b) || tiling || running(prev.job) || (prev.pending.length > 0 && !stills);
+  const pause = busy || stills ? POLL_BUSY_MS : POLL_IDLE_MS;
   me.polls = busy ? 0 : me.polls + 1;
-  if (!busy && me.polls % SOURCES_EVERY === 0) {
+  if (!busy && me.polls % ((SOURCES_EVERY * POLL_IDLE_MS) / pause) === 0) { // also during hours of stills
     loadSources();
     me.watching?.retry();
   }
-  me.pollTimer = setTimeout(poll, busy ? POLL_BUSY_MS : POLL_IDLE_MS);
+  me.pollTimer = setTimeout(poll, pause);
 }
 
 // ------------------------------------------------------------------ folder tree
