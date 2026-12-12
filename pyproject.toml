@@ -13,7 +13,7 @@ authors = [{ name = "Denis Maslov" }]
 dependencies = [
     "fastapi>=0.115",
     "starlette>=0.49.1",
-    "uvicorn>=0.30",
+    "uvicorn>=0.36",
     "pystray>=0.19",
     "pillow>=10",
     "comtypes>=1.4; sys_platform == 'win32'",
