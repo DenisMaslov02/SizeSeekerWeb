@@ -43,6 +43,9 @@ The "Media" area brings pictures and videos from A to B in three steps. Nothing 
 
 1. **Collect** – open a source: a drive, an SD card, a phone connected by USB (MTP) or any folder of the PC you add.
    Index it once, then browse tiles with previews and put files into the basket, also from several folders and sources.
+   In the details of a video, **Play** shows it in the page and **Open in Windows player** in the default program for
+   its type, which also helps with formats the browser cannot play. A video on a phone is transferred to the PC first,
+   with progress and cancel; the two watched last stay there until the next start of the app. Nothing changes on the phone.
 2. **Distribute** – give the files in the basket a target folder by clicking or dragging. You can look into target
    folders, create new ones and rename them; files that are planned for a renamed folder follow. Targets are always
    folders on drives of the PC, never on a phone.
@@ -181,6 +184,11 @@ Media gallery, plan, target folders and runs:
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/api/media/play?source=&path=` | can the video be played now, or does it have to be transferred from the phone first |
+| POST | `/api/media/play` `{"source", "path"}` | transfer a video from a phone for playing |
+| GET / DELETE | `/api/media/frames/job` | progress / cancel of the transfer |
+| GET | `/api/media/video?source=&path=` | the video itself, also in parts (`Range`) |
+| POST | `/api/media/open` `{"source", "path"}` | open the video in the default program of Windows; only videos |
 | GET / PUT | `/api/media/plan` | the basket with the target folder of every file |
 | GET | `/api/media/browse?path=` | subfolders, pictures and videos of a target folder |
 | POST | `/api/media/browse/folder` `{"parent", "name"}` | create a target folder |
