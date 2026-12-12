@@ -46,6 +46,9 @@ The "Media" area brings pictures and videos from A to B in three steps. Nothing 
    In the details of a video, **Play** shows it in the page and **Open in Windows player** in the default program for
    its type, which also helps with formats the browser cannot play. A video on a phone is transferred to the PC first,
    with progress and cancel; the two watched last stay there until the next start of the app. Nothing changes on the phone.
+   The details also show six stills of the video. For drives and folders of the PC they are made in the background once
+   all tiles are there. That can take hours; it pauses while files are copied or a video is played, and can be cancelled
+   and continued. For a video on a phone they are made when you ask for them.
 2. **Distribute** – give the files in the basket a target folder by clicking or dragging. You can look into target
    folders, create new ones and rename them; files that are planned for a renamed folder follow. Targets are always
    folders on drives of the PC, never on a phone.
