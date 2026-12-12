@@ -97,7 +97,7 @@ def hold(phone) -> threading.Event:
 
 
 def tiles(s, phone) -> int:
-    return 60 - s.previews._missing(phone, s.previews.cache.keys(), s.previews.cache.failures())
+    return 60 - s.previews._missing(phone, s.previews.cache.keys(), s.previews.cache.failures())[0]
 
 
 # ---------------------------------------------------------------- what is missing
@@ -443,9 +443,9 @@ def test_a_cancelled_run_is_continued_without_making_tiles_again(setup, manager,
     def missing(source_id):
         return client.get("/api/media/previews", params={"source": source_id}).json()["missing"]
 
-    assert missing(s.a.id) == {"source": s.a.id, "count": 60}
+    assert missing(s.a.id) == {"source": s.a.id, "count": 60, "tiles": 60, "stills": 0}
     cancel_after(s, s.a, 25)
-    assert missing(s.a.id) == {"source": s.a.id, "count": 35} and missing(s.b.id)["count"] == 60
+    assert missing(s.a.id) == {"source": s.a.id, "count": 35, "tiles": 35, "stills": 0} and missing(s.b.id)["count"] == 60
     stamps = {f.name: f.stat().st_mtime_ns for f in s.previews.cache.folder.glob("*.jpg")}
     s.a.calls.clear()
     r = client.post("/api/media/previews", json={"source": s.a.id}, headers=WRITE_HEADERS)
@@ -453,7 +453,7 @@ def test_a_cancelled_run_is_continued_without_making_tiles_again(setup, manager,
     s.previews.wait()
     assert len([c for c in s.a.calls if c[0] == "thumbnail"]) == 35
     assert len(stamps) == 25 and all((s.previews.cache.folder / n).stat().st_mtime_ns == t for n, t in stamps.items())
-    assert missing(s.a.id) == {"source": s.a.id, "count": 0}
+    assert missing(s.a.id) == {"source": s.a.id, "count": 0, "tiles": 0, "stills": 0}
     assert client.get("/api/media/previews").json()["missing"] is None  # nobody asked
 
 
@@ -516,7 +516,7 @@ def test_files_without_a_possible_preview_are_not_offered(media, gallery):  # no
     previews.start(source_id)
     previews.wait()
     assert previews.missing(source_id) == 0  # the heic failed
-    assert previews_for(media, FAKE_TOOLS, FakeRunner()).missing(source_id) == 2
+    assert previews_for(media, FAKE_TOOLS, FakeRunner()).open_previews(source_id) == (2, 3)  # and all stills
 
 
 # ---------------------------------------------------------------- clearing the cache, other work

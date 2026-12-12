@@ -42,6 +42,7 @@ from .media_index import (
 from .media_plan import MAX_BODY, PlanError, PlanStore, TargetBrowser
 from .media_preview import (
     FRAME_COUNT,
+    Activity,
     CacheLockedError,
     DeviceBusyError,
     DeviceError,
@@ -100,6 +101,18 @@ class NewFolderBody(BaseModel):
 class RenameBody(BaseModel):
     path: str
     name: str
+
+
+class VideoResponse(FileResponse):
+    """Counts as being played until it is sent or the connection is gone, whatever becomes of it."""
+
+    def __init__(self, path: str, playing: Activity, **kwargs) -> None:
+        super().__init__(path, **kwargs)
+        self.playing = playing
+
+    async def __call__(self, scope, receive, send) -> None:
+        with self.playing:
+            await super().__call__(scope, receive, send)
 
 
 def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
@@ -283,8 +296,8 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     def video(source: str = SOURCE, path: str = FILE_PATH):
         """The video itself; answers range requests, so that the browser can jump."""
         file = call(lambda: previews.video_file(source, path))
-        return FileResponse(file, media_type=VIDEO_TYPES[os.path.splitext(file)[1].lower()],
-                            headers={"Cache-Control": "private, no-cache"})
+        return VideoResponse(file, previews.playing, media_type=VIDEO_TYPES[os.path.splitext(file)[1].lower()],
+                             headers={"Cache-Control": "private, no-cache"})
 
     @router.post("/open")
     def open_video(body: FileBody):

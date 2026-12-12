@@ -15,12 +15,18 @@ ffmpeg/ffprobe are looked up bundled (PyInstaller), in ``packaging/ffmpeg``
 (development, see ``packaging/build.ps1``) and on PATH. Without them the app
 works as before, only videos get no previews.
 
-Tiles are made in the background after a source was indexed. The running app
-also goes on by itself where tiles are missing (:meth:`PreviewManager.watch`).
+Tiles are made in the background after a source was indexed. For local sources
+the same run then makes the stills of all videos, which can take many hours on a
+slow drive and therefore comes after everything else: the tiles of other sources,
+whatever is being looked at or played (:class:`Activity`), and copying, moving and
+deleting (:mod:`media_transfer`), see :meth:`PreviewRun.turn`. The stills of a
+video on a phone are only made when somebody asks for them. The running app also
+goes on by itself where something is missing (:meth:`PreviewManager.watch`).
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import json
@@ -58,7 +64,11 @@ FRAME_COUNT = 6
 JPEG_QUALITY = 85
 TOOL_TIMEOUT = 60      # seconds per ffmpeg call
 PROBE_TIMEOUT = 30     # seconds per ffprobe / "ffmpeg -version" call
-FRAMES_TIMEOUT = 180   # all stills of one local video together
+FRAMES_TIMEOUT = 180   # all stills of one local video together, without the time they waited in the background
+REQUEST_REST = 1.0     # seconds after the last request until stills are made in the background again
+PLAYING_REST = 5.0     # the same after a video was sent: the browser gets a long one piece by piece
+TURN_LOOK = 0.25       # seconds between two looks whether it is the turn of these stills
+STOP_LOOK = 0.1        # seconds between two looks whether a tool in the background has to end
 MTP_BYTES_PER_SECOND = 35 * 1024 * 1024  # measured on a Samsung phone (M1)
 MTP_IN_MEMORY = 64 * 1024 * 1024         # larger images are transferred into a temp file
 SPACE_RESERVE = 512 * 1024 * 1024        # left free on the data drive after a transfer
@@ -71,6 +81,7 @@ UNPLUGGED_AFTER = 2    # looks in a row without a source: one can fail while the
 SOURCE_GONE = "source_disconnected"  # error codes of a run or job, translated by the UI
 DEVICE_FAILED = "device_error"
 INDEX_OUTDATED = "index_outdated"
+DATA_DRIVE_FULL = "data_drive_full"
 DEVICE_ERRORS = 20     # files in a row the phone fails to deliver: the run ends, it is not about the files
 RETRY_AFTER = (60.0, 300.0, 900.0)   # seconds until such a run is tried again, then not before plugging in
 WITNESSES = 3          # see PreviewRun.witnesses
@@ -78,6 +89,7 @@ NO_THUMBNAIL = "device has no thumbnail"              # reasons of remembered fa
 UNREADABLE_THUMBNAIL = "device thumbnail not readable"
 UNCHECKED_FAILURE = "device gives no thumbnail"       # of earlier versions, also when the phone was the problem
 CREATE_NO_WINDOW = 0x08000000
+BELOW_NORMAL_PRIORITY_CLASS = 0x4000
 DB_FILE = "previews.sqlite"
 TRANSFER_PREFIX = "transfer-"
 TRANSFER_FILE = re.compile(re.escape(TRANSFER_PREFIX) + ".*", re.DOTALL)
@@ -159,6 +171,18 @@ class _Failed(Exception):
     """Generation of one preview failed; recorded so it is not retried."""
 
 
+class _TimedOut(_Failed):
+    """ffmpeg or ffprobe did not finish or start: the drive may be busy, which says little about the file."""
+
+
+class ToolStopped(Exception):
+    """A tool in the background was ended because something else goes first."""
+
+
+class _NotNow(Exception):
+    """The stills of a run end here: it was cancelled, or the tiles of another source go first."""
+
+
 # ---------------------------------------------------------------- ffmpeg
 @dataclass(frozen=True)
 class Tools:
@@ -222,20 +246,24 @@ def ffmpeg_version(ffmpeg: str) -> tuple[str, str] | None:
     return (m.group(1) if m else "unknown"), license_
 
 
-def run_tool(args: list[str], timeout: float) -> subprocess.CompletedProcess | None:
+def run_tool(args: list[str], timeout: float,
+             stop: Callable[[], bool] | None = None) -> subprocess.CompletedProcess | None:
     """Run ffmpeg/ffprobe without a shell or window; None on timeout or start failure.
 
-    Like ``subprocess.run``, but the process also ends when the app is killed.
+    Like ``subprocess.run``, but the process also ends when the app is killed. With ``stop``
+    it works in the background: with low priority, and only until ``stop()`` is true, which
+    raises ToolStopped.
     """
+    flags = CREATE_NO_WINDOW | (BELOW_NORMAL_PRIORITY_CLASS if stop is not None else 0)
     try:
         with subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=flags if os.name == "nt" else 0,
         ) as process:
             try:
                 child_job.tie(process)
-                stdout, stderr = process.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
+                stdout, stderr = _output(process, timeout, stop)
+            except (subprocess.TimeoutExpired, ToolStopped):
                 process.kill()
                 process.communicate()  # ends the threads that read the output
                 raise
@@ -248,6 +276,20 @@ def run_tool(args: list[str], timeout: float) -> subprocess.CompletedProcess | N
     except OSError as exc:
         log.warning("%s could not be started: %s", Path(args[0]).name, exc)
     return None
+
+
+def _output(process: subprocess.Popen, timeout: float, stop: Callable[[], bool] | None) -> tuple[bytes, bytes]:
+    if stop is None:
+        return process.communicate(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return process.communicate(timeout=max(min(STOP_LOOK, deadline - time.monotonic()), 0))
+        except subprocess.TimeoutExpired:  # nothing is lost: the next call goes on
+            if stop():
+                raise ToolStopped from None
+            if time.monotonic() >= deadline:
+                raise
 
 
 def probe_command(ffprobe: str, source: str) -> list[str]:
@@ -655,18 +697,51 @@ class PhoneSession:
 
 
 # ---------------------------------------------------------------- background run
+class Activity:
+    """Counts something stills in the background have to wait for (context manager, from any thread)."""
+
+    def __init__(self, rest: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self.rest, self.clock = rest, clock
+        self.count = 0
+        self._ended = -math.inf
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> None:
+        with self._lock:
+            self.count += 1
+
+    def __exit__(self, *_exc) -> None:
+        with self._lock:
+            self.count -= 1
+            self._ended = self.clock()
+
+    @property
+    def busy(self) -> bool:
+        """Going on, or over for less than ``rest`` seconds."""
+        with self._lock:
+            return self.count > 0 or self.clock() - self._ended < self.rest
+
+
 class PreviewRun:
-    """Tiles for all media files of one source, in folder order."""
+    """Tiles for all media files of one source, in folder order, then the stills of its videos if it is local.
+
+    The counts without ``stills`` in their name are those of the tiles.
+    """
 
     def __init__(self, manager: "PreviewManager", source, entries: list[dict]) -> None:
         self.manager = manager
         self.source = source
         self.entries = entries
-        self.state = "pending"  # pending | running | done | cancelled | error
+        self.videos = [e for e in entries if e["kind"] == "video"] if manager._makes_stills(source.type) else []
+        self.state = "pending"  # pending | running | done | cancelled | error | interrupted (goes on by itself)
+        self.stage = "tiles"    # tiles | stills
+        self.waiting: str | None = None  # for what the stills wait: None | request | playing | transfer
         self.error_message: str | None = None
         self.total = len(entries)
         self.done = self.made = self.errors = 0
         self.no_preview = 0  # files known to have none (this run does not try them again, or just found out)
+        self.stills_done = self.stills_made = self.stills_errors = 0  # videos; errors: the next run tries them again
+        self.stills_none = 0  # videos that give none
         self.current = ""
         self.started_at: float | None = None
         self.finished_at: float | None = None
@@ -674,7 +749,11 @@ class PreviewRun:
 
     @property
     def finished(self) -> bool:
-        return self.state in ("done", "cancelled", "error")
+        return self.state in ("done", "cancelled", "error", "interrupted")
+
+    @property
+    def cancelling(self) -> bool:
+        return self._cancel.is_set()
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -692,11 +771,13 @@ class PreviewRun:
                     outcome = self._loop(phone)
             else:
                 outcome = self._loop(None)
+                if outcome == "done" and self.videos:
+                    outcome = self._stills()
         except Exception as exc:  # noqa: BLE001 - reported in the status
             log.warning("preview run: %s could not be opened", one_line(self.source.name), exc_info=True)
             outcome = "error"
             message = (str(exc) or type(exc).__name__) if opened else SOURCE_GONE
-        if outcome in (SOURCE_GONE, DEVICE_FAILED):
+        if outcome in (SOURCE_GONE, DEVICE_FAILED, DATA_DRIVE_FULL):
             outcome, message = "error", outcome
         self.error_message = message
         self.finished_at = time.time()
@@ -705,8 +786,11 @@ class PreviewRun:
                  one_line(self.source.name), self.source.id, one_line(f"{outcome} ({message})" if message else outcome),
                  self.done, self.total, self.made, self.errors, self.no_preview,
                  self.manager.cache.retries - retries)
-        self.manager._ended(self)
-        self.state = outcome
+        if self.videos:
+            log.info("stills of %s (%s): %d of %d videos, %d made, %d errors, %d without stills",
+                     one_line(self.source.name), self.source.id, self.stills_done, len(self.videos),
+                     self.stills_made, self.stills_errors, self.stills_none)
+        self.manager._ended(self, outcome)
 
     def _loop(self, phone: PhoneSession | None) -> str:
         """"done", "cancelled", SOURCE_GONE or DEVICE_FAILED. Errors of single files never
@@ -743,6 +827,48 @@ class PreviewRun:
                 return DEVICE_FAILED
         return "cancelled" if self._cancel.is_set() else "done"
 
+    def _stills(self) -> str:
+        """The second stage. Also "interrupted", or DATA_DRIVE_FULL."""
+        self.stage = "stills"
+        for entry in self.videos:
+            if self._cancel.is_set():
+                return "cancelled"
+            self.current = entry["path"]
+            try:
+                result = self.manager._ensure_frames(self.source, Item(self.source.id, entry), self)
+                if result == "made":
+                    self.stills_made += 1
+                elif result == "failed":
+                    self.stills_none += 1
+            except _NotNow:
+                return "cancelled" if self._cancel.is_set() else "interrupted"
+            except SourceGoneError:
+                return SOURCE_GONE
+            except InsufficientSpaceError:
+                return DATA_DRIVE_FULL
+            except (PreviewError, _TimedOut) as exc:
+                log.info("no stills of %s for now: %s", one_line(entry["path"]), one_line(exc))
+                self.stills_errors += 1
+            except Exception:  # noqa: BLE001 - counted, the next video may work
+                log.info("stills of %s failed", one_line(entry["path"]), exc_info=True)
+                self.stills_errors += 1
+            self.stills_done += 1
+        return "cancelled" if self._cancel.is_set() else "done"
+
+    def turn(self) -> float:
+        """Before every look into a video for its stills: waits as long as something else goes
+        first, and returns the seconds it took. _NotNow if the run has to end."""
+        since = time.monotonic()
+        try:
+            while not self._cancel.is_set() and not self.manager._tiles_wait():
+                self.waiting = self.manager._goes_first()
+                if self.waiting is None:
+                    return time.monotonic() - since
+                self._cancel.wait(TURN_LOOK)
+        finally:
+            self.waiting = None
+        raise _NotNow
+
     def witnesses(self) -> tuple[list[Item], list[Item]]:
         """Files that may show that the phone delivers previews, while it has not delivered
         any: (later files of this run, files that already have a tile), a few of each."""
@@ -764,6 +890,9 @@ class PreviewRun:
             "state": self.state, "error": self.error_message, "source": self.source.id,
             "done": self.done, "total": self.total, "made": self.made, "errors": self.errors,
             "no_preview": self.no_preview,
+            "stage": self.stage, "waiting": self.waiting,
+            "stills_done": self.stills_done, "stills_total": len(self.videos),
+            "stills_errors": self.stills_errors, "stills_none": self.stills_none,
             "current": self.current, "started_at": self.started_at, "finished_at": self.finished_at,
         }
 
@@ -887,6 +1016,15 @@ def _estimate(size: int) -> float:
     return round(size / MTP_BYTES_PER_SECOND, 1)
 
 
+def _on_request(method):
+    """For what is being looked at right now: stills in the background wait."""
+    @functools.wraps(method)
+    def counted(self, *args, **kwargs):
+        with self.requests:
+            return method(self, *args, **kwargs)
+    return counted
+
+
 def _ready(source) -> bool:
     """Connected and readable: a phone shows no storage until it is unlocked."""
     return source.connected and (source.type != "mtp" or source.space()[0] is not None)
@@ -905,6 +1043,9 @@ class PreviewManager:
         self.run: PreviewRun | None = None
         self.job: FramesJob | None = None
         self.pending: list[str] = []
+        self._tiled: set[str] = set()         # those of them that only lack stills: the others go first
+        self.requests = Activity(REQUEST_REST)
+        self.playing = Activity(PLAYING_REST)  # videos being sent, see media_api.VideoResponse
         self._lock = threading.RLock()
         self._sources: tuple[float, dict] = (-1e9, {})
         self._stop: threading.Event | None = None  # of the watcher
@@ -915,7 +1056,7 @@ class PreviewManager:
         self._epoch = 0                       # changes whenever the user or a run changes the situation
         self._retries: dict[str, tuple[int, float | None]] = {}  # after DEVICE_FAILED: (how many so far, next one)
         self.clock = time.monotonic
-        self._open_tiles: dict[str, tuple] = {}  # source id -> what missing() found out last
+        self._open: dict[str, tuple] = {}     # source id -> what open_previews() found out last
         self._open_lock = threading.Lock()
         self._phone_files: dict[str, PhoneFiles] = {}
         self._delivered: dict[str, dict[str, Item]] = {}  # source id -> kind -> last file a phone gave a thumbnail of
@@ -1012,10 +1153,18 @@ class PreviewManager:
         raise InsufficientSpaceError("insufficient_space")
 
     # -- ffmpeg
-    def _probe(self, source: str) -> float | None:
-        tools = self.tools
-        result = self._run_tool(probe_command(tools.ffprobe, source), PROBE_TIMEOUT)
-        if result is None or result.returncode != 0:
+    def _tool(self, args: list[str], timeout: float, run: PreviewRun | None):
+        """``run``: in the background for its stills, until a transfer needs the drive and the originals."""
+        if run is None or self._run_tool is not run_tool:
+            return self._run_tool(args, timeout)
+        return run_tool(args, timeout, lambda: run.cancelling or self._transferring())
+
+    def _probe(self, source: str, run: PreviewRun | None = None) -> float | None:
+        """The duration, None if ffprobe finds none."""
+        result = self._tool(probe_command(self.tools.ffprobe, source), PROBE_TIMEOUT, run)
+        if result is None:
+            raise _TimedOut("ffprobe timed out")
+        if result.returncode != 0:
             return None
         try:
             seconds = float(result.stdout.decode("ascii", "replace").strip().splitlines()[0])
@@ -1024,13 +1173,13 @@ class PreviewManager:
         return seconds if math.isfinite(seconds) and seconds > 0 else None
 
     def _frame(self, item: Item, kind: str, source: str, seconds: float, size: int,
-               timeout: float = TOOL_TIMEOUT) -> None:
+               timeout: float = TOOL_TIMEOUT, run: PreviewRun | None = None) -> None:
         tools = self.tools
 
         def render(output):
-            result = self._run_tool(frame_command(tools.ffmpeg, source, seconds, size, output), timeout)
+            result = self._tool(frame_command(tools.ffmpeg, source, seconds, size, output), timeout, run)
             if result is None:
-                raise _Failed("ffmpeg timed out")
+                raise _TimedOut("ffmpeg timed out")
             if result.returncode != 0:
                 tail = result.stderr.decode("utf-8", "replace").strip()[-300:]
                 log.info("ffmpeg failed for %s (%s): %s", one_line(item.path), result.returncode, one_line(tail))
@@ -1038,25 +1187,95 @@ class PreviewManager:
 
         self.cache.store(item.key(kind), render, item.path)
 
-    def _render_frames(self, item: Item, source: str, cancel: threading.Event | None = None) -> float:
-        """The six stills of ``source`` into the cache; returns the duration."""
+    def _render_frames(self, item: Item, source: str, cancel: threading.Event | None = None,
+                       run: PreviewRun | None = None) -> float:
+        """The six stills of ``source`` into the cache; returns the duration. ``run``: in the
+        background for this run, which may have to wait before each of them."""
         if not self.tools.available:
             raise FfmpegMissingError("ffmpeg_missing")
         deadline = time.monotonic() + FRAMES_TIMEOUT
-        duration = self._probe(source)
+        duration = self._probe(source, run)
         if duration is None:
             raise _Failed("no duration")
         self.cache.set_duration(item.key("media"), duration)
         for i, seconds in enumerate(frame_times(duration)):
             if cancel is not None and cancel.is_set():
                 break
-            if self.cache.has(item.key(f"frame-{i}")):
+            if run is not None:
+                deadline += run.turn()
+            if self.cache.has(item.key(f"frame-{i}")):  # perhaps made for a request meanwhile
                 continue
             left = deadline - time.monotonic()
             if left <= 0:
-                raise _Failed("timed out")
-            self._frame(item, f"frame-{i}", source, seconds, FRAME_SIZE, min(TOOL_TIMEOUT, left))
+                raise _TimedOut("timed out")
+            self._frame(item, f"frame-{i}", source, seconds, FRAME_SIZE, min(TOOL_TIMEOUT, left), run)
         return duration
+
+    # -- stills in the background
+    def _makes_stills(self, source_type: str | None) -> bool:
+        """Not for phones: each video would have to be transferred."""
+        return source_type != "mtp" and self.tools.available
+
+    def _transferring(self) -> bool:
+        """Files are being copied or originals deleted (media_transfer.TransferManager, only looked at)."""
+        run = getattr(getattr(self.media, "transfers", None), "run", None)
+        deletion = getattr(run, "deletion", None)
+        return any(job is not None and not job.finished for job in (run, deletion))
+
+    def _goes_first(self) -> str | None:
+        """What stills in the background have to wait for right now."""
+        if self._transferring():
+            return "transfer"
+        if self.playing.busy:
+            return "playing"
+        return "request" if self.requests.busy else None
+
+    def _tiles_wait(self) -> bool:
+        """Is there a source in the queue that does not have its tiles yet?"""
+        with self._lock:
+            return any(source_id not in self._tiled for source_id in self.pending)
+
+    def _ensure_frames(self, source, item: Item, run: PreviewRun) -> str:
+        """Make the stills of a local video: "made", unless they are "cached" or known to have "failed".
+
+        Only what is the fault of the video is remembered, under a key of its own: requests
+        (:meth:`frames`) try it all the same.
+        """
+        if self._frames_cached(item):
+            return "cached"
+        key = item.key("frames")
+        if self.cache.failure(key) is not None:
+            return "failed"
+        while True:
+            run.turn()
+            self._check_reserve()
+            try:
+                self._render_frames(item, self._stills_source(source, item), run=run)
+                return "made"
+            except ToolStopped:  # once more after the transfer, with the stills that are left
+                continue
+            except (_Failed, IndexOutdatedError, OSError) as exc:
+                if not os.path.isdir(source.path):  # drive or folder unplugged
+                    raise SourceGoneError(SOURCE_GONE) from None
+                if isinstance(exc, _TimedOut) or not isinstance(exc, _Failed):
+                    raise
+                self._check_reserve()
+                self._check_unchanged(self._local_path(source, item), item.entry)
+                self.cache.set_failure(key, str(exc))
+                return "failed"
+
+    def _check_reserve(self) -> None:
+        """InsufficientSpaceError rather than filling the drive with stills nobody asked for."""
+        self.cache.ensure()
+        if shutil.disk_usage(self.cache.folder).free < SPACE_RESERVE:
+            raise InsufficientSpaceError(DATA_DRIVE_FULL)
+
+    def _stills_source(self, source, item: Item) -> str:
+        """The file the stills of a local video are made from: its LRV if there is one."""
+        video = self._local_path(source, item)
+        self._check_unchanged(video, item.entry)
+        lrv = self._local_path(source, item, item.entry["lrv"]) if item.entry["lrv"] else None
+        return lrv if lrv and os.path.isfile(lrv) else video
 
     # -- tiles
     def _ensure_thumb(self, source, item: Item, phone: PhoneSession | None = None,
@@ -1112,7 +1331,10 @@ class PreviewManager:
         duration = None
         if tools.available:
             lrv = self._local_path(source, item, entry["lrv"]) if entry["lrv"] else None
-            duration = self._probe(lrv if lrv and os.path.isfile(lrv) else path)
+            try:
+                duration = self._probe(lrv if lrv and os.path.isfile(lrv) else path)
+            except _TimedOut:
+                pass
             if duration is not None:
                 self.cache.set_duration(item.key("media"), duration)
         if made:
@@ -1269,6 +1491,7 @@ class PreviewManager:
                 self.cache.set_duration(item.key("media"), seconds)
 
     # -- public: single previews
+    @_on_request
     def thumb(self, source_id: str, path: str) -> tuple[str, bytes]:
         """(cache key, JPEG) of a tile, made on demand if the source is connected."""
         item = self._item(source_id, path)
@@ -1288,6 +1511,7 @@ class PreviewManager:
             raise NoPreviewError("not made")
         return key, data
 
+    @_on_request
     def folder_cover(self, source_id: str, folder: str) -> tuple[str, bytes]:
         """(cache key, JPEG) of any tile from ``folder`` or below that is in the cache.
 
@@ -1309,6 +1533,7 @@ class PreviewManager:
             raise NotCachedError("not_cached")
         return found[0]
 
+    @_on_request
     def view(self, source_id: str, path: str) -> tuple[str, bytes]:
         """(cache key, JPEG) of an image scaled to at most VIEW_SIZE pixels."""
         item = self._item(source_id, path)
@@ -1369,6 +1594,7 @@ class PreviewManager:
         finally:
             self.cache.discard(target)
 
+    @_on_request
     def frames(self, source_id: str, path: str) -> dict:
         """Stills of a video: cached, made now (local) or ``needs_transfer`` (MTP)."""
         item = self._item(source_id, path)
@@ -1390,11 +1616,7 @@ class PreviewManager:
                 result.update(needs_transfer=True, size=size, estimated_seconds=_estimate(size))
                 return result
             else:
-                video = self._local_path(source, item)
-                self._check_unchanged(video, item.entry)
-                lrv = self._local_path(source, item, item.entry["lrv"]) if item.entry["lrv"] else None
-                if lrv and os.path.isfile(lrv):
-                    video = lrv
+                video = self._stills_source(source, item)
             try:
                 self._render_frames(item, video)
             except _Failed as exc:
@@ -1425,6 +1647,7 @@ class PreviewManager:
                 log.info("size of the LRV next to %s not readable", one_line(item.path), exc_info=True)
         return False, int(entry["size"]), os.path.splitext(entry["name"])[1] or ".mp4"
 
+    @_on_request
     def frame(self, source_id: str, path: str, index: int) -> tuple[str, bytes]:
         item = self._item(source_id, path)
         key = item.key(f"frame-{index}")
@@ -1450,6 +1673,7 @@ class PreviewManager:
         """Stands in for a source; its id can never be one of a real source."""
         return LocalSource(f"target:{folder}", folder, folder, "folder", None)
 
+    @_on_request
     def target_thumb(self, path: str, kind: str, st: os.stat_result) -> tuple[str, bytes]:
         """(cache key, JPEG) of a local file outside the sources, whose current state is ``st``."""
         folder, name = os.path.split(path)
@@ -1624,7 +1848,13 @@ class PreviewManager:
         job.cancel()
         return True
 
-    # -- background tiles
+    # -- background runs
+    def _queue(self, source_id: str) -> None:
+        """With its tiles: stills that are being made make way."""
+        self._tiled.discard(source_id)
+        if source_id not in self.pending:
+            self.pending.append(source_id)
+
     def _indexed(self, source_id: str) -> None:
         with self._lock:
             self._declined.discard(source_id)  # indexed again by the user: that includes the tiles
@@ -1632,14 +1862,19 @@ class PreviewManager:
             self._phone_files.pop(source_id, None)  # older than the index
             if not self.auto:
                 return
-            if source_id not in self.pending:
-                self.pending.append(source_id)
+            self._queue(source_id)
             self._start_next()
 
-    def start(self, source_id: str) -> PreviewRun:
-        """A run the user asked for."""
+    def start(self, source_id: str) -> PreviewRun | None:
+        """A run the user asked for. None: it comes next, after the stills another run is just making."""
         with self._lock:
-            run = self._start(source_id)
+            if self._making_stills() and self.run.source.id != source_id:
+                self._look_up(source_id)
+                self._queue(source_id)
+                self._epoch += 1
+                run = None
+            else:
+                run = self._start(source_id)
             self._declined.discard(source_id)
             self._retries.pop(source_id, None)
         return run
@@ -1648,31 +1883,45 @@ class PreviewManager:
         with self._lock:
             if self._running():
                 raise PreviewsBusyError("previews_running")
-            self._sources = (-1e9, {})  # fresh list: the source was just indexed / chosen
-            source = self._source(source_id)
-            entries = self.media.media_files(source_id)  # raises for unknown / not indexed
-            if source is None or not source.connected:
-                raise SourceDisconnectedError(source_id)
-            run = PreviewRun(self, source, entries)
+            run = PreviewRun(self, *self._look_up(source_id))
             self.run = run
             if source_id in self.pending:
                 self.pending.remove(source_id)
+            self._tiled.discard(source_id)
             self._resumed.add(source_id)
             self._absent.pop(source_id, None)
             self._epoch += 1
         threading.Thread(target=self._run, args=(run,), daemon=True, name="sizeseeker-previews").start()
         return run
 
+    def _look_up(self, source_id: str) -> tuple:
+        """(source, its media files); raises if it is unknown, not indexed or not connected."""
+        self._sources = (-1e9, {})  # fresh list: the source was just indexed / chosen
+        source = self._source(source_id)
+        entries = self.media.media_files(source_id)
+        if source is None or not source.connected:
+            raise SourceDisconnectedError(source_id)
+        return source, entries
+
     def _run(self, run: PreviewRun) -> None:
         run.run()
         self._start_next()
 
-    def _ended(self, run: PreviewRun) -> None:
-        """Called by a run before its state says so: when may the source have another one?"""
+    def _ended(self, run: PreviewRun, outcome: str) -> None:
+        """Called by a run at its end, which sets its state: when may the source have another one?
+
+        One that was interrupted gets it after the sources with tiles to make. Each of them
+        is only once in the way (see ``_tiled``), so that all runs come to an end.
+        """
         source_id = run.source.id
         with self._lock:
+            if outcome == "interrupted" and run.cancelling:  # at the last moment
+                outcome = "cancelled"
+            if outcome == "interrupted" and source_id not in self.pending:  # it may be, indexed again
+                self.pending.append(source_id)
+                self._tiled.add(source_id)
             so_far, _due = self._retries.get(source_id, (0, None))
-            if run.error_message == SOURCE_GONE and run.made:
+            if run.error_message == SOURCE_GONE and (run.made or run.stills_made):
                 self._unplugged(source_id)
             elif source_id in self._declined:  # cancelled at the last moment
                 self._retries.pop(source_id, None)
@@ -1681,19 +1930,25 @@ class PreviewManager:
                 self._retries[source_id] = (so_far + 1, due)
             else:
                 self._retries.pop(source_id, None)
+            run.state = outcome
 
     def _running(self) -> bool:
         return self.run is not None and not self.run.finished
 
+    def _making_stills(self) -> bool:
+        run = self.run
+        return run is not None and not run.finished and run.stage == "stills"
+
     def _start_next(self) -> None:
-        """The first waiting source that can be started, unless a run is going on.
+        """The first waiting source that can be started, unless a run is going on. Those without
+        all their tiles go first.
 
         A source leaves the queue when its run is there, all under the lock, so
         that neither :meth:`cancel` nor the status can miss it.
         """
         with self._lock:
             while self.pending and not self._running():
-                source_id = self.pending[0]
+                source_id = next((i for i in self.pending if i not in self._tiled), self.pending[0])
                 try:
                     if self.media.indexing == source_id:  # queued again when that is done
                         self._unplugged(source_id)
@@ -1708,6 +1963,7 @@ class PreviewManager:
                     log.info("previews of %s not started", source_id, exc_info=True)
                 if source_id in self.pending:
                     self.pending.remove(source_id)
+                    self._tiled.discard(source_id)
 
     def cancel(self) -> bool:
         """End the run, the queue and planned retries; none of these sources starts by itself
@@ -1716,6 +1972,7 @@ class PreviewManager:
             self._epoch += 1
             stopped = self.pending + [i for i, (_count, due) in self._retries.items() if due is not None]
             self.pending.clear()
+            self._tiled.clear()
             self._retries.clear()
             if self._running():
                 self.run.cancel()
@@ -1725,7 +1982,7 @@ class PreviewManager:
 
     # -- going on by itself
     def watch(self, interval: float = WATCH_INTERVAL) -> None:
-        """From now on make missing tiles: at once, and whenever an indexed source is plugged in.
+        """From now on make missing previews: at once, and whenever an indexed source is plugged in.
 
         Called by the app only. Creating a manager never looks at drives or phones.
         """
@@ -1755,7 +2012,8 @@ class PreviewManager:
             stop.wait(interval)
 
     def resume(self) -> list[str]:
-        """One look of the watcher: queues connected, indexed sources without all their tiles.
+        """One look of the watcher: queues connected, indexed sources without all their tiles or
+        stills. While stills are being made it looks as well, so that other tiles do not wait.
 
         Every source gets one such run per start of the app and per plugging in,
         not more: files that fail only for now would start it over and over. Only a
@@ -1779,7 +2037,9 @@ class PreviewManager:
                 self._resumed.update(ready)
             now = self.clock()
             again = {i for i, (_count, due) in self._retries.items() if due is not None and due <= now}
-            new = [s for s in ready.values() if s.id in indexed and (s.id in again or s.id not in self._resumed)]
+            at_work = {*self.pending, self.run.source.id} if self._running() else set()
+            new = [s for s in ready.values()
+                   if s.id in indexed - at_work and (s.id in again or s.id not in self._resumed)]
         if not new:
             return []
         cached, failed = self.cache.keys(), self.cache.failures()
@@ -1790,17 +2050,21 @@ class PreviewManager:
             self._resumed.update(missing)
             for source_id in again & missing.keys() & self._retries.keys():
                 self._retries[source_id] = (self._retries[source_id][0], None)
-            found = [source_id for source_id, count in missing.items() if count]
+            found = [source_id for source_id, counts in missing.items() if any(counts)]
             for source_id in found:
-                log.info("%d previews of %s (%s) are missing: going on", missing[source_id],
+                tiles, stills = missing[source_id]
+                log.info("%d previews of %s (%s) are missing: going on", tiles + stills,
                          one_line(ready[source_id].name), source_id)
-            self.pending.extend(found)
+                self._queue(source_id)
+                if not tiles:
+                    self._tiled.add(source_id)
             self._start_next()
         return found
 
     def _occupied(self) -> bool:
-        return (self._running() or bool(self.pending) or self.media.indexing is not None
-                or (self.job is not None and not self.job.finished))
+        """Something is going on that should not be disturbed. Stills in the background are no such thing."""
+        return ((self._running() and not self._making_stills()) or self._tiles_wait()
+                or self.media.indexing is not None or (self.job is not None and not self.job.finished))
 
     def _unplugged(self, source_id: str) -> None:
         """The next time the source is seen counts as plugged in."""
@@ -1818,47 +2082,75 @@ class PreviewManager:
             if self._absent[source_id] >= UNPLUGGED_AFTER:
                 self._unplugged(source_id)
 
-    def _missing(self, source, cached: set[str], failed: set[str]) -> int:
-        """How many tiles of ``source`` are neither cached nor known to fail, and can be made."""
-        return len(self._tile_keys(source.id, source.type) - cached - failed)
+    def _missing(self, source, cached: set[str], failed: set[str]) -> tuple[int, int]:
+        """How many (tiles of files, stills of videos) are neither cached nor known to fail, and can be made."""
+        tiles, stills = self._without(*self._wanted(source.id, source.type), cached, failed)
+        return len(tiles), len(stills)
 
-    def _tile_keys(self, source_id: str, source_type: str) -> set[str]:
-        """The keys of all tiles that can be made, from the index alone."""
+    @staticmethod
+    def _without(tiles: set[str], stills: dict[str, set[str]], cached: set[str], failed: set[str]) -> tuple:
+        return tiles - cached - failed, {video: left for video, frames in stills.items()
+                                         if video not in failed and (left := frames - cached)}
+
+    def _wanted(self, source_id: str, source_type: str | None) -> tuple[set[str], dict[str, set[str]]]:
+        """The keys of all tiles that can be made, and "frames" key -> keys of the stills of all videos
+        a run makes them for, from the index alone."""
         try:
             entries = self.media.media_files(source_id)
         except (sqlite3.Error, UnknownSourceError, NotIndexedError):
             log.warning("unreadable media index of %s", source_id)
-            return set()
+            return set(), {}
         no_ffmpeg = source_type != "mtp" and not self.tools.available
-        return {cache_key(source_id, e["path"], e["size"], e["mtime"], "thumb") for e in entries
-                if not (no_ffmpeg and e["kind"] == "video" and not e["thm"])}
+        tiles = {Item(source_id, e).key("thumb") for e in entries
+                 if not (no_ffmpeg and e["kind"] == "video" and not e["thm"])}
+        stills = {}
+        if self._makes_stills(source_type):
+            for video in (Item(source_id, e) for e in entries if e["kind"] == "video"):
+                stills[video.key("frames")] = {video.key(f"frame-{i}") for i in range(FRAME_COUNT)}
+        return tiles, stills
 
     def missing(self, source_id: str) -> int | None:
-        """How many tiles the user could have made by :meth:`start`; None while a run is going on
-        or waiting, and for a source that is being indexed or has no index.
+        """The sum of :meth:`open_previews`."""
+        counts = self.open_previews(source_id)
+        return None if counts is None else sum(counts)
+
+    def _can_start(self, source_id: str) -> bool:
+        pending, run = list(self.pending), self.run  # in this order, see _start
+        if run is not None and not run.finished:
+            if run.stage != "stills" or run.source.id == source_id:
+                return False
+        elif pending:
+            return False
+        return source_id not in pending and self.media.indexing != source_id
+
+    def open_previews(self, source_id: str) -> tuple[int, int] | None:
+        """How many (tiles, videos with all their stills) the user could have made by :meth:`start`.
+
+        None while that is not possible: the source is being made or waits for it, a run makes the
+        tiles of another one, or the source is being indexed or has no index.
 
         Asked for all the time by the open page: the whole index is only read when it is new or
         the cache was cleared, the cache only when something was added to it. Never looks for
         the source itself, so whether it is connected is for the caller to know.
         """
-        if self.pending or self._running() or self.media.indexing == source_id:  # in this order, see _start
+        if not self._can_start(source_id):
             return None
         with self._open_lock:
             index = self.media.index_stamp(source_id)
             if index is None:
-                self._open_tiles.pop(source_id, None)
+                self._open.pop(source_id, None)
                 return None
             clears, changes = self.cache.clears, self.cache.changes  # before looking
-            known = self._open_tiles.get(source_id)
+            known = self._open.get(source_id)
             if known is not None and known[0] == (index, clears):
-                _, seen, keys = known
+                _, seen, tiles, stills = known
             else:
                 seen, source_type = None, self.media.indexed_type(source_id)
-                keys = self._tile_keys(source_id, source_type) if source_type else set()
-            if keys and seen != changes:
-                keys = keys - self.cache.keys() - self.cache.failures()
-            self._open_tiles[source_id] = ((index, clears), changes, keys)
-            return len(keys)
+                tiles, stills = self._wanted(source_id, source_type) if source_type else (set(), {})
+            if (tiles or stills) and seen != changes:
+                tiles, stills = self._without(tiles, stills, self.cache.keys(), self.cache.failures())
+            self._open[source_id] = ((index, clears), changes, tiles, stills)
+            return len(tiles), len(stills)
 
     def wait(self, timeout: float = 60) -> None:
         """Until no run or job is going on (tests)."""
@@ -1879,12 +2171,13 @@ class PreviewManager:
             self.cache.clear()
 
     def status(self, source_id: str | None = None) -> dict:
-        """``source_id``: also how many tiles this source is ``missing`` (see there)."""
+        """``source_id``: also what this source is ``missing``, see :meth:`open_previews`."""
         tools = self.tools
-        count = self.missing(source_id) if source_id else None
+        counts = self.open_previews(source_id) if source_id else None
         run, job = self.run, self.job
         return {
-            "missing": None if count is None else {"source": source_id, "count": count},
+            "missing": None if counts is None else {"source": source_id, "count": sum(counts),
+                                                    "tiles": counts[0], "stills": counts[1]},
             "run": run.status() if run else None,
             "pending": list(self.pending),
             "job": job.status() if job else None,
