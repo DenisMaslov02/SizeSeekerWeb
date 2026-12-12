@@ -6,7 +6,12 @@ every other path: the one of ``POST /api/media/sources`` and the target folders
 of ``PUT /api/media/plan`` are only remembered, the one of
 ``GET /api/media/browse`` (and ``/browse/summary``) is only listed. Preview endpoints resolve ``source`` +
 ``path`` through the index as well: a file that is not indexed is a 404, a path
-that is not plainly relative a 400. Files in target folders are not indexed;
+that is not plainly relative a 400. The same goes for playing videos:
+``GET /api/media/video`` serves the original of a local video, and of one on a phone
+the copy that ``POST /api/media/play`` transferred into the data folder.
+``POST /api/media/open`` starts the user's default program with that file, see
+:func:`system.open_video`. Both only for the extensions of videos.
+Files in target folders are not indexed;
 their tiles are served for tokens issued by ``browse``, never for a path.
 ``POST /api/media/runs`` copies what the stored plan says, and ``POST /api/media/runs/{id}/delete``
 deletes originals of exactly that run, named by their numbers, see :mod:`media_transfer`.
@@ -16,11 +21,13 @@ deletes originals of exactly that run, named by their numbers, see :mod:`media_t
 from __future__ import annotations
 
 import logging
+import os
 from typing import Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .media_index import (
@@ -44,16 +51,28 @@ from .media_preview import (
     InsufficientSpaceError,
     NoPreviewError,
     NotCachedError,
+    NotTransferredError,
+    OpenError,
     PreviewManager,
     PreviewsBusyError,
     WrongKindError,
 )
 from .media_transfer import TransferError, TransferManager
+from .system import PathError
 
 log = logging.getLogger(__name__)
 
 SOURCE = Query(..., max_length=64)
 FILE_PATH = Query(..., min_length=1, max_length=4096)
+VIDEO_TYPES = {  # MEDIA_VIDEO_EXTENSIONS; what the Windows registry says about them may be anything
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".3gp": "video/3gpp",
+    ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".webm": "video/webm",
+}
+OPEN_ERRORS = {  # reasons of an OpenError
+    "not_found": (404, "File not found"),
+    "unsupported": (501, "Opening videos is only available on Windows"),
+    "open_failed": (500, "Windows could not open the video"),
+}
 
 
 class SourceBody(BaseModel):
@@ -97,6 +116,8 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
             return fn()
         except PlanError as exc:
             raise error(exc.status, exc.code, exc.message) from None
+        except PathError as exc:
+            raise error(400, exc.code, str(exc)) from None
         except InvalidPathError:
             raise error(400, "invalid_path", "Path must be relative to the source") from None
         except UnknownSourceError:
@@ -127,6 +148,11 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
             raise error(409, "previews_running", "Previews are being generated") from None
         except FramesJobBusyError:
             raise error(409, "frames_job_running", "A transfer is already running") from None
+        except NotTransferredError:
+            raise error(409, "not_transferred", "The video has to be transferred from the phone first") from None
+        except OpenError as exc:
+            status, message = OPEN_ERRORS[exc.reason]
+            raise error(status, exc.reason, message) from None
         except InsufficientSpaceError:
             raise error(507, "insufficient_space", "Not enough free space in the data folder") from None
 
@@ -240,6 +266,30 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     @router.delete("/frames/job")
     def cancel_frames_job():
         return {"cancelled": previews.cancel_frames_job()}
+
+    # ------------------------------------------------------------ playing videos
+    @router.get("/play")
+    def play_info(source: str = SOURCE, path: str = FILE_PATH):
+        """Can the video be played right now, or does it have to come from the phone first? Changes nothing."""
+        return call(lambda: previews.play_info(source, path))
+
+    @router.post("/play", status_code=202)
+    def start_play(body: FileBody):
+        """Transfers a video from a phone; ``/frames/job`` shows the progress and cancels."""
+        job = call(lambda: previews.start_play_job(body.source, body.path))
+        return {"ready": job is None, "job": job.status() if job else None}
+
+    @router.get("/video")
+    def video(source: str = SOURCE, path: str = FILE_PATH):
+        """The video itself; answers range requests, so that the browser can jump."""
+        file = call(lambda: previews.video_file(source, path))
+        return FileResponse(file, media_type=VIDEO_TYPES[os.path.splitext(file)[1].lower()],
+                            headers={"Cache-Control": "private, no-cache"})
+
+    @router.post("/open")
+    def open_video(body: FileBody):
+        call(lambda: previews.open_video(body.source, body.path))
+        return {"ok": True}
 
     @router.get("/previews")
     def previews_status(source: str | None = Query(None, max_length=64)):

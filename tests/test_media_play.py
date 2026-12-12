@@ -10,8 +10,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
 from sizeseekerweb import media_preview, system, wpd
+from sizeseekerweb.app import create_app
+from sizeseekerweb.media_api import VIDEO_TYPES
 from sizeseekerweb.media_index import SourceDisconnectedError
 from sizeseekerweb.media_names import MEDIA_VIDEO_EXTENSIONS
 from sizeseekerweb.media_preview import (
@@ -26,10 +29,13 @@ from sizeseekerweb.media_preview import (
     Tools,
     WrongKindError,
 )
+from sizeseekerweb.media_sources import LocalSource
 
+from .conftest import BASE_URL, PORT, WRITE_HEADERS
+from .test_media_api import TRAVERSAL, add_and_index
 from .test_media_phone import CAMERA, GOPRO, Phone, Setup
-from .test_media_preview import jpeg_bytes, previews_for, put, transfer_files
-from .test_network_paths import NETWORK_PATHS, NOT_ON_A_DRIVE, disk  # noqa: F401 - fixture
+from .test_media_preview import gallery, jpeg_bytes, previews_for, put, snapshot, transfer_files  # noqa: F401
+from .test_network_paths import NETWORK_PATHS, NOT_ON_A_DRIVE, disk, indexed, move_to_network  # noqa: F401
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows paths")
 GX, PHOTO = f"{GOPRO}/GX010007.MP4", f"{CAMERA}/red.jpg"
@@ -551,3 +557,247 @@ def test_videos_make_room_for_other_transfers_only_if_needed(s, space, monkeypat
     assert s.ready() == [1]
     space.free = SPACE_RESERVE + 700
     assert s.job(GX)["state"] == "done" and s.ready() == []
+
+
+# ---------------------------------------------------------------- API
+MOVIE = "DCIM/Camera/20240101_080000.mp4"
+DATA = bytes(range(256)) * 1200  # more than one chunk of the response
+GETS, POSTS = ("play", "video"), ("play", "open")
+
+
+def ask(client, method, name, source, path, **headers):
+    url = f"/api/media/{name}"
+    if method == "GET":
+        return client.get(url, params={"source": source, "path": path}, headers=headers)
+    return client.post(url, json={"source": source, "path": path}, headers={**WRITE_HEADERS, **headers})
+
+
+def everything(client, source, path) -> dict:
+    """Status and code of all four requests for a file."""
+    answers = {}
+    for method, name in [("GET", n) for n in GETS] + [("POST", n) for n in POSTS]:
+        r = ask(client, method, name, source, path)
+        code = r.json().get("detail", {}).get("code") if r.headers["content-type"] == "application/json" else None
+        answers[f"{method} {name}"] = (r.status_code, code)
+    return answers
+
+
+def all_of(status, code) -> dict:
+    return dict.fromkeys(("GET play", "GET video", "POST play", "POST open"), (status, code))
+
+
+@pytest.fixture
+def movies(client, gallery):
+    """(client, source id) of the indexed gallery."""
+    put(gallery / MOVIE, DATA)
+    client.app.state.media.previews.auto = False
+    return client, add_and_index(client, gallery)
+
+
+def test_a_local_video_is_played_from_where_it_is(movies, gallery, started):
+    client, source = movies
+    before = snapshot(gallery)
+    r = ask(client, "GET", "play", source, MOVIE)
+    assert r.status_code == 200 and r.json() == {
+        "path": MOVIE, "ready": True, "needs_transfer": False, "size": len(DATA), "estimated_seconds": None}
+    r = ask(client, "GET", "video", source, MOVIE)
+    assert r.status_code == 200 and r.content == DATA and r.headers["content-length"] == str(len(DATA))
+    assert (r.headers["content-type"], r.headers["accept-ranges"]) == ("video/mp4", "bytes")
+    assert r.headers["cache-control"] == "private, no-cache" and "content-disposition" not in r.headers
+    r = ask(client, "POST", "play", source, MOVIE)
+    assert (r.status_code, r.json()["detail"]["code"]) == (400, "wrong_kind")
+    r = ask(client, "POST", "open", source, MOVIE)
+    assert (r.status_code, r.json()) == (200, {"ok": True}) and started == [(str(gallery / MOVIE),)]
+    assert snapshot(gallery) == before and client.app.state.media.previews.job is None
+    assert transfer_files(client.app.state.media) == []
+
+
+N = len(DATA)
+
+
+@pytest.mark.parametrize("asked, start, end", [
+    ("0-0", 0, 1), ("0-99", 0, 100), ("100000-230000", 100_000, 230_001), (f"{N - 1}-{N - 1}", N - 1, N),
+    ("-500", N - 500, N), (f"-{N + 5}", 0, N), ("1000-", 1000, N), (f"{N - 10}-{N + 10}", N - 10, N), ("0-", 0, N),
+])
+def test_parts_of_a_video(movies, asked, start, end):
+    client, source = movies
+    r = ask(client, "GET", "video", source, MOVIE, Range=f"bytes={asked}")
+    assert r.status_code == 206 and r.content == DATA[start:end]
+    assert r.headers["content-range"] == f"bytes {start}-{end - 1}/{N}"
+    assert r.headers["content-length"] == str(end - start) and r.headers["content-type"] == "video/mp4"
+
+
+@pytest.mark.parametrize("asked", [f"bytes={N}-", f"bytes={N + 5}-{N + 9}", "bytes=-0"])
+def test_parts_after_the_end(movies, asked):
+    client, source = movies
+    r = ask(client, "GET", "video", source, MOVIE, Range=asked)
+    assert r.status_code == 416 and r.headers["content-range"] == f"bytes */{N}"
+
+
+@pytest.mark.parametrize("asked", ["bytes=5-2", "bytes=x-y", "bytes=", "lines=0-5", "nonsense"])
+def test_broken_ranges(movies, asked):
+    client, source = movies
+    assert ask(client, "GET", "video", source, MOVIE, Range=asked).status_code == 400
+
+
+def test_an_old_part_is_not_mixed_with_a_new_file(movies):
+    client, source = movies
+    etag = ask(client, "GET", "video", source, MOVIE).headers["etag"]
+    assert ask(client, "GET", "video", source, MOVIE, Range="bytes=0-9", **{"If-Range": etag}).status_code == 206
+    assert ask(client, "GET", "video", source, MOVIE, Range="bytes=0-9", **{"If-Range": '"old"'}).status_code == 200
+
+
+def test_types_do_not_come_from_the_registry(client, tmp_path, monkeypatch):
+    assert VIDEO_TYPES.keys() == MEDIA_VIDEO_EXTENSIONS
+    monkeypatch.setattr("mimetypes.guess_type", lambda *a, **k: pytest.fail("may be anything on this computer"))
+    for ext in VIDEO_TYPES:
+        put(tmp_path / "clips" / f"a{ext.upper()}", b"v")
+    client.app.state.media.previews.auto = False
+    source = add_and_index(client, tmp_path / "clips")
+    for ext, media_type in VIDEO_TYPES.items():
+        r = ask(client, "GET", "video", source, f"a{ext.upper()}")
+        assert (r.status_code, r.headers["content-type"]) == (200, media_type) and media_type.startswith("video/")
+
+
+def test_only_indexed_videos(movies, gallery, started, monkeypatch):
+    client, source = movies
+    put(gallery / "DCIM" / "Camera" / "new.mp4", b"v")
+    put(gallery / "DCIM" / "Camera" / "tool.exe", b"v")
+    for path in ("DCIM/Camera/new.mp4", "DCIM/Camera/tool.exe", "DCIM/Camera/missing.mp4", "DCIM/100GOPRO/GL010141.LRV",
+                 "DCIM/Camera", MOVIE + ":x.mp4"):
+        assert everything(client, source, path) == all_of(404, "not_found"), path
+    assert everything(client, "dir-0123456789abcdef", MOVIE) == all_of(404, "not_found")
+    for path in ("DCIM/Camera/20250131_142205.jpg", "DCIM/Camera/20250131_142206.heic"):
+        assert everything(client, source, path) == all_of(400, "wrong_kind"), path
+    monkeypatch.setattr(media_preview, "MEDIA_VIDEO_EXTENSIONS", frozenset({".mov"}))
+    assert everything(client, source, MOVIE) == all_of(400, "wrong_kind")
+    assert started == []
+
+
+@pytest.mark.parametrize("path", TRAVERSAL + ["../x.mp4", "..\\x.mp4", "C:\\x.mp4", "\\\\server.invalid\\share\\x.mp4",
+                                              "//server.invalid/share/x.mp4"])
+def test_no_way_out_of_the_source(movies, gallery, started, path):
+    client, source = movies
+    put(gallery.parent / "x.mp4", b"v")
+    assert everything(client, source, path) == all_of(400, "invalid_path") and started == []
+
+
+def test_play_and_open_need_the_custom_header(movies, started):
+    client, source = movies
+    for name in POSTS:
+        url, body = f"/api/media/{name}", {"source": source, "path": MOVIE}
+        for headers in ({}, {**WRITE_HEADERS, "Origin": "https://evil.example"}):
+            r = client.post(url, json=body, headers=headers)
+            assert (r.status_code, r.json()["detail"]["code"]) == (403, "forbidden_origin"), name
+    assert started == [] and client.get("/api/media/open", params=body).status_code == 405
+
+
+def test_changed_and_missing_files(movies, gallery, started):
+    client, source = movies
+    outdated = {name: (409, "index_outdated") for name in ("GET play", "GET video", "POST open")}
+    gone = {name: (409, "source_disconnected") for name in outdated}
+    put(gallery / MOVIE, DATA + b"x")
+    assert everything(client, source, MOVIE) == {**outdated, "POST play": (400, "wrong_kind")}
+    os.remove(gallery / MOVIE)
+    assert everything(client, source, MOVIE) == {**outdated, "POST play": (400, "wrong_kind")}
+    os.rename(gallery, gallery.with_name("unplugged"))  # inside tmp_path
+    assert everything(client, source, MOVIE) == {**gone, "POST play": (400, "wrong_kind")}  # just now
+    client.app.state.media.previews._sources = (-1e9, {})
+    assert everything(client, source, MOVIE) == all_of(409, "source_disconnected")
+    assert started == []
+
+
+@pytest.mark.parametrize("error, status, code", [
+    (OSError(0, "no program for this type", None, 1155), 500, "open_failed"), (FileNotFoundError(), 404, "not_found"),
+    (NotImplementedError(), 501, "unsupported"), (system.PathError("invalid_path", "x"), 400, "invalid_path"),
+])
+def test_errors_of_opening(movies, monkeypatch, caplog, error, status, code):
+    client, source = movies
+
+    def open_video(path):
+        raise error
+
+    monkeypatch.setattr(system, "open_video", open_video)
+    r = ask(client, "POST", "open", source, MOVIE)
+    assert (r.status_code, r.json()["detail"]["code"]) == (status, code)
+    assert (MOVIE in caplog.text) is (code == "open_failed")
+
+
+# ---------------------------------------------------------------- network folders
+@windows_only
+@pytest.mark.parametrize("path", NETWORK_PATHS)
+def test_videos_of_a_network_folder_are_never_looked_at(client, media, indexed, disk, started, path):  # noqa: F811
+    move_to_network(media, indexed, path)
+    assert everything(client, indexed, "b.mp4") == all_of(409, "source_disconnected")
+    # even if it were taken for a connected one
+    media.provider._drives = lambda: [LocalSource(indexed, "share", path, "folder", None)]
+    media.provider.folders = list
+    media.previews._sources = (-1e9, {})
+    assert everything(client, indexed, "b.mp4") == {**all_of(400, "not_local"), "POST play": (400, "wrong_kind")}
+    assert disk == [] and started == []
+
+
+# ---------------------------------------------------------------- API with a phone
+@pytest.fixture
+def phone_api(s, manager, index, settings, scan_roots):
+    client = TestClient(create_app(PORT, manager, index, settings, scan_roots, s.media), base_url=BASE_URL)
+    return SimpleNamespace(client=client, s=s, ask=lambda method, name, path, **headers: ask(
+        client, method, name, s.phone.id, path, **headers))
+
+
+def test_watching_a_phone_video(phone_api, started):
+    s, get, video = phone_api.s, phone_api.ask, content(0)
+    info = get("GET", "play", VIDEOS[0]).json()
+    assert (info["ready"], info["needs_transfer"], info["size"]) == (False, True, len(video))
+    for method, name in (("GET", "video"), ("POST", "open")):
+        r = get(method, name, VIDEOS[0])
+        assert (r.status_code, r.json()["detail"]["code"]) == (409, "not_transferred")
+    s.phone.read_gate = threading.Event()
+    r = get("POST", "play", VIDEOS[0])
+    assert r.status_code == 202 and r.json()["ready"] is False
+    job = r.json()["job"]
+    assert (job["path"], job["total"], job["play"], job["playable"]) == (VIDEOS[0], len(video), True, False)
+    assert s.phone.reading.wait(5)
+    again = get("POST", "play", VIDEOS[0])
+    assert again.status_code == 202 and again.json()["job"]["state"] == "transferring"
+    r = get("POST", "play", VIDEOS[1])
+    assert (r.status_code, r.json()["detail"]["code"]) == (409, "frames_job_running")
+    s.phone.read_gate.set()
+    s.previews.wait()
+    job = phone_api.client.get("/api/media/frames/job").json()["job"]
+    assert (job["state"], job["playable"], job["bytes"]) == ("done", True, len(video))
+
+    s.unplug()
+    assert get("GET", "play", VIDEOS[0]).json()["ready"] is True
+    r = get("POST", "play", VIDEOS[0])
+    assert (r.status_code, r.json()) == (202, {"ready": True, "job": None})
+    r = get("GET", "video", VIDEOS[0], Range="bytes=100-199")
+    assert r.status_code == 206 and r.content == video[100:200] and r.headers["content-type"] == "video/mp4"
+    assert get("GET", "video", VIDEOS[0]).content == video and started == []
+    assert get("POST", "open", VIDEOS[0]).json() == {"ok": True}
+    assert started == [(str(s.file(VIDEOS[0])),)] and Path(started[0][0]).parent == s.media.base / "tmp"
+    assert len(phone_api.client.get("/api/media/frames", params={"source": s.phone.id, "path": VIDEOS[0]})
+               .json()["frames"]) == FRAME_COUNT
+    assert s.reads() == ["v0"]
+    for method, name in (("GET", "play"), ("POST", "play")):
+        r = get(method, name, VIDEOS[1])
+        assert (r.status_code, r.json()["detail"]["code"]) == (409, "source_disconnected")
+
+
+def test_no_room_for_a_phone_video(phone_api, monkeypatch):
+    monkeypatch.setattr(media_preview.shutil, "disk_usage", lambda path: SimpleNamespace(free=1000))
+    r = phone_api.ask("POST", "play", GX)
+    assert (r.status_code, r.json()["detail"]["code"]) == (507, "insufficient_space")
+    assert phone_api.s.previews.job is None and phone_api.s.files() == []
+
+
+def test_watching_through_the_api_counts_as_watching(phone_api):
+    s = phone_api.s
+    for name, method in (("video", "GET"), ("open", "POST")):
+        s.previews.clear_cache()
+        for i in (0, 1):
+            s.play(VIDEOS[i])
+        assert phone_api.ask(method, name, VIDEOS[0]).status_code == 200
+        phone_api.ask("GET", "play", VIDEOS[1])
+        s.play(VIDEOS[2])
+        assert s.ready() == [0, 2], name
