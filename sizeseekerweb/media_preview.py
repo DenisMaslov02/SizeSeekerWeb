@@ -1,7 +1,9 @@
 """Previews of the media gallery: tiles, large image views and video stills.
 
-Everything generated goes to ``<data dir>/media/cache``; MTP transfers for
-video stills go to ``<data dir>/media/tmp`` and are deleted right after use.
+Everything generated goes to ``<data dir>/media/cache``; MTP transfers go to
+``<data dir>/media/tmp`` and are deleted right after use. Only videos that were
+transferred whole stay there for playing, the PLAY_KEPT ones watched last and no
+longer than until the next start. Local videos are played from where they are.
 Sources are only read: Pillow opens images, ffmpeg/ffprobe get source files
 as their only inputs (output is always a temp file in the cache folder that is
 then moved into place), MTP phones are read through :mod:`wpd` (thumbnail
@@ -28,20 +30,22 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
 from PIL import Image, ImageOps
 
-from . import child_job, wpd
+from . import child_job, system, wpd
 from .media_index import MediaIndexManager, NotIndexedError, SourceDisconnectedError, UnknownSourceError
+from .media_names import MEDIA_VIDEO_EXTENSIONS
 from .media_sources import LocalSource, NotOnPhoneError, PhoneFiles, PhoneListingError
 from .system import one_line
 
@@ -77,8 +81,13 @@ CREATE_NO_WINDOW = 0x08000000
 DB_FILE = "previews.sqlite"
 TRANSFER_PREFIX = "transfer-"
 TRANSFER_FILE = re.compile(re.escape(TRANSFER_PREFIX) + ".*", re.DOTALL)
+PLAY_PREFIX = "play-"
+PLAY_FILE = re.compile(  # see PreviewManager._kept_name
+    re.escape(PLAY_PREFIX) + "[0-9a-f]{40}(?:" + "|".join(map(re.escape, sorted(MEDIA_VIDEO_EXTENSIONS))) + ")")
+PLAY_KEPT = 2          # transferred videos that stay for watching them again
 PART_FILE = re.compile(r"\.[0-9a-f]{40}\.[0-9a-f]{32}\.part")  # see PreviewCache.store
 LOCK_PAUSES = (0.05, 0.1, 0.25, 0.6)  # seconds between five tries with a file another program has open
+KEEP_PAUSES = (*LOCK_PAUSES, 2.0, 5.0)  # a virus scanner takes longer for a whole video, which took minutes to get
 
 
 # ---------------------------------------------------------------- errors
@@ -128,6 +137,14 @@ class PreviewsBusyError(PreviewError):
 
 class FramesJobBusyError(PreviewError):
     """A transfer for video stills is already running."""
+
+
+class NotTransferredError(PreviewError):
+    """The video is on a phone and has to be transferred before it can be played."""
+
+
+class OpenError(PreviewError):
+    """Windows did not open a video: "not_found", "unsupported" or "open_failed"."""
 
 
 class InsufficientSpaceError(PreviewError):
@@ -300,6 +317,8 @@ class PreviewCache:
         self.folder = Path(folder)
         self.tmp = self.folder.parent / "tmp"
         self._lock = threading.Lock()
+        self._kept_lock = threading.Lock()
+        self._watched: list[str] = []  # names of kept videos, the one watched last at the end
         self._size: tuple[float, dict] | None = None
         self.retries = 0  # how often a file was tried again because another program had it open
         self.sleep = time.sleep
@@ -345,13 +364,14 @@ class PreviewCache:
         for folder in (self.folder, self.tmp):
             folder.mkdir(parents=True, exist_ok=True)  # <data dir>/media/cache and /tmp only
 
-    def _patiently(self, action, done=None) -> None:
+    def _patiently(self, action, done=None, pauses=LOCK_PAUSES) -> None:
         """``action()``, again for about a second while another program has the file open.
 
         Virus scanners and the Windows search open new files for a moment
-        (WinError 32). ``done()``: what the action is for is already there.
+        (WinError 32). ``done()``: what the action is for is already there. ``pauses``:
+        other ones between the tries.
         """
-        for pause in (*LOCK_PAUSES, None):
+        for pause in (*pauses, None):
             try:
                 action()
                 return
@@ -411,8 +431,66 @@ class PreviewCache:
         except OSError:
             log.warning("could not remove temp file %s", path, exc_info=True)
 
+    # -- transferred videos, kept for playing
+    def kept(self, name: str, size: int, watched: bool = False) -> Path | None:
+        """The kept video ``name``, None if there is none. ``watched``: it is being watched now."""
+        path = self.tmp / name
+        with self._kept_lock if watched else nullcontext():  # not between looking and removing in trim()
+            try:
+                st = os.stat(path)
+            except OSError:
+                return None
+            if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+                return None
+            if watched:
+                self._note_watched(name)
+        return path
+
+    def _note_watched(self, name: str) -> None:
+        self._watched = [n for n in self._watched if n != name] + [name]
+
+    def keep(self, temp: Path, name: str, title: str) -> Path:
+        """A complete transfer becomes the kept video ``name``. ``title`` is the file as shown in the log."""
+        path = self.tmp / name
+
+        def move():
+            with self._kept_lock:
+                os.replace(temp, path)  # both in <data dir>/media/tmp
+                self._note_watched(name)
+
+        try:
+            self._patiently(move, pauses=KEEP_PAUSES)
+        except PermissionError as exc:
+            log.warning("transfer of %s not saved: cache_locked (WinError %s)", one_line(title),
+                        getattr(exc, "winerror", None))
+            raise CacheLockedError("cache_locked") from None
+        self.trim(PLAY_KEPT)
+        return path
+
+    def trim(self, count: int) -> None:
+        """Remove all kept videos but the ``count`` watched last, also those of an earlier start.
+
+        One that is open in a player stays; the next time tries again.
+        """
+        with self._kept_lock:
+            try:
+                names = [name for name in os.listdir(self.tmp) if PLAY_FILE.fullmatch(name)]
+            except OSError:
+                names = []
+            self._watched = [name for name in self._watched if name in names]
+            names.sort(key=lambda name: self._watched.index(name) if name in self._watched else -1)
+            for name in names[:max(len(names) - count, 0)]:
+                try:
+                    os.remove(self.tmp / name)  # own file in <data dir>/media/tmp
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    log.info("%s stays for now: in use (WinError %s)", name, getattr(exc, "winerror", None))
+            self._size = None
+
     def discard_leftovers(self) -> None:
-        """Temp files a crashed run or another program left behind."""
+        """Temp files a crashed run or another program left behind, and the videos kept for playing."""
+        self.trim(0)
         for folder, pattern in ((self.tmp, TRANSFER_FILE), (self.folder, PART_FILE)):
             try:
                 names = os.listdir(folder)
@@ -690,15 +768,20 @@ class PreviewRun:
         }
 
 
-# ---------------------------------------------------------------- MTP stills
+# ---------------------------------------------------------------- MTP stills and playing
 class FramesJob:
-    """Transfers one MTP video (or its ``lrv``) into ``<data>/media/tmp``, renders
-    the stills and deletes the transfer file again - also on error/cancel."""
+    """Transfers one MTP video (or its ``lrv``) into ``<data>/media/tmp`` and renders the stills.
+
+    The whole video stays there for playing (see :meth:`PreviewCache.keep`). An LRV and
+    whatever is incomplete is deleted again - also on error/cancel. ``playing``: the job was
+    started to watch the video, so it is a success without stills as well.
+    """
 
     def __init__(self, manager: "PreviewManager", source, item: Item, lrv: bool, size: int,
-                 suffix: str) -> None:
+                 suffix: str, playing: bool = False) -> None:
         self.manager, self.source, self.item = manager, source, item
-        self.lrv, self.total, self.suffix = lrv, size, suffix
+        self.lrv, self.total, self.suffix, self.playing = lrv, size, suffix, playing
+        self.play = not lrv and _is_playable(item)  # the video can be played when it was transferred
         self.state = "pending"  # pending | transferring | rendering | done | cancelled | error
         self.error_message: str | None = None
         self.bytes = 0
@@ -710,6 +793,10 @@ class FramesJob:
     def finished(self) -> bool:
         return self.state in ("done", "cancelled", "error")
 
+    @property
+    def cancelling(self) -> bool:
+        return self._cancel.is_set()
+
     def cancel(self) -> None:
         self._cancel.set()
 
@@ -718,33 +805,32 @@ class FramesJob:
         cache = self.manager.cache
         target = None
         try:
-            if self.manager._frames_cached(self.item):
+            if not self.playing and self.manager._frames_cached(self.item):
                 self.state = "done"
                 return
-            self.manager._check_space(self.total)
-            target = cache.temp_file(self.suffix)
-            self.state = "transferring"
-            with self.manager._device(self.source, None, self.item.path) as phone:
-                found = self.manager._locate(phone, self.item)
-                if self.lrv:
-                    found = self.manager._beside(phone, self.item, self.item.entry["lrv"])
-                    if found is None:
-                        raise IndexOutdatedError("file_missing")
-                with open(target, "xb") as out, closing(phone.dev.read(found.id)) as blocks:
-                    for block in blocks:
-                        if self._cancel.is_set():
-                            self.state = "cancelled"
-                            return
-                        out.write(block)
-                        self.bytes += len(block)
-            if self._cancel.is_set():
-                self.state = "cancelled"
-                return
+            video = self.manager._kept_video(self.item)
+            if video is None:
+                self.manager._check_space(self.total)
+                video = target = cache.temp_file(self.suffix)
+                self.state = "transferring"
+                if not self._transfer(target):
+                    self.state = "cancelled"
+                    return
+                if self.play:
+                    video = cache.keep(target, self.manager._kept_name(self.item), self.item.path)
+            else:
+                self.bytes = self.total
             self.state = "rendering"
-            self.manager._render_frames(self.item, str(target), self._cancel)
+            try:
+                if not self.manager._frames_cached(self.item):
+                    self.manager._render_frames(self.item, str(video), self._cancel)
+            except Exception as exc:  # noqa: BLE001 - the video can be watched all the same
+                if not self.playing:
+                    raise
+                log.warning("no stills of %s: %s", one_line(self.item.path), one_line(exc))
             self.state = "cancelled" if self._cancel.is_set() else "done"
         except Exception as exc:  # noqa: BLE001 - reported in the status
-            if not isinstance(exc, CacheLockedError):  # PreviewCache.store has logged that one
+            if not isinstance(exc, CacheLockedError):  # PreviewCache has logged that one
                 log.warning("stills of %s failed", one_line(self.item.path), exc_info=True)
             self.state = "error"
             self.error_message = (INDEX_OUTDATED if isinstance(exc, IndexOutdatedError)
@@ -754,15 +840,53 @@ class FramesJob:
                 cache.discard(target)
             self.finished_at = time.time()
 
+    def _transfer(self, target: Path) -> bool:
+        """The whole file into ``target``; False if cancelled meanwhile."""
+        if self.source is None:
+            raise SourceGoneError(SOURCE_GONE)
+        with self.manager._device(self.source, None, self.item.path) as phone:
+            found = self.manager._locate(phone, self.item)
+            if self.lrv:
+                found = self.manager._beside(phone, self.item, self.item.entry["lrv"])
+                if found is None:
+                    raise IndexOutdatedError("file_missing")
+            with open(target, "xb") as out, closing(phone.dev.read(found.id)) as blocks:
+                for block in blocks:
+                    if self._cancel.is_set():
+                        return False
+                    out.write(block)
+                    self.bytes += len(block)
+        if self._cancel.is_set():
+            return False
+        if not self.lrv and self.bytes != self.total:
+            log.warning("%s: %d of %d bytes received", one_line(self.item.path), self.bytes, self.total)
+            raise DeviceError(DEVICE_FAILED)
+        return True
+
     def status(self) -> dict:
         return {
             "state": self.state, "error": self.error_message, "source": self.item.source_id,
             "path": self.item.path, "bytes": self.bytes, "total": self.total,
+            "play": self.play, "playable": self.play and self.manager._kept_video(self.item) is not None,
             "started_at": self.started_at, "finished_at": self.finished_at,
         }
 
 
 # ---------------------------------------------------------------- manager
+def _is_playable(item: Item) -> bool:
+    """The extension decides, whatever kind an index of an earlier version says."""
+    return item.entry["kind"] == "video" and _extension(item) in MEDIA_VIDEO_EXTENSIONS
+
+
+def _extension(item: Item) -> str:
+    return os.path.splitext(item.entry["name"])[1].lower()
+
+
+def _estimate(size: int) -> float:
+    """Seconds a transfer from a phone will take."""
+    return round(size / MTP_BYTES_PER_SECOND, 1)
+
+
 def _ready(source) -> bool:
     """Connected and readable: a phone shows no storage until it is unlocked."""
     return source.connected and (source.type != "mtp" or source.space()[0] is not None)
@@ -878,10 +1002,14 @@ class PreviewManager:
             raise IndexOutdatedError("file_changed")
 
     def _check_space(self, size: int) -> None:
+        """InsufficientSpaceError if a transfer does not fit, even without the videos kept for playing."""
         self.cache.ensure()
-        free = shutil.disk_usage(self.cache.tmp).free
-        if free < size + SPACE_RESERVE:
-            raise InsufficientSpaceError("insufficient_space")
+        for count in (None, *range(PLAY_KEPT - 1, -1, -1)):
+            if count is not None:
+                self.cache.trim(count)
+            if shutil.disk_usage(self.cache.tmp).free >= size + SPACE_RESERVE:
+                return
+        raise InsufficientSpaceError("insufficient_space")
 
     # -- ffmpeg
     def _probe(self, source: str) -> float | None:
@@ -1249,21 +1377,26 @@ class PreviewManager:
         result = {"path": item.path, "available": False, "count": FRAME_COUNT, "needs_transfer": False,
                   "size": None, "estimated_seconds": None, "duration": None}
         if not self._frames_cached(item):
-            source = self._connected(source_id)
-            if source is None:
+            kept = self._kept_video(item)  # of a phone, which need not be connected then
+            source = self._connected(source_id) if kept is None else None
+            if kept is None and source is None:
                 raise NotCachedError("not_cached")
             if not self.tools.available:  # before offering a transfer that could not be used
                 raise FfmpegMissingError("ffmpeg_missing")
-            if source.type == "mtp":
+            if kept is not None:
+                video = str(kept)
+            elif source.type == "mtp":
                 _lrv, size, _suffix = self._transfer_target(source, item)
-                result.update(needs_transfer=True, size=size,
-                              estimated_seconds=round(size / MTP_BYTES_PER_SECOND, 1))
+                result.update(needs_transfer=True, size=size, estimated_seconds=_estimate(size))
                 return result
-            local = self._local_path(source, item)
-            self._check_unchanged(local, item.entry)
-            lrv = self._local_path(source, item, item.entry["lrv"]) if item.entry["lrv"] else None
+            else:
+                video = self._local_path(source, item)
+                self._check_unchanged(video, item.entry)
+                lrv = self._local_path(source, item, item.entry["lrv"]) if item.entry["lrv"] else None
+                if lrv and os.path.isfile(lrv):
+                    video = lrv
             try:
-                self._render_frames(item, lrv if lrv and os.path.isfile(lrv) else local)
+                self._render_frames(item, video)
             except _Failed as exc:
                 raise NoPreviewError(str(exc)) from None
         result["available"] = True
@@ -1354,25 +1487,129 @@ class PreviewManager:
         """:meth:`annotate` for the files of a target folder."""
         self.annotate(self._target_source(folder).id, files, "")
 
-    # -- MTP stills job
-    def start_frames_job(self, source_id: str, path: str) -> FramesJob:
+    # -- playing videos
+    def _video(self, source_id: str, path: str) -> Item:
         item = self._item(source_id, path)
-        if item.entry["kind"] != "video":
+        if not _is_playable(item):
             raise WrongKindError("not_a_video")
+        return item
+
+    @staticmethod
+    def _kept_name(item: Item) -> str:
+        return f"{PLAY_PREFIX}{item.key('play')}{_extension(item)}"
+
+    def _kept_video(self, item: Item, watched: bool = False) -> Path | None:
+        """The whole video as it was transferred from a phone, None if that is not there (any more)."""
+        if not _is_playable(item):
+            return None
+        return self.cache.kept(self._kept_name(item), item.entry["size"], watched)
+
+    def _local_video(self, source, item: Item) -> str:
+        """Absolute path of an indexed video of a local source, as it was when indexed."""
+        path = self._local_path(source, item)
+        system.check_path(path)
+        try:
+            self._check_unchanged(path, item.entry)
+        except IndexOutdatedError:
+            if not os.path.isdir(source.path):  # drive or folder unplugged
+                raise SourceDisconnectedError(source.id) from None
+            raise
+        return path
+
+    def play_info(self, source_id: str, path: str) -> dict:
+        """Can the video be played right now? Changes nothing and does not open the phone."""
+        item = self._video(source_id, path)
+        result = {"path": item.path, "ready": True, "needs_transfer": False, "size": item.entry["size"],
+                  "estimated_seconds": None}
+        if self._kept_video(item) is None:
+            source = self._connected(source_id)
+            if source is None:
+                raise SourceDisconnectedError(source_id)
+            if source.type == "mtp":
+                result.update(ready=False, needs_transfer=True, estimated_seconds=_estimate(item.entry["size"]))
+            else:
+                self._local_video(source, item)
+        return result
+
+    def video_file(self, source_id: str, path: str) -> str:
+        """The file to play: a local video itself, the transferred copy of one on a phone."""
+        item = self._video(source_id, path)
+        kept = self._kept_video(item, watched=True)
+        if kept is not None:
+            return str(kept)
+        source = self._connected(source_id)
+        if (source.type if source is not None else self.media.indexed_type(source_id)) == "mtp":
+            raise NotTransferredError("not_transferred")
+        if source is None:
+            raise SourceDisconnectedError(source_id)
+        return self._local_video(source, item)
+
+    def open_video(self, source_id: str, path: str) -> None:
+        """Play a video in the default program of Windows, see :func:`system.open_video`."""
+        file = self.video_file(source_id, path)
+        try:
+            system.open_video(file)
+        except FileNotFoundError:
+            raise OpenError("not_found") from None
+        except NotImplementedError:
+            raise OpenError("unsupported") from None
+        except OSError as exc:  # e.g. no program for this type (WinError 1155)
+            log.warning("%s could not be opened", one_line(path), exc_info=True)
+            raise OpenError("open_failed") from exc
+
+    # -- MTP job: stills and playing
+    def _phone(self, source_id: str):
         source = self._source(source_id)
         if source is None or not source.connected:
             raise SourceDisconnectedError(source_id)
         if source.type != "mtp":
             raise WrongKindError("not_a_phone")
+        return source
+
+    def start_frames_job(self, source_id: str, path: str) -> FramesJob:
+        item = self._item(source_id, path)
+        if item.entry["kind"] != "video":
+            raise WrongKindError("not_a_video")
+        kept = self._kept_video(item) is not None  # then nothing is transferred
+        source = None if kept else self._phone(source_id)
         if not self.tools.available:
             raise FfmpegMissingError("ffmpeg_missing")
         self._check_no_job()
-        lrv, size, suffix = self._transfer_target(source, item)  # may list a large folder: not under the lock
-        self._check_space(size)
+        if kept:
+            lrv, size, suffix = False, item.entry["size"], _extension(item)
+        else:
+            lrv, size, suffix = self._transfer_target(source, item)  # may list a large folder: not under the lock
         with self._lock:
+            return self._start_job(FramesJob(self, source, item, lrv, size, suffix))
+
+    def start_play_job(self, source_id: str, path: str) -> FramesJob | None:
+        """The transfer of a whole video for playing it: a new one or the one that is going on.
+
+        None if the video was transferred already. Does not wait for the phone.
+        """
+        item = self._video(source_id, path)
+        if self._kept_video(item) is not None:
+            return None
+        source = self._phone(source_id)
+        with self._lock:
+            job = self.job
+            if (job is not None and not job.finished and not job.cancelling and job.play
+                    and job.item.key("play") == item.key("play")):
+                return job
             self._check_no_job()
-            job = FramesJob(self, source, item, lrv, size, suffix)
-            self.job = job
+            if self._kept_video(item) is not None:  # since the look above
+                return None
+            return self._start_job(FramesJob(self, source, item, False, item.entry["size"], _extension(item),
+                                             playing=True))
+
+    def _start_job(self, job: FramesJob) -> FramesJob:
+        """Under the lock, so that only the one job that is started takes up space."""
+        self._check_no_job()
+        if self._kept_video(job.item) is None:
+            if job.play:
+                self.cache.trim(PLAY_KEPT - 1)
+            self._check_space(job.total)
+        self.job = job
         threading.Thread(target=job.run, daemon=True, name="sizeseeker-frames").start()
         return job
 

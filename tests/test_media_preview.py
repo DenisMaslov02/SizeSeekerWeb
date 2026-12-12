@@ -1018,13 +1018,14 @@ def test_mtp_frames_job_error_deletes_the_transfer(phone_setup):
     assert transfer_files(s.media) == []
 
 
-def test_mtp_frames_job_render_error_deletes_the_transfer(phone_setup):
+def test_mtp_frames_job_render_error_keeps_the_video_for_playing(phone_setup):
     s = phone_setup
     s.runner.returncode = 1
     job = s.previews.start_frames_job(s.phone.id, "Phone/DCIM/Camera/20240101_080000.mp4")
     s.previews.wait()
     assert job.status()["state"] == "error" and job.status()["bytes"] == len(VIDEO)
-    assert s.runner.frame_inputs() and transfer_files(s.media) == []
+    [name] = transfer_files(s.media)
+    assert name.startswith("play-") and {Path(p).name for p in s.runner.frame_inputs()} == {name}
 
 
 def test_mtp_frames_job_with_a_locked_cache_file(phone_setup, monkeypatch, caplog):

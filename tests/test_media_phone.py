@@ -170,7 +170,8 @@ def test_views_and_stills_after_plugging_in_read_the_right_file(s, shift, monkey
     assert s.previews.frames(s.phone.id, f"{GOPRO}/GX010007.MP4")["size"] == 700
     job = s.job(f"{GOPRO}/GX010007.MP4")
     assert (job["state"], job["bytes"]) == ("done", 700) and set(s.received) == {b"l" * 700}
-    assert transfer_files(s.media) == []
+    [kept] = transfer_files(s.media)  # the whole video stays for playing, the LRV does not
+    assert kept.startswith("play-") and (s.media.base / "tmp" / kept).read_bytes() == b"b" * 5000
 
 
 def test_remembered_ids_are_checked_again_after_plugging_in(s):
