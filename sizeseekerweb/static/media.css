@@ -461,6 +461,20 @@ button.m-target-name:hover { background: var(--surface-2); }
 .m-lb-next { grid-column: 3; }
 .m-lb-close { position: absolute; top: 16px; right: 20px; min-width: 44px; min-height: 44px; z-index: 1; }
 
+/* the player: the same view with a video */
+.m-lb-frame video { width: min(100cqw, 100cqh * var(--ratio, 16 / 9)); aspect-ratio: var(--ratio, 16 / 9); border-radius: 6px; background: #000; cursor: default; }
+.m-lb-frame video:fullscreen { border-radius: 0; }
+.m-player-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 16px; max-width: 100%; cursor: default; }
+.m-player-foot .m-lb-caption { min-width: 0; }
+.m-player-problem { display: flex; flex-direction: column; align-items: center; gap: 16px; max-width: 100%; padding: 24px; text-align: center; cursor: default; }
+.m-player-problem p { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+.m-player .toast { top: 16px; bottom: auto; height: max-content; } /* not over the controls and the title */
+.m-play-note:empty { display: none; }
+@media (max-width: 700px) { /* the close button above the video instead of beside it */
+  .m-player .m-lb-stage { display: block; padding: 68px 12px 12px; }
+  .m-player .m-lb-close { top: 12px; right: 12px; }
+}
+
 /* ---------------------------------------------------------------- smaller windows */
 @media (max-width: 1150px) {
   .m-layout { flex-wrap: wrap; }

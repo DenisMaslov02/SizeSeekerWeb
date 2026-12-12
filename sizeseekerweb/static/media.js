@@ -1,10 +1,12 @@
 // Media area ("Medien"): step 1 "Sammeln" - sources, folder tree, gallery,
 // details with stills, enlarged view and the collecting basket; step 2
 // "Verteilen" - a target folder for each collected file, where folders can be
-// created and renamed. Step 3 "Übersicht & Ausführen" is in transfer.js.
-import { formatDuration, formatNumber, formatSize, formatTime, getLang, t } from "./i18n.js";
+// created and renamed. Step 3 "Übersicht & Ausführen" is in transfer.js, watching videos in player.js.
+import { formatDuration, formatNumber, formatPercent, formatSize, formatTime, getLang, t } from "./i18n.js";
 import { POLL_IDLE_MS, SOURCES_EVERY, api, bar, el, filesText, fill, icon, keepFocus, reveal, showCrumbs, showToast } from "./ui.js";
 import { basket, basketKey, movedPath } from "./basket.js";
+import { closePlayer, videoButtons } from "./player.js";
+import { jobStep } from "./player_rules.js";
 import { buildTransfer, planChanged, showTransfer, sourcesChanged, targetRenamed } from "./transfer.js";
 
 const view = document.getElementById("view");
@@ -31,7 +33,7 @@ const state = {
   folder: null, // last /api/media/folder answer for sourceId + path
   children: new Map(), // "source\0path" -> subfolders (from folder answers)
   expanded: new Map(), // source id -> Set of open folder paths
-  selected: null, // { source, path, folderPath, file } shown in the details panel
+  selected: null, // { entry, file, folderPath, wish } shown in the details panel; wish: see player.js
   previews: null, // last /api/media/previews answer
   basketOpen: false, // in small windows, where the basket is a bar at the bottom
   build: null, // last build status of /api/media/index
@@ -58,6 +60,7 @@ const state = {
 let shell = null; // DOM of the media area while it is shown
 let folderSeq = 0;
 let detailsSeq = 0;
+let watchedSeq = 0; // the details (their detailsSeq) that show the progress of a job
 let targetSeq = 0;
 let retryCounter = 0;
 let naming = false; // a folder is being created or renamed
@@ -137,6 +140,10 @@ const ERROR_TEXTS = {
   previews_running: "mPreviewsBusy",
   media_index_running: "mIndexBusy",
   insufficient_space: "mNoSpace",
+  not_transferred: "mNotTransferred",
+  open_failed: "mOpenFailed",
+  unsupported: "mOpenUnsupported",
+  wrong_kind: "mWrongKind",
 };
 
 function errorText(err) {
@@ -330,7 +337,9 @@ function buildShell() {
     heads: new Map(), // recording key -> info line of its heading
     pollTimer: null, pollSeq: 0, polls: 0, retriedAt: 0,
     sourcesReady: null,
+    watching: null, // buttons of the shown video, see player.js
   };
+  closePlayer(); // it speaks the language before
   view.replaceChildren(root);
   view.focus({ preventScroll: true });
 
@@ -425,6 +434,7 @@ async function loadSources(force = false) {
   if (plugged) { // "Quelle nicht verbunden"
     renderBasketViews();
     sourcesChanged();
+    shell.watching?.load();
   }
 }
 
@@ -805,7 +815,10 @@ async function poll() {
 
   const busy = running(b) || running(run) || running(prev.job) || prev.pending.length > 0;
   me.polls = busy ? 0 : me.polls + 1;
-  if (!busy && me.polls % SOURCES_EVERY === 0) loadSources();
+  if (!busy && me.polls % SOURCES_EVERY === 0) {
+    loadSources();
+    me.watching?.retry();
+  }
   me.pollTimer = setTimeout(poll, busy ? POLL_BUSY_MS : POLL_IDLE_MS);
 }
 
@@ -1498,7 +1511,9 @@ function addAllVideos() {
 
 // ------------------------------------------------------------------ details
 function openDetails(ref, opener) {
-  state.selected = { entry: ref.entry, file: ref.file, folderPath: ref.folderPath };
+  const before = state.selected;
+  const same = before && basketKey(before.entry.source, before.entry.path) === ref.key;
+  state.selected = { entry: ref.entry, file: ref.file, folderPath: ref.folderPath, wish: same ? before.wish : null };
   shell.detailsOpener = opener;
   shell.detailsKey = ref.key;
   setBasketOpen(false); // in small windows it would cover them
@@ -1510,6 +1525,7 @@ function openDetails(ref, opener) {
 function emptyDetails() {
   state.selected = null;
   detailsSeq++; // late answers no longer count
+  shell.watching = null;
   shell.details.hidden = true;
   shell.details.replaceChildren();
   syncSelected();
@@ -1524,7 +1540,8 @@ function closeDetails() {
 /** Another folder or source is opened: its files have nothing to do with the open details. */
 function leaveDetails() {
   const { details, lightbox } = shell;
-  if (lightbox.dialog.open) lightbox.dialog.close(); // gives the focus back to the details
+  closePlayer(); // gives the focus back to the details, as the enlarged view does
+  if (lightbox.dialog.open) lightbox.dialog.close();
   const focused = details.contains(document.activeElement);
   emptyDetails();
   if (focused) view.focus({ preventScroll: true }); // the tile it was opened from is going away, too
@@ -1557,7 +1574,10 @@ function renderDetails() {
   });
   syncToggle();
   shell.syncDetailsToggle = syncToggle;
-  const actions = [toggle];
+  shell.watching = file.kind === "video"
+    ? videoButtons(sel, { errorText, current: () => seq === detailsSeq, watch: () => watchJob(sel, media, seq) })
+    : null;
+  const actions = [toggle, ...(shell.watching?.nodes ?? [])];
   if (source?.type === "local" && source.connected && source.path) {
     const absolute = `${source.path.replace(/[\\/]+$/, "")}\\${entry.path.replaceAll("/", "\\")}`;
     actions.push(el("button", { class: "btn", type: "button", onclick: () => reveal(absolute) }, icon("reveal"), t("mRevealFolder")));
@@ -1569,6 +1589,7 @@ function renderDetails() {
     el("dl", { class: "m-info" }, rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
     file.date_unreliable ? el("p", { class: "warning m-note m-date-hint", role: "note" }, dateHint(state.folder)) : null,
     el("div", { class: "actions" }, actions),
+    shell.watching?.note,
   );
   shell.details.hidden = false;
   if (file.kind === "video") loadFrames(sel, media, seq);
@@ -1599,18 +1620,19 @@ function showImage(sel, box) {
 
 async function loadFrames(sel, box, seq) {
   const { source, path } = sel.entry;
+  const late = () => seq !== detailsSeq || watchedSeq === seq; // other details, or the box shows a job by now
   box.replaceChildren(el("p", { class: "loading m-frames-loading" }, el("span", { class: "mini-spinner", "aria-hidden": "true" }), t("mFramesLoading")));
   let info;
   try {
     const { job } = await api("GET", "/api/media/frames/job");
-    if (seq !== detailsSeq) return;
-    if (running(job) && job.source === source && job.path === path) {
+    if (late()) return;
+    if (sel.wish || (running(job) && job.source === source && job.path === path)) {
       watchJob(sel, box, seq);
       return;
     }
     info = await api("GET", `/api/media/frames?${query({ source, path })}`);
   } catch (err) {
-    if (seq !== detailsSeq) return;
+    if (late()) return;
     const text = err.code === "no_preview" ? t("mNoFrames") : errorText(err);
     const retry = ["device_busy", "device_error", "cache_locked"].includes(err.code)
       ? el("button", { class: "btn small", type: "button", onclick: () => loadFrames(sel, box, seq) }, t("mRetry"))
@@ -1618,7 +1640,7 @@ async function loadFrames(sel, box, seq) {
     fill(box, el("p", { class: "m-status-note" }, text), retry);
     return;
   }
-  if (seq !== detailsSeq) return;
+  if (late()) return;
   if (info.duration != null) {
     sel.file.duration = info.duration;
     const row = shell.details.querySelector("[data-info=duration]");
@@ -1649,7 +1671,11 @@ async function loadFrames(sel, box, seq) {
   }
 }
 
+const jobPause = () => new Promise((resolve) => setTimeout(resolve, 500));
+
 async function watchJob(sel, box, seq) {
+  if (watchedSeq === seq) return; // already shown
+  watchedSeq = seq;
   const text = el("span", { class: "index-text" });
   const progress = bar();
   const cancel = el("button", { class: "btn small", type: "button", onclick: () => api("DELETE", "/api/media/frames/job").catch(() => {}) }, t("cancel"));
@@ -1662,25 +1688,31 @@ async function watchJob(sel, box, seq) {
       job = null;
     }
     if (seq !== detailsSeq) return;
-    if (!job || job.source !== sel.entry.source || job.path !== sel.entry.path) {
-      loadFrames(sel, box, seq);
-      return;
-    }
-    if (running(job)) {
+    const step = jobStep(job, sel.entry, sel.wish);
+    const wait = step.fulfil && document.querySelector("dialog[open]"); // the player does not cover a question
+    if (!wait) shell.watching?.follow(job, step);
+    if (step.show === "progress") {
+      const percent = job.total ? (job.bytes * 100) / job.total : 0;
       text.textContent = job.state === "rendering"
         ? t("mFramesRendering")
-        : t("mFramesTransferring", { done: formatSize(job.bytes), total: formatSize(job.total) });
-      progress.fill.style.width = `${job.total ? (job.bytes * 100) / job.total : 0}%`;
-      await new Promise((resolve) => setTimeout(resolve, 500));
+        : t("mFramesTransferring", { done: formatSize(job.bytes), total: formatSize(job.total), percent: formatPercent(Math.floor(percent)) });
+      progress.fill.style.width = `${percent}%`;
+    }
+    if (wait || !step.over) {
+      await jobPause();
       continue;
     }
-    if (job.state === "done") {
+    watchedSeq = 0;
+    if (step.show === "frames") {
       loadFrames(sel, box, seq);
       return;
     }
-    const message = job.state === "cancelled" ? t("mFramesCancelled") : t("mFramesFailed", { message: runError(job.error) });
+    const key = {
+      cancelled: "mFramesCancelled", stopped: "mFramesStopped", video_failed: "mVideoFailed", frames_failed: "mFramesFailed",
+    }[step.show];
+    const locked = step.show === "video_failed" && job.error === "cache_locked"; // it was the copy, not a preview
     box.replaceChildren(
-      el("p", { class: "m-status-note" }, message),
+      el("p", { class: "m-status-note" }, t(key, { message: locked ? t("mVideoLocked") : runError(job.error) })),
       el("button", { class: "btn small", type: "button", onclick: () => loadFrames(sel, box, seq) }, t("mRetry")),
     );
     return;
@@ -2700,6 +2732,12 @@ document.addEventListener("keydown", (event) => {
   } else if (state.selected) {
     closeDetails();
   }
+});
+
+/** Another folder, step or page: the player belongs to the one before, and none comes up there later. */
+window.addEventListener("hashchange", () => {
+  closePlayer();
+  if (state.selected) state.selected.wish = null;
 });
 
 /** Another tab may have changed the plan meanwhile. */

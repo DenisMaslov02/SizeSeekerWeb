@@ -34,6 +34,8 @@ const ICONS = {
   reveal: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/>',
   video: '<rect x="3" y="5" width="13" height="14" rx="1"/><path d="m16 10 5-3v10l-5-3"/>',
+  play: '<path d="M7 4.5v15l12-7.5z"/>',
+  player: '<rect x="3" y="4" width="18" height="16" rx="1"/><path d="M3 8h18"/><path d="M10 11v6l5-3z"/>',
   phone: '<rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/>',
   usb: '<path d="M12 3v14"/><path d="m9 6 3-3 3 3"/><path d="M12 13 7 10V8M12 15l5-3V9"/><circle cx="12" cy="19" r="2"/>',
   close: '<path d="M6 6l12 12M18 6 6 18"/>',
