@@ -1,6 +1,9 @@
 """The look of the media area as far as it can be read from the style sheets and scripts."""
 
+import json
 import re
+import shutil
+import subprocess
 
 import pytest
 
@@ -12,7 +15,24 @@ STYLE_CSS = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
 MEDIA_CSS = (STATIC_DIR / "media.css").read_text(encoding="utf-8")
 TRANSFER_JS = (STATIC_DIR / "transfer.js").read_text(encoding="utf-8")
 
+NODE = shutil.which("node")
+
 OFF_RULE = '.btn.btn:is(:disabled, [aria-disabled="true"])'
+
+
+def function(name: str) -> str:
+    """The source of a function of media.js that stands on its own."""
+    return re.search(rf"^(?:async )?function {name}\(.*?^\}}$", MEDIA_JS, re.DOTALL | re.MULTILINE).group(0)
+
+
+def js(source: str):
+    """What ``source`` hands to ``done``, run by node."""
+    if NODE is None:
+        pytest.skip("node not found")
+    source = f"const done = (value) => console.log(JSON.stringify(value));\n{source}"
+    run = subprocess.run([NODE, "--input-type=module", "-"], input=source.encode("utf-8"), capture_output=True, timeout=30)
+    assert run.returncode == 0, run.stderr.decode("utf-8", "replace")
+    return json.loads(run.stdout)
 
 
 def rules(css: str) -> list[tuple[str, str]]:
@@ -76,3 +96,40 @@ def test_the_start_button_says_what_is_missing():
     assert texts("mStartNotReviewed")[0] == "Zum Starten zuerst das Häkchen darüber setzen."
     assert '"aria-describedby": "m-run-blocked m-run-why-off"' in TRANSFER_JS
     assert "why.hidden = !ready;" in TRANSFER_JS  # otherwise the box above says why
+
+
+# ---------------------------------------------------------------- the basket as a narrow bar
+def test_an_empty_basket_folds_and_the_first_file_unfolds_it():
+    folded = js(f"""
+        const state = {{ basketFolded: false, basketEmpty: null }};
+        const basket = {{ count: 0 }};
+        {function("noteBasket")}
+        const seen = [];
+        const now = (count) => {{ basket.count = count; noteBasket(); seen.push(state.basketFolded); }};
+        now(0); now(1); now(2); now(0);             // on its own
+        state.basketFolded = false; now(0); now(0); // opened by hand while empty
+        now(1); state.basketFolded = true; now(2); now(1); // folded by hand while filled
+        now(0); now(1);                             // until it is empty or filled again
+        done(seen);""")
+    assert folded == [True, False, False, True, False, False, False, True, True, True, False]
+
+
+def test_a_filled_basket_is_open_after_loading_the_page():
+    folded = js(f"const state = {{ basketFolded: false, basketEmpty: null }}, basket = {{ count: 3 }};\n{function('noteBasket')}\nnoteBasket(); done(state);")
+    assert folded == {"basketFolded": False, "basketEmpty": False}
+    assert 'classList.toggle("unknown", state.basketEmpty === null)' in function("syncBasketFold")
+    assert rule(MEDIA_CSS, ".m-basket.unknown > *").strip() == "visibility: hidden;"  # its place is kept meanwhile
+
+
+def test_the_bar_is_a_button_that_says_what_it_does():
+    assert '"aria-controls": "m-basket-body", onclick: () => { state.basketFolded = !state.basketFolded; syncBasketFold(); }' in MEDIA_JS
+    sync = function("syncBasketFold")
+    assert 'setAttribute("aria-expanded", String(!folded))' in sync and "basketFold.title = " in sync and '"aria-label"' in sync
+    assert "shell.basketTitle).focus()" not in MEDIA_JS  # not there while it is folded, see basketHome
+
+
+def test_the_bar_is_for_wide_windows_only():
+    wide = MEDIA_CSS[MEDIA_CSS.index("@media not all and (max-width: 1150px) {"):]
+    wide = wide[:wide.index("\n}\n")]
+    assert MEDIA_CSS.count(".m-basket.folded") == wide.count(".m-basket.folded") > 0
+    assert rule(MEDIA_CSS, ".m-basket-count, .m-basket-sum, .m-basket-fold").strip() == "display: none;"  # small ones

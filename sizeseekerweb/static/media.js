@@ -37,6 +37,8 @@ const state = {
   selected: null, // { entry, file, folderPath, wish } shown in the details panel; wish: see player.js
   previews: null, // last /api/media/previews answer
   basketOpen: false, // in small windows, where the basket is a bar at the bottom
+  basketFolded: false, // in wide windows: a narrow bar, see noteBasket
+  basketEmpty: null, // as it was seen last; null: the stored basket is not known yet
   build: null, // last build status of /api/media/index
   lastBuild: null, // finished build worth a note
   dist: {
@@ -306,10 +308,17 @@ function buildShell() {
     { class: "btn icon-btn small m-basket-toggle", type: "button", "aria-controls": "m-basket-body", "aria-label": t("mBasketShow"), title: t("mBasketShow"), onclick: () => setBasketOpen(!state.basketOpen) },
     icon("chevron"),
   );
+  // wide windows only: the basket can be folded to a narrow bar, which is this button
+  const basketFoldCount = el("span", { class: "m-basket-fold-count" });
+  const basketFold = el(
+    "button",
+    { class: "btn icon-btn small m-basket-fold", type: "button", "aria-controls": "m-basket-body", onclick: () => { state.basketFolded = !state.basketFolded; syncBasketFold(); } },
+    icon("basket"), basketFoldCount, icon("next", "icon m-basket-fold-arrow"),
+  );
   const basketAside = el(
     "aside",
     { class: "m-col m-basket", "aria-labelledby": "m-basket-title" },
-    el("div", { class: "m-col-head" }, basketTitle, basketCount, basketBarSum, basketToggle),
+    el("div", { class: "m-col-head" }, basketTitle, basketCount, basketBarSum, basketToggle, basketFold),
     el(
       "div",
       { class: "m-basket-body", id: "m-basket-body" },
@@ -332,7 +341,7 @@ function buildShell() {
     root, lang: getLang(), steps, collect, dist, overview, sourcesAside, sourcesTitle, sourceFacts, sourceList, status, tree, ffmpegNote, cacheText,
     onlyInList: [refreshSources, sourceList, addForm, cacheBox], onlyInSource: [sourceFacts, changeSource, treeNav, toolbar],
     title, upBox, meta, offline, gridButton, listButton, sortSelect, addAll, chip, galleryBody,
-    details, basketAside, basketCount, basketBarSum, basketToggle, basketEmpty, basketList, basketSum, toDistribute, clearBasket, basketTitle, lightbox,
+    details, basketAside, basketCount, basketBarSum, basketToggle, basketFold, basketFoldCount, basketEmpty, basketList, basketSum, toDistribute, clearBasket, basketTitle, lightbox,
     tiles: new Map(), // basket key -> tile refs of the shown folder
     failed: new Map(), // basket key -> tile refs whose picture was given up for now
     noCover: new Map(), // <img> of a folder without a picture so far -> its address
@@ -351,8 +360,11 @@ function buildShell() {
   renderSources();
   renderStepCounts();
   shell.sourcesReady = loadSources(true);
-  basket.load();
   const me = shell;
+  basket.load().then(() => { // an empty one, or none that can be loaded, is no change
+    noteBasket();
+    if (me === shell) syncBasketFold();
+  });
   me.sourcesReady.then(() => {
     if (me === shell && state.selected && me.details.hidden) renderDetails(); // e.g. after a language switch
   });
@@ -2034,9 +2046,39 @@ function setBasketOpen(open) {
   shell.basketToggle.setAttribute("aria-expanded", String(open));
 }
 
+/** An empty basket is folded, a filled one is not. What the user chose counts until it is filled or emptied again. */
+function noteBasket() {
+  const empty = !basket.count;
+  if (empty === state.basketEmpty) return;
+  state.basketEmpty = empty;
+  state.basketFolded = empty;
+}
+
+function syncBasketFold() {
+  const { basketAside, basketFold, galleryBody } = shell;
+  const folded = state.basketFolded;
+  const active = document.activeElement;
+  const inGallery = galleryBody.contains(active);
+  const before = inGallery ? active.getBoundingClientRect().top : 0;
+  basketAside.classList.toggle("unknown", state.basketEmpty === null); // keeps its place, or a filled one would pop up
+  basketAside.classList.toggle("folded", folded);
+  basketFold.setAttribute("aria-expanded", String(!folded));
+  basketFold.title = `${t(folded ? "mDistExpand" : "mDistCollapse")} – ${t("mBasketCount", { count: formatNumber(basket.count) })}`;
+  basketFold.setAttribute("aria-label", basketFold.title);
+  // the gallery may have another number of columns now: the button that was just used stays at its height
+  const moved = inGallery ? active.getBoundingClientRect().top - before : 0;
+  if (moved) window.scrollBy(0, moved);
+  if (basketAside.contains(active) && !active.getClientRects().length) basketFold.focus({ preventScroll: true });
+}
+
+/** Where the focus goes when what had it in the basket is gone. */
+function basketHome() {
+  return shell.basketTitle.getClientRects().length ? shell.basketTitle : shell.basketFold;
+}
+
 function renderBasket() {
   const items = basket.list();
-  shell.basketCount.textContent = formatNumber(items.length);
+  shell.basketCount.textContent = shell.basketFoldCount.textContent = formatNumber(items.length);
   shell.basketEmpty.hidden = items.length > 0;
   shell.basketSum.textContent = shell.basketBarSum.textContent = basketSumText();
   shell.toDistribute.disabled = !items.length;
@@ -2056,6 +2098,7 @@ function renderBasket() {
       }, icon("close")),
     );
   }));
+  syncBasketFold();
 }
 
 function removeFromBasket(item, button) {
@@ -2063,14 +2106,14 @@ function removeFromBasket(item, button) {
   const index = buttons.indexOf(button);
   basket.remove(item.source, item.path);
   const after = [...shell.basketList.querySelectorAll("button")];
-  (after[Math.min(index, after.length - 1)] ?? shell.basketTitle).focus();
+  (after[Math.min(index, after.length - 1)] ?? basketHome()).focus();
 }
 
 async function confirmClearBasket() {
   if (!basket.count) return;
   if (!(await confirmDialog(t("mBasketClearConfirm", { count: formatNumber(basket.count) }), t("mBasketClear")))) return;
   basket.clear();
-  shell.basketTitle.focus();
+  basketHome().focus();
 }
 
 // ------------------------------------------------------------------ step 2: distribute
@@ -2932,6 +2975,7 @@ function renewTokens() {
 
 // ------------------------------------------------------------------ basket changes
 basket.onChange(({ type, keys }) => {
+  noteBasket();
   if (!shell?.root.isConnected) return;
   renderBasketViews();
   planChanged();

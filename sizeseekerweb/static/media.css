@@ -235,6 +235,24 @@ a.m-name-btn { font-weight: 600; text-decoration: none; }
 /* ---------------------------------------------------------------- basket */
 .m-basket-body { display: contents; }
 .m-basket-bar-sum, .m-basket-toggle { display: none; } /* small windows only */
+.m-basket-fold-count { display: none; }
+.m-basket .m-col-head h2 { flex: 1; min-width: 0; }
+/* Wide windows: folded to a narrow bar that is one button. */
+@media not all and (max-width: 1150px) {
+  .m-basket-fold .icon:not(.m-basket-fold-arrow) { display: none; }
+  .m-basket.unknown > * { visibility: hidden; }
+  .m-basket.folded { flex-basis: 52px; padding: 8px 5px; }
+  .m-basket.folded:hover { background: var(--surface-2); }
+  .m-basket.folded :is(.m-basket-body, h2, .m-basket-count, .m-basket-fold-arrow) { display: none; }
+  .m-basket.folded .m-col-head { margin: 0; justify-content: center; }
+  .m-basket.folded .m-basket-fold { flex-direction: column; gap: 6px; min-height: 64px; padding: 4px 0; border-color: transparent; background: none; }
+  .m-basket.folded .m-basket-fold::after { content: ""; position: absolute; inset: 0; } /* the whole bar */
+  .m-basket.folded .m-basket-fold .icon:not(.m-basket-fold-arrow) { display: inline-flex; width: 24px; height: 24px; }
+  .m-basket.folded .m-basket-fold-count {
+    display: block; min-width: 26px; padding: 0 6px; border-radius: 999px; background: var(--surface-2);
+    font-size: 12px; font-variant-numeric: tabular-nums;
+  }
+}
 .m-basket-count { padding: 0 10px; border-radius: 999px; background: var(--surface-2); font-size: 13px; font-variant-numeric: tabular-nums; }
 .m-basket-empty { margin: 0 0 10px; padding: 14px; border: 1px dashed var(--border); border-radius: 8px; color: var(--muted); font-size: 13px; }
 .m-basket-list { min-height: 0; overflow-y: auto; list-style: none; margin: 0 -4px; padding: 4px; display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
@@ -509,7 +527,8 @@ button.m-target-name:hover { background: var(--surface-2); }
     padding: 0 20px; border-width: 1px 0 0; border-radius: 0; box-shadow: 0 -4px 16px rgb(0 0 0 / 12%);
   }
   .m-basket .m-col-head { position: relative; flex: none; height: calc(var(--basket-bar) - 1px); margin: 0; justify-content: flex-start; gap: 12px; }
-  .m-basket-count, .m-basket-sum { display: none; }
+  .m-basket-count, .m-basket-sum, .m-basket-fold { display: none; }
+  .m-basket .m-col-head h2 { flex: none; }
   .m-basket-bar-sum { display: inline; font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .m-basket-toggle { display: inline-flex; margin-left: auto; }
   .m-basket-toggle::after { content: ""; position: absolute; inset: 0; } /* the whole bar is the button */
