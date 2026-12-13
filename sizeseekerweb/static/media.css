@@ -7,6 +7,7 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 
 .btn.small { min-height: 30px; padding: 3px 10px; font-size: 13px; }
 .icon-btn.small { min-width: 30px; padding: 4px; }
+.btn.tiny { min-height: 24px; padding: 1px 8px; border-radius: 6px; font-size: 12px; white-space: nowrap; }
 
 /* ---------------------------------------------------------------- steps */
 .m-steps { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
@@ -31,7 +32,7 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
   position: sticky; top: 70px; max-height: calc(100vh - 86px); overflow-y: auto;
   padding: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow);
 }
-.m-sources { flex: 0 0 300px; }
+.m-sources { flex: 0 0 300px; padding-top: 12px; }
 .m-details { flex: 0 0 320px; }
 .m-basket { flex: 0 0 270px; display: flex; flex-direction: column; overflow: hidden; }
 .m-gallery { flex: 1 1 0; min-width: 0; }
@@ -40,10 +41,6 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 .m-col h2:focus { outline: none; }
 .m-note { font-size: 13px; padding: 8px 10px; margin: 10px 0 0; }
 .m-status-note { margin: 8px 0 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-.m-status-note.m-current {
-  font-size: 12px; font-family: Consolas, monospace;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left;
-}
 
 /* ---------------------------------------------------------------- sources */
 .m-source-list { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
@@ -66,17 +63,28 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 .m-refused .btn { margin: 0 0 6px 42px; }
 
 /* the opened source: name, kind and space in one line where they fit */
-.m-sources:not(.m-choosing) .m-col-head { flex-wrap: wrap; justify-content: flex-start; align-items: baseline; gap: 2px 10px; }
-.m-source-facts { display: flex; flex-wrap: wrap; gap: 2px 10px; margin: 0; font-size: 13px; color: var(--muted); }
+.m-sources:not(.m-choosing) .m-col-head { flex-wrap: wrap; align-items: flex-start; gap: 2px 10px; margin-bottom: 6px; }
+.m-sources:not(.m-choosing) .m-col-head h2 { flex: 1; min-width: 0; }
+.m-source-facts { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 2px 10px; margin: 0; font-size: 13px; color: var(--muted); }
 .m-source-facts span { min-width: 0; overflow-wrap: anywhere; }
 .m-source-facts .icon { display: inline-block; width: 16px; height: 16px; margin-right: 6px; vertical-align: -3px; color: var(--accent); }
 .m-source-facts .m-offline { color: var(--warn-text); }
-.m-status { margin: 10px 0; }
-.m-status .index-line { font-size: 13px; padding: 8px 10px; }
-.m-status .index-text { min-width: 0; flex-basis: 100%; }
-.m-status .mini-spinner + .index-text { flex-basis: 0; min-width: 200px; }
-.m-prev-line, .m-prev-resume { margin-top: 8px; }
-.m-prev-line .bar, .m-job .bar { flex-basis: 100%; height: 8px; }
+/* Index and previews: lines that are cut off instead of wrapped, so that the tree below does not move while numbers change. */
+.m-status { margin: 0 0 8px; padding: 6px 0; border: solid var(--border); border-width: 1px 0; font-size: 12px; line-height: 17px; }
+.m-status:not(:has(> :not([hidden]))) { display: none; } /* the list of sources while nothing goes on */
+.m-prev-line { margin-top: 4px; }
+.m-state { display: flex; align-items: center; gap: 6px; min-height: 24px; }
+.m-state .mini-spinner { width: 13px; height: 13px; }
+.m-state .index-text { flex: 1; min-width: 0; }
+.m-state .index-text, .m-state-more { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.m-state-more { margin: 0; color: var(--muted); }
+.m-state-more.m-current { font-family: Consolas, monospace; direction: rtl; text-align: left; }
+.m-prev-line .bar { height: 6px; margin: 3px 0 2px; }
+.m-status .m-status-note { margin: 3px 0 0; font-size: inherit; }
+.m-status .m-status-note.m-minor { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.m-status .m-idx-note.m-minor { -webkit-line-clamp: 1; overflow-wrap: normal; word-break: break-all; }
+.m-prev-resume { margin-top: 4px; }
+.m-job .bar { flex-basis: 100%; height: 8px; }
 .m-job { font-size: 13px; }
 
 /* ---------------------------------------------------------------- folder tree */

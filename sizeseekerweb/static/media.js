@@ -222,7 +222,7 @@ function buildShell() {
   );
   const status = buildStatus();
   const sourceFacts = el("p", { class: "m-source-facts" });
-  const changeSource = el("a", { class: "btn small m-change-source", href: SOURCES_HREF }, icon("list"), t("mChangeSource"));
+  const changeSource = el("a", { class: "btn tiny m-change-source", href: SOURCES_HREF }, t("mChangeSource"));
   const tree = el("ul", { class: "m-tree" });
   const treeNav = el("nav", { "aria-label": t("mFolders") }, tree);
   const addInput = el("input", {
@@ -242,8 +242,7 @@ function buildShell() {
   const sourcesAside = el(
     "aside",
     { class: "m-col m-sources", "aria-labelledby": "m-sources-title" },
-    el("div", { class: "m-col-head" }, sourcesTitle, sourceFacts, refreshSources),
-    changeSource,
+    el("div", { class: "m-col-head" }, sourcesTitle, changeSource, sourceFacts, refreshSources),
     status.root,
     sourceList,
     treeNav,
@@ -606,29 +605,45 @@ async function removeFolder(source) {
 function buildStatus() {
   const idxSpin = el("span", { class: "mini-spinner", "aria-hidden": "true", hidden: true });
   const idxText = el("span", { class: "index-text" });
-  const idxStart = el("button", { class: "btn small", type: "button", "data-focus": "idx-start", onclick: startIndex }, icon("refresh"), el("span", {}));
-  const idxCancel = el("button", { class: "btn small", type: "button", hidden: true, "data-focus": "idx-cancel", onclick: () => api("DELETE", "/api/media/index").catch(() => {}).then(kickPoll) }, t("cancel"));
-  const idxCurrent = el("p", { class: "m-status-note m-current", hidden: true });
-  const idxNote = el("p", { class: "m-status-note", role: "status", hidden: true });
+  const idxStart = el("button", { class: "btn tiny", type: "button", "data-focus": "idx-start", onclick: startIndex });
+  const idxCancel = el("button", { class: "btn tiny", type: "button", hidden: true, "data-focus": "idx-cancel", onclick: () => api("DELETE", "/api/media/index").catch(() => {}).then(kickPoll) }, t("cancel"));
+  const idxCounts = el("p", { class: "m-state-more", hidden: true });
+  const idxCurrent = el("p", { class: "m-state-more m-current", hidden: true });
+  const idxNote = el("p", { class: "m-status-note m-idx-note", role: "status", hidden: true });
   const prevSpin = el("span", { class: "mini-spinner", "aria-hidden": "true" });
   const prevText = el("span", { class: "index-text" });
+  const prevCounts = el("p", { class: "m-state-more" });
   const prevBar = bar();
-  const prevCancel = el("button", { class: "btn small", type: "button", "data-focus": "prev-cancel", onclick: () => api("DELETE", "/api/media/previews").catch(() => {}).then(kickPoll) }, t("cancel"));
-  const prevLine = el("div", { class: "index-line m-prev-line", hidden: true }, prevSpin, prevText, prevBar.node, prevCancel);
+  const prevCancel = el("button", { class: "btn tiny", type: "button", "data-focus": "prev-cancel", onclick: () => api("DELETE", "/api/media/previews").catch(() => {}).then(kickPoll) }, t("cancel"));
+  const prevLine = el("div", { class: "m-prev-line", hidden: true }, el("div", { class: "m-state" }, prevSpin, prevText, prevCancel), prevCounts, prevBar.node);
   const prevNote = el("p", { class: "m-status-note", role: "status", hidden: true });
-  const prevResume = el("button", { class: "btn small m-prev-resume", type: "button", hidden: true, onclick: resumePreviews }, icon("refresh"), t("mPreviewsResume"));
-  const idxLine = el("div", { class: "index-line" }, idxSpin, idxText, idxStart, idxCancel);
+  const prevResume = el("button", { class: "btn tiny m-prev-resume", type: "button", hidden: true, onclick: resumePreviews }, t("mPreviewsResume"));
+  const idxLine = el("div", { class: "m-state" }, idxSpin, idxText, idxStart, idxCancel);
   const root = el(
     "div",
     { class: "m-status" },
     idxLine,
+    idxCounts,
     idxCurrent,
     idxNote,
     prevLine,
     prevNote,
     prevResume,
   );
-  return { root, idxLine, idxSpin, idxText, idxStart, idxCancel, idxCurrent, idxNote, prevSpin, prevText, prevBar, prevCancel, prevLine, prevNote, prevResume };
+  return { root, idxLine, idxSpin, idxText, idxStart, idxCancel, idxCounts, idxCurrent, idxNote, prevSpin, prevText, prevCounts, prevBar, prevCancel, prevLine, prevNote, prevResume };
+}
+
+/** The lines above the folder tree are short, so that it starts far up and stays where it is: what is cut off or left out is in the tooltip. */
+function setLine(node, text, full = text) {
+  if (node.textContent !== text) node.textContent = text;
+  if (node.title !== full) node.title = full;
+}
+
+/** The same for a result, which may take more lines. ``minor``: nothing went wrong, so it is cut off as well. */
+function setNote(node, text, { full = text, minor = false } = {}) {
+  setLine(node, text, full);
+  node.classList.toggle("m-minor", minor);
+  node.hidden = !text;
 }
 
 async function startIndex() {
@@ -658,23 +673,19 @@ function updateIndexBox() {
   s.idxCancel.hidden = !busy;
   s.idxStart.hidden = busy || !source || source.allowed === false;
   s.idxLine.hidden = !busy && !source; // the list of sources only shows what is going on
+  s.idxCounts.hidden = s.idxCurrent.hidden = !busy;
   if (busy) {
-    s.idxText.replaceChildren(
-      el("strong", {}, t("mIndexRunning", { name: b.name })),
-      el("br"),
-      t("mIndexProgress", { folders: formatNumber(b.folders), files: formatNumber(b.files), size: formatSize(b.bytes), elapsed: formatDuration(b.duration) }),
-    );
-    s.idxCurrent.hidden = !b.current;
-    s.idxCurrent.textContent = b.current ? `\u200E${b.current}\u200E` : ""; // rtl ellipsis, like the scan view
-    s.idxCurrent.title = b.current;
+    setLine(s.idxText, t("mIndexRunning", { name: b.name }));
+    setLine(s.idxCounts, t("mIndexProgress", { folders: formatNumber(b.folders), files: formatNumber(b.files), size: formatSize(b.bytes), elapsed: formatDuration(b.duration) }));
+    setLine(s.idxCurrent, b.current ? `\u200E${b.current}\u200E` : "\u00a0", b.current ?? ""); // rtl ellipsis, like the scan view; keeps its line
     s.idxNote.hidden = true;
     return;
   }
-  s.idxCurrent.hidden = true;
   if (source) {
-    s.idxText.textContent = indexInfo(source);
-    s.idxStart.lastChild.textContent = t(source.index ? "mIndexAgain" : "mIndexStart");
-    s.idxStart.className = source.index ? "btn small" : "btn small primary";
+    const { index } = source;
+    setLine(s.idxText, index ? t("mIndexShort", { files: formatNumber(index.files), time: formatTime(index.created_at) }) : t("mIndexNone"), indexInfo(source));
+    s.idxStart.textContent = t(source.index ? "mIndexAgain" : "mIndexStart");
+    s.idxStart.className = source.index ? "btn tiny" : "btn tiny primary";
     s.idxStart.disabled = !source.connected;
     s.idxStart.title = source.connected ? "" : t("mDisconnected");
   }
@@ -686,8 +697,7 @@ function updateIndexBox() {
     if (last.state === "error") notes.push(t("indexFailed", { message: last.error }));
     if (last.errors) notes.push(t("mIndexErrors", { count: formatNumber(last.errors) }));
   }
-  s.idxNote.textContent = notes.join(" ");
-  s.idxNote.hidden = !notes.length;
+  setNote(s.idxNote, notes.join(" "), { minor: last?.state === "done" && !last.errors });
 }
 
 /** The tiles and stills that are still missing, e.g. after "Abbrechen"; those that are there are not made again. */
@@ -718,7 +728,8 @@ function updatePreviewBox(p) {
   if (active === prevResume && prevResume.hidden && !prevLine.hidden) prevCancel.focus({ preventScroll: true });
 }
 
-const PAUSED_FOR = { transfer: "mStillsPausedTransfer", playing: "mStillsPausedPlaying" }; // a request is over too soon
+// why stills wait, in short and in full; a request is over too soon
+const PAUSED_FOR = { transfer: ["mStillsPausedRun", "mStillsPausedTransfer"], playing: ["mStillsPausedVideo", "mStillsPausedPlaying"] };
 
 /** "12 von 60", for a source whose videos get stills as well "Kacheln 60/60 · Standbilder 2/9". */
 function previewCounts(run) {
@@ -734,18 +745,21 @@ function showRun(p) {
   const name = (id) => sourceById(id)?.name ?? id;
   if (run && running(run)) {
     s.prevLine.hidden = false;
-    s.prevText.textContent = t("mPreviewsRunning", { name: name(run.source), counts: previewCounts(run) });
+    const all = t("mPreviewsRunning", { name: name(run.source), counts: previewCounts(run) });
+    setLine(s.prevText, run.source === state.sourceId ? t("mPreviewsOwn") : t("mPreviewsFor", { name: name(run.source) }), all);
+    setLine(s.prevCounts, previewCounts(run), all);
     const [done, total] = run.stage === "stills" ? [run.stills_done, run.stills_total] : [run.done, run.total];
     s.prevBar.fill.style.width = `${total ? (done * 100) / total : 0}%`;
-    const notes = [];
-    if (Object.hasOwn(PAUSED_FOR, run.waiting ?? "")) notes.push(t(PAUSED_FOR[run.waiting]));
-    if (p.pending.length) notes.push(t("mPreviewsQueued", { count: p.pending.length }));
-    s.prevNote.textContent = notes.join(" ");
-    s.prevNote.hidden = !notes.length;
+    const paused = Object.hasOwn(PAUSED_FOR, run.waiting ?? "") ? PAUSED_FOR[run.waiting] : [];
+    const queued = p.pending.length ? t("mPreviewsQueued", { count: p.pending.length }) : null;
+    const note = (key) => [key && t(key), queued].filter(Boolean).join(" ");
+    setNote(s.prevNote, note(paused[0]), { full: note(paused[1]), minor: true });
     return;
   }
   s.prevLine.hidden = true;
   let note = "";
+  let short = null;
+  let minor = false;
   // also a run that stopped early while this page was not open
   if (run && (shell.runNote || (run.source === state.sourceId && run.state !== "done"))) {
     if (run.state === "done") {
@@ -753,15 +767,18 @@ function showRun(p) {
       note = t(key, { name: name(run.source), counts: previewCounts(run), count: formatNumber(run.stills_errors) });
       if (run.no_preview > 0) note += ` ${t("mPreviewsNone", { count: formatNumber(run.no_preview) })}`;
       if (run.stills_none > 0) note += ` ${t("mStillsNone", { count: formatNumber(run.stills_none) })}`;
+      minor = key === "mPreviewsDone";
     }
-    if (run.state === "cancelled") note = t("mPreviewsCancelled", { name: name(run.source), counts: previewCounts(run) });
+    if (run.state === "cancelled") {
+      note = t("mPreviewsCancelled", { name: name(run.source), counts: previewCounts(run) });
+      if (run.source === state.sourceId) short = t("mPreviewsStopped", { counts: previewCounts(run) });
+    }
     if (run.state === "error") {
       const message = runError(run.error).replace(/[^.!?]$/, "$&."); // another sentence follows
       note = t("mPreviewsFailed", { name: name(run.source), counts: previewCounts(run), message });
     }
   }
-  s.prevNote.textContent = note;
-  s.prevNote.hidden = !note;
+  setNote(s.prevNote, short ?? note, { full: note, minor });
 }
 
 function updateNotes(p) {

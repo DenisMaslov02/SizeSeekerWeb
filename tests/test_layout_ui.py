@@ -133,3 +133,48 @@ def test_the_bar_is_for_wide_windows_only():
     wide = wide[:wide.index("\n}\n")]
     assert MEDIA_CSS.count(".m-basket.folded") == wide.count(".m-basket.folded") > 0
     assert rule(MEDIA_CSS, ".m-basket-count, .m-basket-sum, .m-basket-fold").strip() == "display: none;"  # small ones
+
+
+# ---------------------------------------------------------------- index and previews above the folder tree
+def test_short_lines_keep_the_whole_text_as_tooltip():
+    seen = js(f"""
+        {function("setLine")}
+        {function("setNote")}
+        const line = {{ textContent: "", title: "" }};
+        setLine(line, "short", "all of it");
+        const classes = {{}};
+        const note = {{ textContent: "", title: "", hidden: true, classList: {{ toggle: (name, on) => (classes[name] = on) }} }};
+        setNote(note, "failed");
+        const failed = {{ ...note, ...classes }};
+        setNote(note, "", {{ minor: true }});
+        done([line, failed, note.hidden]);""")
+    assert seen[0] == {"textContent": "short", "title": "all of it"}
+    assert (seen[1]["textContent"], seen[1]["title"], seen[1]["hidden"], seen[1]["m-minor"]) == ("failed", "failed", False, False)
+    assert seen[2] is True
+
+
+def test_what_is_left_out_is_in_the_tooltip():
+    assert 't("mIndexNone"), indexInfo(source));' in function("updateIndexBox")
+    run = function("showRun")
+    assert run.count(", all);") == 2 and 'const all = t("mPreviewsRunning", { name: name(run.source), counts: previewCounts(run) });' in run
+    assert "setNote(s.prevNote, short ?? note, { full: note, minor });" in run
+    assert run.count("minor = ") == 2 and 'minor = key === "mPreviewsDone";' in run  # failed, cancelled, incomplete: the whole text
+    for key in ("mIndexShort", "mPreviewsFor", "mPreviewsStopped"):
+        german, english = texts(key)
+        assert set(re.findall(r"\{\w+\}", german)) == set(re.findall(r"\{\w+\}", english))
+    assert texts("mPreviewsOwn") == ["Vorschauen", "Previews"]
+
+
+def test_the_pause_of_stills_is_told_in_short_and_in_full():
+    block = re.search(r"const PAUSED_FOR = \{(.*?)\};", MEDIA_JS).group(1)
+    found = re.findall(r'(\w+): \["(\w+)", "(\w+)"\]', block)
+    assert [reason for reason, _, _ in found] == ["transfer", "playing"]
+    for _, short, full in found:
+        assert all(len(a) < len(b) and len(a) <= 42 for a, b in zip(texts(short), texts(full)))  # one line
+
+
+def test_the_bar_of_the_previews_is_as_high_as_those_of_a_run():
+    heights = [re.search(r"height: (\w+);", rule(MEDIA_CSS, name)).group(1) for name in (".m-prev-line .bar", ".m-run-progress .bar")]
+    assert heights == ["6px", "6px"]
+    assert "el(\"div\", { class: \"m-state\" }, prevSpin, prevText, prevCancel), prevCounts, prevBar.node);" in MEDIA_JS  # a line of its own
+    assert "white-space: nowrap" in rule(MEDIA_CSS, ".m-state .index-text, .m-state-more")
