@@ -74,7 +74,7 @@ async function renderDrives(token) {
   }
   if (token !== renderToken) return;
   const badges = new Map();
-  const cards = drives.map((d) => {
+  const cards = reservedLast(drives).map((d) => {
     const badge = el("span", { class: "scanned-badge", hidden: true }, t("scannedBadge"));
     badges.set(d.path.toLowerCase(), badge);
     return driveCard(folderHref(d.path), "drive", d.path.replace(/\\$/, ""), d.label, driveSpace(d.used, d.free, d.total), badge);
@@ -87,6 +87,12 @@ async function renderDrives(token) {
   const none = drives.length ? null : message(t("noDrives"));
   setView(searchPanel(token), drivesHeader(token, markScanned), none ?? list);
   watchPhones(token, list, none); // asking a phone takes a moment or fails: the drives do not wait for it
+}
+
+/** The small partition Windows starts from comes last; it is known by the name Windows gives it. Nothing else changes its place. */
+function reservedLast(drives) {
+  const reserved = (d) => /^system[- ]reserv(iert|ed)$/i.test((d.label ?? "").trim());
+  return [...drives.filter((d) => !reserved(d)), ...drives.filter(reserved)];
 }
 
 let sourcesRequest = null; // the one going on; a page opened again meanwhile waits for it, too
@@ -152,10 +158,10 @@ function driveSpace(used, free, total) {
   ];
 }
 
-/** Phones have no drive letter and are never scanned: they open in the media gallery. */
+/** Phones have no drive letter and are never scanned: they open in the media gallery. Their name is in small letters, like that of a drive. */
 function phoneCard({ id, name, free, total }) {
   const known = total && free != null; // not while the phone is locked
-  return driveCard(`#/media/${encodeURIComponent(id)}`, "phone", name, t("mTypePhone"), known ? driveSpace(total - free, free, total) : null);
+  return driveCard(`#/media/${encodeURIComponent(id)}`, "phone", t("mTypePhone"), name, known ? driveSpace(total - free, free, total) : null);
 }
 
 function drivesHeader(token, markScanned) {
