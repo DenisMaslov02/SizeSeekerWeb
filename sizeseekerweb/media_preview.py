@@ -1,9 +1,12 @@
-"""Previews of the media gallery: tiles, large image views and video stills.
+"""Previews of the media gallery: tiles, large image views, whole pictures and video stills.
 
 Everything generated goes to ``<data dir>/media/cache``; MTP transfers go to
 ``<data dir>/media/tmp`` and are deleted right after use. Only videos that were
-transferred whole stay there for playing, the PLAY_KEPT ones watched last and no
-longer than until the next start. Local videos are played from where they are.
+transferred whole stay there for playing, the PLAY_KEPT ones watched last, and
+pictures for zooming in that the browser cannot get as they are (from a phone, HEIC,
+DNG), as JPEGs, the FULL_KEPT ones looked at last. Both no longer than until the next
+start. Local videos are played from where they are, and so are local pictures shown
+whole if browsers know the format.
 Sources are only read: Pillow opens images, ffmpeg/ffprobe get source files
 as their only inputs (output is always a temp file in the cache folder that is
 then moved into place), MTP phones are read through :mod:`wpd` (thumbnail
@@ -59,6 +62,7 @@ log = logging.getLogger(__name__)
 
 THUMB_SIZE = 320       # tiles: longest side in pixels
 VIEW_SIZE = 1600       # large view of an image
+FULL_SIZE = 8192       # an image for zooming in, unless the original itself is sent
 FRAME_SIZE = 1280      # video stills
 FRAME_COUNT = 6
 JPEG_QUALITY = 85
@@ -73,6 +77,7 @@ MTP_BYTES_PER_SECOND = 35 * 1024 * 1024  # measured on a Samsung phone (M1)
 MTP_IN_MEMORY = 64 * 1024 * 1024         # larger images are transferred into a temp file
 SPACE_RESERVE = 512 * 1024 * 1024        # left free on the data drive after a transfer
 DEVICE_WAIT = 0.5      # on-demand requests wait this long for the phone, then answer "busy"
+FULL_WAIT = 10.0       # the same for a whole picture: its preview is being looked at meanwhile
 SOURCES_TTL = 5.0      # seconds the list of connected sources is reused
 SIZE_TTL = 5.0         # seconds the cache size is reused
 LOOKUP_MISSES = 50     # see PreviewCache.lookup
@@ -97,6 +102,13 @@ PLAY_PREFIX = "play-"
 PLAY_FILE = re.compile(  # see PreviewManager._kept_name
     re.escape(PLAY_PREFIX) + "[0-9a-f]{40}(?:" + "|".join(map(re.escape, sorted(MEDIA_VIDEO_EXTENSIONS))) + ")")
 PLAY_KEPT = 2          # transferred videos that stay for watching them again
+FULL_PREFIX = "full-"
+FULL_FILE = re.compile(re.escape(FULL_PREFIX) + r"[0-9a-f]{40}\.jpg")
+FULL_KEPT = 10         # the same for whole pictures
+FULL_BYTES = 64 * 1024 * 1024  # room for one: FULL_SIZE x FULL_SIZE of pure noise take 48 MB
+BROWSER_IMAGES = {     # sent as they are; what the Windows registry says about them may be anything
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif",
+}
 PART_FILE = re.compile(r"\.[0-9a-f]{40}\.[0-9a-f]{32}\.part")  # see PreviewCache.store
 LOCK_PAUSES = (0.05, 0.1, 0.25, 0.6)  # seconds between five tries with a file another program has open
 KEEP_PAUSES = (*LOCK_PAUSES, 2.0, 5.0)  # a virus scanner takes longer for a whole video, which took minutes to get
@@ -323,10 +335,15 @@ def tile_time(duration: float | None) -> float:
 
 
 # ---------------------------------------------------------------- images
-def render_image(source, size: int, output) -> None:
-    """``source`` (path or file object) fitted into ``size`` x ``size``, upright, as JPEG."""
+def render_image(source, size: int, output, keep_profile: bool = False) -> None:
+    """``source`` (path or file object) fitted into ``size`` x ``size``, upright, as JPEG.
+
+    ``keep_profile``: with the colour profile of ``source``, if that still fits. Without it
+    pictures in a larger colour space (Display P3) look paler.
+    """
     try:
         with Image.open(source) as img:
+            profile = _rgb_profile(img) if keep_profile else None
             img.draft("RGB", (size, size))  # JPEG: decode at a smaller scale
             img = ImageOps.exif_transpose(img)
             img.thumbnail((size, size))
@@ -337,11 +354,18 @@ def render_image(source, size: int, output) -> None:
                 img = flat
             elif img.mode != "RGB":
                 img = img.convert("RGB")
-            img.save(output, "JPEG", quality=JPEG_QUALITY, optimize=True)
+            img.save(output, "JPEG", quality=JPEG_QUALITY, optimize=True, icc_profile=profile)
     except Image.UnidentifiedImageError:
         raise _Failed("unsupported_format") from None
     except (OSError, ValueError, Image.DecompressionBombError, SyntaxError) as exc:
         raise _Failed(f"unreadable: {type(exc).__name__}") from None
+
+
+def _rgb_profile(img: Image.Image) -> bytes | None:
+    """The colour profile of ``img`` if it also describes what becomes of it as RGB, not e.g. one for CMYK."""
+    profile = img.info.get("icc_profile")
+    fits = img.mode in ("RGB", "RGBA", "P", "PA") and profile and profile[16:20] == b"RGB "  # its header
+    return profile if fits else None
 
 
 def cache_key(source_id: str, path: str, size: int, mtime: float | None, kind: str) -> str:
@@ -360,7 +384,7 @@ class PreviewCache:
         self.tmp = self.folder.parent / "tmp"
         self._lock = threading.Lock()
         self._kept_lock = threading.Lock()
-        self._watched: list[str] = []  # names of kept videos, the one watched last at the end
+        self._watched: list[str] = []  # names of kept videos and pictures, the one watched last at the end
         self._size: tuple[float, dict] | None = None
         self.retries = 0  # how often a file was tried again because another program had it open
         self.sleep = time.sleep
@@ -473,7 +497,7 @@ class PreviewCache:
         except OSError:
             log.warning("could not remove temp file %s", path, exc_info=True)
 
-    # -- transferred videos, kept for playing
+    # -- transferred videos, kept for playing, and whole pictures
     def kept(self, name: str, size: int, watched: bool = False) -> Path | None:
         """The kept video ``name``, None if there is none. ``watched``: it is being watched now."""
         path = self.tmp / name
@@ -488,11 +512,30 @@ class PreviewCache:
                 self._note_watched(name)
         return path
 
+    def kept_data(self, name: str) -> bytes | None:
+        """The content of the kept picture ``name``, which is being looked at now; None if there is none."""
+        data = None
+
+        def read():
+            nonlocal data
+            with self._kept_lock:  # trim() cannot remove it meanwhile, nor keep() be in the way
+                data = (self.tmp / name).read_bytes()
+                self._note_watched(name)
+
+        try:
+            self._patiently(read)
+        except OSError:
+            return None
+        return data
+
     def _note_watched(self, name: str) -> None:
         self._watched = [n for n in self._watched if n != name] + [name]
 
-    def keep(self, temp: Path, name: str, title: str) -> Path:
-        """A complete transfer becomes the kept video ``name``. ``title`` is the file as shown in the log."""
+    def keep(self, temp: Path, name: str, title: str, files: re.Pattern = PLAY_FILE, count: int = PLAY_KEPT) -> Path:
+        """A complete transfer becomes the kept video ``name``. ``title`` is the file as shown in the log.
+
+        ``files``, ``count``: which kind of kept file it is, and how many of them stay, see :meth:`trim`.
+        """
         path = self.tmp / name
 
         def move():
@@ -506,20 +549,21 @@ class PreviewCache:
             log.warning("transfer of %s not saved: cache_locked (WinError %s)", one_line(title),
                         getattr(exc, "winerror", None))
             raise CacheLockedError("cache_locked") from None
-        self.trim(PLAY_KEPT)
+        self.trim(count, files)
         return path
 
-    def trim(self, count: int) -> None:
+    def trim(self, count: int, files: re.Pattern = PLAY_FILE) -> None:
         """Remove all kept videos but the ``count`` watched last, also those of an earlier start.
 
-        One that is open in a player stays; the next time tries again.
+        One that is open in a player stays; the next time tries again. With FULL_FILE the same
+        for whole pictures. Neither kind counts for the other.
         """
         with self._kept_lock:
             try:
-                names = [name for name in os.listdir(self.tmp) if PLAY_FILE.fullmatch(name)]
+                names = [name for name in os.listdir(self.tmp) if files.fullmatch(name)]
             except OSError:
                 names = []
-            self._watched = [name for name in self._watched if name in names]
+            self._watched = [name for name in self._watched if name in names or not files.fullmatch(name)]
             names.sort(key=lambda name: self._watched.index(name) if name in self._watched else -1)
             for name in names[:max(len(names) - count, 0)]:
                 try:
@@ -531,8 +575,9 @@ class PreviewCache:
             self._size = None
 
     def discard_leftovers(self) -> None:
-        """Temp files a crashed run or another program left behind, and the videos kept for playing."""
+        """Temp files a crashed run or another program left behind, and the kept videos and pictures."""
         self.trim(0)
+        self.trim(0, FULL_FILE)
         for folder, pattern in ((self.tmp, TRANSFER_FILE), (self.folder, PART_FILE)):
             try:
                 names = os.listdir(folder)
@@ -1058,6 +1103,8 @@ class PreviewManager:
         self.clock = time.monotonic
         self._open: dict[str, tuple] = {}     # source id -> what open_previews() found out last
         self._open_lock = threading.Lock()
+        self._making: set[str] = set()        # keys of the whole pictures being made, see _alone
+        self._made = threading.Condition()
         self._phone_files: dict[str, PhoneFiles] = {}
         self._delivered: dict[str, dict[str, Item]] = {}  # source id -> kind -> last file a phone gave a thumbnail of
         media.previews = self
@@ -1143,11 +1190,13 @@ class PreviewManager:
             raise IndexOutdatedError("file_changed")
 
     def _check_space(self, size: int) -> None:
-        """InsufficientSpaceError if a transfer does not fit, even without the videos kept for playing."""
+        """InsufficientSpaceError if a transfer does not fit, even without the kept pictures and then
+        the videos kept for playing."""
         self.cache.ensure()
-        for count in (None, *range(PLAY_KEPT - 1, -1, -1)):
-            if count is not None:
-                self.cache.trim(count)
+        for step in (None, *((count, FULL_FILE) for count in range(FULL_KEPT - 1, -1, -1)),
+                     *((count, PLAY_FILE) for count in range(PLAY_KEPT - 1, -1, -1))):
+            if step is not None:
+                self.cache.trim(*step)
             if shutil.disk_usage(self.cache.tmp).free >= size + SPACE_RESERVE:
                 return
         raise InsufficientSpaceError("insufficient_space")
@@ -1565,34 +1614,111 @@ class PreviewManager:
         return key, data
 
     def _mtp_view(self, source, item: Item, key: str) -> None:
+        self._mtp_picture(source, item, DEVICE_WAIT, lambda picture: self.cache.store(
+            key, lambda out: render_image(picture, VIEW_SIZE, out), item.path))
+
+    def _mtp_picture(self, source, item: Item, wait: float, render) -> None:
+        """``render(picture)`` with an image as it was transferred from a phone, a file object or a path.
+
+        ``wait``: seconds until a busy phone is a DeviceBusyError.
+        """
         size = item.entry["size"]
 
-        def store(picture, received: int) -> None:
+        def use(picture, received: int) -> None:
             try:
-                self.cache.store(key, lambda out: render_image(picture, VIEW_SIZE, out), item.path)
+                render(picture)
             except _Failed:
                 if received != size:  # the transfer broke off: says nothing about the file
                     raise DeviceError(DEVICE_FAILED) from None
                 raise
 
         if size <= MTP_IN_MEMORY:
-            with self._device(source, DEVICE_WAIT, item.path) as phone:
+            with self._device(source, wait, item.path) as phone:
                 found = self._locate(phone, item)
                 with closing(phone.dev.read(found.id, limit=MTP_IN_MEMORY + 1)) as blocks:
                     data = b"".join(blocks)
-            store(io.BytesIO(data), len(data))
+            use(io.BytesIO(data), len(data))
             return
         self._check_space(size)
         target = self.cache.temp_file(os.path.splitext(item.entry["name"])[1])
         try:
-            with self._device(source, DEVICE_WAIT, item.path) as phone:
+            with self._device(source, wait, item.path) as phone:
                 found = self._locate(phone, item)
                 with open(target, "xb") as out, closing(phone.dev.read(found.id)) as blocks:
                     for block in blocks:
                         out.write(block)
-            store(str(target), target.stat().st_size)
+            use(str(target), target.stat().st_size)
         finally:
             self.cache.discard(target)
+
+    @_on_request
+    def full(self, source_id: str, path: str) -> tuple[str, str, str | bytes]:
+        """(content key, media type, content) of an image for zooming in.
+
+        The content is the path of the original if that is on a local source and browsers know
+        the format. Anything else is made into a JPEG of at most FULL_SIZE pixels, which stays
+        for a while (see FULL_KEPT), also without the source. Failures are not remembered.
+        """
+        item = self._item(source_id, path)
+        if item.entry["kind"] != "image":
+            raise WrongKindError("not_an_image")
+        key = item.key("full")
+        source = self._connected(source_id)
+        original = self._local_file(source, item) if source is not None and source.type != "mtp" else None
+        if original is not None and _extension(item) in BROWSER_IMAGES:
+            return key, BROWSER_IMAGES[_extension(item)], original
+        name = f"{FULL_PREFIX}{key}.jpg"
+        with self._alone(key):
+            data = self.cache.kept_data(name)
+            if data is None:
+                if source is None:
+                    raise SourceDisconnectedError(source_id)
+                data = self._render_full(source, item, original)
+                self._keep_full(name, data, item.path)
+        return key, "image/jpeg", data
+
+    @contextmanager
+    def _alone(self, key: str):
+        """One request at a time makes a certain picture; the next one then finds it."""
+        with self._made:
+            self._made.wait_for(lambda: key not in self._making)
+            self._making.add(key)
+        try:
+            yield
+        finally:
+            with self._made:
+                self._making.discard(key)
+                self._made.notify_all()
+
+    def _render_full(self, source, item: Item, original: str | None) -> bytes:
+        """``original``: path of a local image, None if it is on a phone."""
+        size = item.entry["size"]
+        through_file = original is None and size > MTP_IN_MEMORY
+        self._check_space(FULL_BYTES + (size if through_file else 0))
+        out = io.BytesIO()
+
+        def render(picture) -> None:
+            render_image(picture, FULL_SIZE, out, keep_profile=True)
+
+        try:
+            if original is None:
+                self._mtp_picture(source, item, FULL_WAIT, render)
+            else:
+                render(original)
+        except _Failed as exc:
+            raise NoPreviewError(str(exc)) from None
+        return out.getvalue()
+
+    def _keep_full(self, name: str, data: bytes, title: str) -> None:
+        temp = self.cache.temp_file(".jpg")
+        try:
+            with open(temp, "xb") as out:
+                out.write(data)
+            self.cache.keep(temp, name, title, FULL_FILE, FULL_KEPT)
+        except FileNotFoundError:  # the cache was cleared just now: the picture is sent all the same
+            log.info("%s not kept: the cache was cleared", name)
+        finally:
+            self.cache.discard(temp)
 
     @_on_request
     def frames(self, source_id: str, path: str) -> dict:
@@ -1728,8 +1854,8 @@ class PreviewManager:
             return None
         return self.cache.kept(self._kept_name(item), item.entry["size"], watched)
 
-    def _local_video(self, source, item: Item) -> str:
-        """Absolute path of an indexed video of a local source, as it was when indexed."""
+    def _local_file(self, source, item: Item) -> str:
+        """Absolute path of an indexed file of a local source, as it was when indexed."""
         path = self._local_path(source, item)
         system.check_path(path)
         try:
@@ -1752,7 +1878,7 @@ class PreviewManager:
             if source.type == "mtp":
                 result.update(ready=False, needs_transfer=True, estimated_seconds=_estimate(item.entry["size"]))
             else:
-                self._local_video(source, item)
+                self._local_file(source, item)
         return result
 
     def video_file(self, source_id: str, path: str) -> str:
@@ -1766,7 +1892,7 @@ class PreviewManager:
             raise NotTransferredError("not_transferred")
         if source is None:
             raise SourceDisconnectedError(source_id)
-        return self._local_video(source, item)
+        return self._local_file(source, item)
 
     def open_video(self, source_id: str, path: str) -> None:
         """Play a video in the default program of Windows, see :func:`system.open_video`."""

@@ -187,6 +187,7 @@ Media gallery, plan, target folders and runs:
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/api/media/full?source=&path=` | a picture for zooming in: the original, or a JPEG of it (HEIC, DNG, pictures on a phone) |
 | GET | `/api/media/play?source=&path=` | can the video be played now, or does it have to be transferred from the phone first |
 | POST | `/api/media/play` `{"source", "path"}` | transfer a video from a phone for playing |
 | GET / DELETE | `/api/media/frames/job` | progress / cancel of the transfer |

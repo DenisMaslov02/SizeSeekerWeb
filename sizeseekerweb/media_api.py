@@ -6,7 +6,9 @@ every other path: the one of ``POST /api/media/sources`` and the target folders
 of ``PUT /api/media/plan`` are only remembered, the one of
 ``GET /api/media/browse`` (and ``/browse/summary``) is only listed. Preview endpoints resolve ``source`` +
 ``path`` through the index as well: a file that is not indexed is a 404, a path
-that is not plainly relative a 400. The same goes for playing videos:
+that is not plainly relative a 400. ``GET /api/media/full`` serves the original of a local
+picture itself if browsers know its format; everything else, and all pictures from a phone,
+as a JPEG made from it. The same goes for playing videos:
 ``GET /api/media/video`` serves the original of a local video, and of one on a phone
 the copy that ``POST /api/media/play`` transferred into the data folder.
 ``POST /api/media/open`` starts the user's default program with that file, see
@@ -170,11 +172,17 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
             raise error(507, "insufficient_space", "Not enough free space in the data folder") from None
 
     def jpeg(request: Request, key: str, data: bytes) -> Response:
+        return picture(request, key, "image/jpeg", data)
+
+    def picture(request: Request, key: str, media_type: str, content: bytes | str) -> Response:
+        """``content``: the data, or the path of a file."""
         # The URL names the file, not its content: browsers revalidate (cheap 304 via the content key).
         headers = {"ETag": f'"{key}"', "Cache-Control": "private, no-cache"}
         if request.headers.get("if-none-match") == headers["ETag"]:
             return Response(status_code=304, headers=headers)
-        return Response(content=data, media_type="image/jpeg", headers=headers)
+        if isinstance(content, str):
+            return FileResponse(content, media_type=media_type, headers=headers)
+        return Response(content=content, media_type=media_type, headers=headers)
 
     @router.get("/sources")
     def sources():
@@ -252,6 +260,11 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     @router.get("/view")
     def view(request: Request, source: str = SOURCE, path: str = FILE_PATH):
         return jpeg(request, *call(lambda: previews.view(source, path)))
+
+    @router.get("/full")
+    def full(request: Request, source: str = SOURCE, path: str = FILE_PATH):
+        """A picture for zooming in: the original, or what was made from it in (nearly) full size."""
+        return picture(request, *call(lambda: previews.full(source, path)))
 
     @router.get("/frames")
     def frames(source: str = SOURCE, path: str = FILE_PATH):
