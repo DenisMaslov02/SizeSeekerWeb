@@ -1,7 +1,7 @@
 /* Media area ("Medien"), see media.js and transfer.js. Colours come from style.css (light and dark). */
 
-:root { --recording: #6d28d9; --alert-bg: #fef2f2; --alert-text: #991b1b; --danger: #c81e1e; --scrollbar: #a9b2bf; }
-@media (prefers-color-scheme: dark) { :root { --recording: #c4a5ff; --alert-bg: #3b1618; --alert-text: #fecaca; --scrollbar: #4d5a6b; } }
+:root { --recording: #6d28d9; --alert-bg: #fef2f2; --alert-text: #991b1b; --danger: #c81e1e; --scrollbar: #a9b2bf; --folder-text: #10244d; }
+@media (prefers-color-scheme: dark) { :root { --recording: #c4a5ff; --alert-bg: #3b1618; --alert-text: #fecaca; --scrollbar: #4d5a6b; --folder-text: #fff; } }
 
 main.wide { max-width: none; padding: 0 20px 24px; }
 
@@ -172,23 +172,43 @@ html:has(.m-steps) { scroll-padding-top: calc(var(--stuck) + 8px); } /* nothing 
 .m-thumb-icon { width: 32px; height: 32px; color: var(--muted); }
 .m-thumb-box img, .m-zoomable img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .m-thumb-box img.failed, .m-thumb-box img:not([src]) { opacity: 0; } /* waiting for its turn: browsers draw a frame around it */
-/* folders: the mark in the corner tells them from files where a picture covers the symbol */
-.m-tile.m-folder { background: var(--surface-2); }
-.m-folder-link { flex: 1; display: flex; flex-direction: column; color: inherit; text-decoration: none; }
+/* folders: a stack of cards in the colour of folders. The tile itself is only the room for it, the link is the card in front. */
+.m-tile.m-folder {
+  --folder: hsl(var(--dir)); --folder-label: color-mix(in srgb, var(--folder) 50%, var(--surface)); --folder-edge: var(--folder-label);
+  --folder-paper: color-mix(in srgb, var(--folder) 14%, var(--surface));
+  position: relative; padding-top: 12px; border: 0; border-radius: 0; background: none;
+}
+.m-tile.m-folder::before, .m-tile.m-folder::after {
+  content: ""; position: absolute; height: 24px; border: 2px solid var(--folder-edge); border-radius: 8px 8px 0 0; background: var(--folder-paper);
+}
+.m-tile.m-folder::before { inset: 0 14% auto; }
+.m-tile.m-folder::after { inset: 6px 7% auto; }
+.m-folder-link {
+  position: relative; z-index: 1; flex: 1; display: flex; flex-direction: column; overflow: hidden;
+  border: 2px solid var(--folder-edge); border-radius: 10px; background: var(--folder-paper); color: inherit; text-decoration: none;
+}
 .m-folder-link:focus-visible { outline-offset: -3px; }
+.m-tile.m-folder:hover { --folder-edge: var(--folder); }
 .m-folder-link:hover .m-name { color: var(--accent); text-decoration: underline; }
+.m-tile.m-folder.drop { --folder-edge: var(--accent); background: none; box-shadow: none; }
+.m-folder.drop .m-folder-link { outline: 4px solid var(--accent); outline-offset: -4px; }
 .m-folder .m-thumb { background: var(--surface); }
+.m-folder-link .m-thumb { background: color-mix(in srgb, var(--folder) 8%, var(--surface)); }
+.m-folder-link .m-tile-body { border-top: 2px solid var(--folder-edge); }
+.m-folder-link .m-name { font-size: 14px; }
+.m-folder-link .m-folder-count { padding: 1px 8px; border-radius: 999px; background: var(--folder-label); color: var(--folder-text); font-weight: 600; white-space: nowrap; }
 .m-folder .m-thumb, .m-dist-gallery .m-folder .m-thumb { cursor: pointer; }
 .m-folder .m-size { white-space: normal; } /* "mindestens ..." may need two lines */
-.m-folder .m-thumb-icon { width: 56px; height: 56px; color: hsl(var(--dir)); }
+.m-folder .m-thumb-icon { width: 76px; height: 76px; color: hsl(var(--dir)); }
+.m-folder .m-thumb-icon path { fill: hsl(var(--dir) / 22%); }
 .m-folder .m-thumb.small .m-thumb-icon { width: 28px; height: 28px; }
 .m-folder img { pointer-events: none; } /* the folder is clicked, its picture is not dragged */
 .m-folder-mark {
-  position: absolute; left: 6px; top: 6px; display: none; padding: 3px 6px; border-radius: 6px;
+  position: absolute; left: 0; bottom: 0; display: none; padding: 5px 9px; border-radius: 0 10px 0 0;
   background: hsl(var(--dir)); color: #fff;
 }
-.m-folder-mark .icon { width: 18px; height: 18px; }
-.m-thumb.small .m-folder-mark { left: 2px; top: 2px; padding: 1px 3px; border-radius: 4px; }
+.m-folder-mark .icon { width: 28px; height: 28px; }
+.m-thumb.small .m-folder-mark { left: 2px; top: 2px; bottom: auto; padding: 1px 3px; border-radius: 4px; }
 .m-thumb.small .m-folder-mark .icon { width: 13px; height: 13px; }
 .m-thumb-box:has(img.loaded) + .m-folder-mark { display: inline-flex; }
 .m-folder .m-badge { left: auto; right: 6px; }

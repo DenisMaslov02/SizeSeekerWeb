@@ -220,3 +220,33 @@ def test_columns_are_watched_for_having_more_than_they_show():
         }};
         done([marked(900, 600), marked(600, 600), marked(601, 600), marked(0, 0)]);""")
     assert marks == [True, False, False, False]  # 1px is rounding
+
+
+# ---------------------------------------------------------------- folders
+def test_folders_have_a_shape_of_their_own_everywhere():
+    assert "content:" in rule(MEDIA_CSS, ".m-tile.m-folder::before, .m-tile.m-folder::after")  # the cards behind
+    assert MEDIA_JS.count("folderTile({") == 3 and MEDIA_JS.count('class: "m-tile m-folder"') == 1  # gallery and targets share it
+    assert MEDIA_JS.count("tile.setFacts(folderCount(") == 2
+    assert 'class: "m-size m-folder-count" }, mediaCount(count))' in function("folderCount")  # the text is the same as before
+
+
+def test_files_can_still_be_dropped_on_folders():
+    assert "dropZone(tile.li, () => folder.path);" in function("targetFolderTile")
+    assert "var(--accent)" in rule(MEDIA_CSS, ".m-tile.m-folder.drop") and "outline" in rule(MEDIA_CSS, ".m-folder.drop .m-folder-link")
+
+
+def test_the_label_of_a_folder_can_be_read():
+    def rgb(hue, saturation, light):
+        a = saturation * min(light, 1 - light)
+        return [light - a * max(-1, min((n + hue / 30) % 12 - 3, 9 - (n + hue / 30) % 12, 1)) for n in (0, 8, 4)]
+    styles, words = ([body for name, body in rules(css) if name == ":root" and wanted in body]
+                     for css, wanted in ((STYLE_CSS, "--dir"), (MEDIA_CSS, "--folder-text")))
+    assert len(styles) == len(words) == 2  # light and dark
+    for style, word in zip(styles, words):
+        hue, saturation, light = map(int, re.search(r"--dir: (\d+) (\d+)% (\d+)%", style).groups())
+        surface = re.search(r"--surface: (#\w{6})", style).group(1)
+        mixed = [(part + int(surface[i:i + 2], 16) / 255) / 2 for part, i in zip(rgb(hue, saturation / 100, light / 100), (1, 3, 5))]
+        label = "#" + "".join(f"{round(part * 255):02x}" for part in mixed)
+        text = re.search(r"--folder-text: (#\w+)", word).group(1).replace("#fff", "#ffffff")
+        assert contrast(text, label) >= 4.5
+    assert "--folder-label: color-mix(in srgb, var(--folder) 50%, var(--surface))" in rule(MEDIA_CSS, ".m-tile.m-folder")

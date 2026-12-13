@@ -1137,6 +1137,11 @@ function folderTile({ href, name, focus, badge = null }) {
   return { li, setPicture, setFacts };
 }
 
+/** How many pictures and videos are in a folder, as a label on its tile. */
+function folderCount(count) {
+  return el("span", { class: "m-size m-folder-count" }, mediaCount(count));
+}
+
 /** For ``picture``: a folder without a picture so far gets another chance after the next previews (retryCovers). */
 function coverOptions(url) {
   return { onfail: (img) => shell.noCover.set(img, url), onload: (img) => shell.noCover.delete(img) };
@@ -1150,7 +1155,7 @@ function sourceFolderTile(data, folder) {
   const tile = folderTile({ href: mediaHref(data.source, folder.path), name: folder.name, focus: `dir-${folder.path}` });
   const url = coverUrl(data.source, folder.path);
   tile.setPicture(url, coverOptions(url));
-  tile.setFacts(el("span", { class: "m-size" }, mediaCount(folder.total_media)), el("span", { class: "m-size" }, formatSize(folder.total_bytes)));
+  tile.setFacts(folderCount(folder.total_media), el("span", { class: "m-size" }, formatSize(folder.total_bytes)));
   return tile.li;
 }
 
@@ -2901,7 +2906,7 @@ function targetFolderTile(folder, planned) {
     } else if (summary.error) {
       tile.setFacts(el("span", { class: "m-size", title: summary.error }, summary.error));
     } else if (summary.complete) {
-      tile.setFacts(el("span", { class: "m-size" }, mediaCount(summary.media)), el("span", { class: "m-size" }, formatSize(summary.bytes)));
+      tile.setFacts(folderCount(summary.media), el("span", { class: "m-size" }, formatSize(summary.bytes)));
     } else {
       tile.setFacts(el("span", { class: "m-size", title: t("mAtLeastHint") }, t("mAtLeast", { files: mediaCount(summary.media), size: formatSize(summary.bytes) })));
     }
