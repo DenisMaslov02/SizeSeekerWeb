@@ -259,7 +259,6 @@ a.m-name-btn { font-weight: 600; text-decoration: none; }
 .m-dist-hint { margin: 10px 0; font-size: 13px; color: var(--muted); }
 .m-col .m-dist-sub { margin: 14px 0 6px; font-size: 13px; color: var(--muted); }
 .m-dist-free { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.m-dist .btn:disabled { opacity: 0.5; cursor: default; }
 
 .m-pick-list, .m-over-files { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
 .m-pick {
@@ -327,7 +326,6 @@ button.m-target-name:hover { background: var(--surface-2); }
 .m-target-title h2 { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
 .m-target-title h2:focus { outline: none; }
 .m-here-big { width: 100%; min-height: 44px; justify-content: center; margin: 12px 0; }
-.m-dist .m-here-big:disabled { background: var(--surface-2); border: 1px dashed var(--border); color: var(--muted); opacity: 1; filter: none; }
 .m-dist-gallery .m-thumb { cursor: default; }
 .m-tile-facts { flex-wrap: wrap; align-items: baseline; row-gap: 0; } /* a marked date may need a line of its own */
 .m-tile-facts .m-date { font-size: 12px; }
@@ -373,8 +371,7 @@ button.m-target-name:hover { background: var(--surface-2); }
 .m-run .warning p { margin: 0; }
 .m-run-alert { margin: 0 0 14px; padding: 10px 14px; border-radius: 8px; background: var(--alert-bg); color: var(--alert-text); border: 1px solid currentColor; }
 .btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }
-.btn.danger:hover { filter: brightness(1.1); }
-.btn[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+.btn.danger:enabled:hover { filter: brightness(1.1); }
 
 .m-run-left, .m-run-counts { font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .m-run-current { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 8px; background: var(--surface-2); font-size: 14px; font-variant-numeric: tabular-nums; }
@@ -441,6 +438,7 @@ button.m-target-name:hover { background: var(--surface-2); }
 .m-lightbox {
   width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0;
   background: rgb(10 14 20 / 86%); color: #fff;
+  --off-bg: rgb(255 255 255 / 4%); --off-border: rgb(255 255 255 / 16%); --off-text: rgb(255 255 255 / 55%); /* dark in both designs */
 }
 .m-lightbox::backdrop { background: transparent; }
 /* The outer columns belong to the arrows and the close button, also when a single picture has no arrows. */
@@ -463,8 +461,7 @@ button.m-target-name:hover { background: var(--surface-2); }
 .m-lb-note { margin: 0; min-height: 20px; font-size: 13px; line-height: 20px; color: rgb(255 255 255 / 75%); } /* keeps its line, or the picture would move */
 .m-lb-caption { margin: 0; max-width: 100%; font-size: 14px; overflow-wrap: anywhere; cursor: default; }
 .m-lightbox .btn { flex: none; background: rgb(255 255 255 / 12%); border-color: rgb(255 255 255 / 40%); color: #fff; }
-.m-lightbox .btn:hover { background: rgb(255 255 255 / 24%); }
-.m-lightbox .btn:disabled { opacity: 0.35; }
+.m-lightbox .btn:enabled:hover { background: rgb(255 255 255 / 24%); }
 .m-lightbox :focus-visible { outline-color: #fff; }
 .m-lb-prev, .m-lb-next { min-width: 48px; min-height: 48px; grid-row: 1; }
 .m-lb-next { grid-column: 3; }

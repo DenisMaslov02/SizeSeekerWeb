@@ -348,7 +348,8 @@ function buildPlan() {
     s.startError = null;
     render();
   });
-  const start = el("button", { class: "btn primary m-run-main", type: "button", "aria-describedby": "m-run-blocked", onclick: startRun });
+  const start = el("button", { class: "btn primary m-run-main", type: "button", "aria-describedby": "m-run-blocked m-run-why-off", onclick: startRun });
+  const why = el("p", { class: "hint", id: "m-run-why-off" }); // the only reason left once nothing is blocked
   const last = el("button", { class: "btn small", type: "button", hidden: true, onclick: () => {
     remember(s.run.id, { closed: false });
     s.previewFor = "";
@@ -357,7 +358,7 @@ function buildPlan() {
   } }, t("mLastResult"));
   const back = el("a", { class: "btn" });
   const startCard = card(t("mStep1"), "", facts, blocked,
-    el("label", { class: "m-run-check", for: "m-run-reviewed" }, reviewed, t("mReviewed")), start, back, last);
+    el("label", { class: "m-run-check", for: "m-run-reviewed" }, reviewed, t("mReviewed")), start, why, back, last);
 
   dom.renderPlan = () => keepFocus(left, () => {
     const all = basket.list();
@@ -384,6 +385,8 @@ function buildPlan() {
     reviewed.checked = s.reviewed;
     reviewed.disabled = !ready;
     start.disabled = !ready || !s.reviewed;
+    why.hidden = !ready;
+    setText(why, s.reviewed ? " " : t("mStartNotReviewed")); // the buttons below do not move
     start.textContent = t(s.starting ? "mStarting" : s.mode === "move" ? "mStartMove" : "mStartCopy");
     const filled = basket.count > 0;
     back.href = filled ? "#/media/distribute" : host.collectHref();
