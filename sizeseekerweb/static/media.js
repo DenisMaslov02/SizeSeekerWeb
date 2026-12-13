@@ -207,7 +207,7 @@ function buildShell() {
     ["overview", "#/media/overview", "mStepOverview", 3],
   ].map(([key, href, label, n]) => {
     const count = el("span", { class: "m-step-count", hidden: key === "overview" }); // there: the run that is going on
-    const link = el("a", { class: "m-step", href, "data-step": key }, el("span", { class: "m-step-num" }, String(n)), el("span", { class: "m-step-label", title: t(label) }, t(label)), count);
+    const link = el("a", { class: "m-step", href, title: t(label), "data-step": key }, el("span", { class: "m-step-num" }, String(n)), el("span", { class: "m-step-label" }, t(label)), count);
     return { key, link, count };
   });
   const stepNav = el("nav", { class: "m-steps", "aria-label": t("mStepsLabel") }, steps.map((s) => s.link));
@@ -744,8 +744,8 @@ function updatePreviewBox(p) {
   if (active === prevResume && prevResume.hidden && !prevLine.hidden) prevCancel.focus({ preventScroll: true });
 }
 
-// why stills wait, in short and in full; a request is over too soon
-const PAUSED_FOR = { transfer: ["mStillsPausedRun", "mStillsPausedTransfer"], playing: ["mStillsPausedVideo", "mStillsPausedPlaying"] };
+const PAUSED_FOR = { transfer: "mStillsPausedTransfer", playing: "mStillsPausedPlaying" }; // a request is over too soon
+const PAUSED_SHORT = { transfer: "mStillsPausedRun", playing: "mStillsPausedVideo" }; // the same in one line
 
 /** "12 von 60", for a source whose videos get stills as well "Kacheln 60/60 · Standbilder 2/9". */
 function previewCounts(run) {
@@ -766,10 +766,9 @@ function showRun(p) {
     setLine(s.prevCounts, previewCounts(run), all);
     const [done, total] = run.stage === "stills" ? [run.stills_done, run.stills_total] : [run.done, run.total];
     s.prevBar.fill.style.width = `${total ? (done * 100) / total : 0}%`;
-    const paused = Object.hasOwn(PAUSED_FOR, run.waiting ?? "") ? PAUSED_FOR[run.waiting] : [];
     const queued = p.pending.length ? t("mPreviewsQueued", { count: p.pending.length }) : null;
-    const note = (key) => [key && t(key), queued].filter(Boolean).join(" ");
-    setNote(s.prevNote, note(paused[0]), { full: note(paused[1]), minor: true });
+    const note = (texts) => [Object.hasOwn(texts, run.waiting ?? "") ? t(texts[run.waiting]) : null, queued].filter(Boolean).join(" ");
+    setNote(s.prevNote, note(PAUSED_SHORT), { full: note(PAUSED_FOR), minor: true });
     return;
   }
   s.prevLine.hidden = true;

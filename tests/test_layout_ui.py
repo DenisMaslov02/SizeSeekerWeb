@@ -166,11 +166,12 @@ def test_what_is_left_out_is_in_the_tooltip():
 
 
 def test_the_pause_of_stills_is_told_in_short_and_in_full():
-    block = re.search(r"const PAUSED_FOR = \{(.*?)\};", MEDIA_JS).group(1)
-    found = re.findall(r'(\w+): \["(\w+)", "(\w+)"\]', block)
-    assert [reason for reason, _, _ in found] == ["transfer", "playing"]
-    for _, short, full in found:
-        assert all(len(a) < len(b) and len(a) <= 42 for a, b in zip(texts(short), texts(full)))  # one line
+    short, full = (dict(re.findall(r'(\w+): "(\w+)"', re.search(rf"const {name} = \{{(.*?)\}};", MEDIA_JS).group(1)))
+                   for name in ("PAUSED_SHORT", "PAUSED_FOR"))
+    assert short.keys() == full.keys() == {"transfer", "playing"}
+    for reason in short:
+        assert all(len(a) < len(b) and len(a) <= 42 for a, b in zip(texts(short[reason]), texts(full[reason])))  # one line
+    assert "note(PAUSED_SHORT), { full: note(PAUSED_FOR), minor: true }" in function("showRun")
 
 
 def test_the_bar_of_the_previews_is_as_high_as_those_of_a_run():
@@ -193,7 +194,7 @@ def test_the_steps_stay_below_the_top_bar_and_nothing_shines_through():
 def test_everything_that_stays_is_below_the_steps():
     stuck = {name: body for name, body in rules(MEDIA_CSS) if "position: sticky" in body or ("position: fixed" in body and "top: var(--" in body)}
     assert {".m-steps", ".m-col", ".m-run-side", ".m-details"} <= stuck.keys()
-    assert all("var(--stuck)" in body for name, body in stuck.items() if name != ".m-steps")
+    assert all(re.search(r"top: (calc\()?var\(--stuck\)", body) for name, body in stuck.items() if name != ".m-steps")
     assert "calc(var(--stuck) + 8px)" in rule(MEDIA_CSS, "html:has(.m-steps)")  # what gets the focus by keyboard
     assert MEDIA_CSS.count("--topbar-height") == 2  # --stuck and the steps themselves
 
