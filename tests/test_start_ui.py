@@ -136,3 +136,46 @@ def test_tools_without_words_still_have_a_name():
     for key in ("mViewGrid", "mViewList"):
         assert re.search(rf'title: t\("{key}"\), onclick: .*word\(t\("{key}"\)\)\);', MEDIA_JS)
     assert 'id: "m-sort", title: t("sort")' in MEDIA_JS and 'for: "m-sort" }, word(t("sort")))' in MEDIA_JS
+
+
+# ---------------------------------------------------------------- step 2 without files
+def test_step_2_without_files_only_leads_back():
+    """(basket known to be empty, folder opened, folded by hand) -> what is shown."""
+    shown = js(f"""
+        const parts = ["big", "small", "empty", "smallBack", "collapse", "lists", "expand", "smallPicked", "smallList"];
+        const state = {{ basketEmpty: null, dist: {{ view: null, small: false }} }}, classes = {{}};
+        const shell = {{ dist: {{ root: {{ classList: {{ toggle: (name, on) => (classes[name] = on) }} }} }} }};
+        for (const part of parts) shell.dist[part] = {{ hidden: false }};
+        {function(MEDIA_JS, "syncBasketSmall")}
+        done([[null, null, false], [true, null, false], [true, null, true], [true, "J:", true], [true, "J:", false], [false, null, false], [false, "J:", true], [false, "J:", false]].map(([empty, view, small]) => {{
+          state.basketEmpty = empty; state.dist.view = view; state.dist.small = small;
+          syncBasketSmall();
+          return [parts.filter((part) => !shell.dist[part].hidden).join(" "), Object.keys(classes).filter((name) => classes[name]).join(" ")];
+        }}));""")
+    files = "collapse lists expand smallPicked smallList"
+    assert shown == [
+        [f"big {files}", "unknown"],  # nothing is said about an empty basket yet
+        ["big empty smallBack", "no-files"],
+        ["big empty smallBack", "no-files"],  # also if it was folded while it had files
+        ["small empty smallBack", "viewing no-files"],
+        ["small empty smallBack", "viewing no-files"],
+        [f"big {files}", ""],
+        [f"small {files}", "viewing"],
+        [f"big {files}", "viewing"],
+    ]
+
+
+def test_nothing_is_shown_before_the_basket_is_known():
+    assert rule(MEDIA_CSS, ".m-dist.unknown :is(.m-dist-lists, .m-dist-small > *)").strip() == "visibility: hidden;"
+    loaded = MEDIA_JS[MEDIA_JS.index("basket.load().then("):]
+    assert "syncBasketSmall();" in loaded[:loaded.index("});")]
+    assert "syncBasketSmall();" in function(MEDIA_JS, "renderPickLists")  # every change of the basket
+
+
+def test_the_way_back_to_step_1_is_the_same_everywhere():
+    build = function(MEDIA_JS, "buildDistribute")
+    assert build.count("href: collectHref()") == 3 and "backs: [back, emptyBack, smallBack]" in build
+    assert "...shell.dist.backs]) link.href = collectHref();" in function(MEDIA_JS, "setLast")
+    assert 't("mDistBasketEmpty")), emptyBack)' in build and MEDIA_JS.count("mDistBasketEmpty") == 1
+    assert 'id: "m-dist-title"' in build.split("empty,\n")[0]  # the heading stays
+    assert texts("mBackToCollect")[0] == "Zurück zu „Sammeln“"

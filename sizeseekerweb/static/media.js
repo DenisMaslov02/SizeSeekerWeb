@@ -369,7 +369,9 @@ function buildShell() {
   const me = shell;
   basket.load().then(() => { // an empty one, or none that can be loaded, is no change
     noteBasket();
-    if (me === shell) syncBasketFold();
+    if (me !== shell) return;
+    syncBasketFold();
+    syncBasketSmall();
   });
   me.sourcesReady.then(() => {
     if (me === shell && state.selected && me.details.hidden) renderDetails(); // e.g. after a language switch
@@ -628,7 +630,7 @@ function openSources() {
 /** Remembers (or forgets) where step 1 leads back to. */
 function setLast(last) {
   state.last = last;
-  for (const link of [shell.steps.find((s) => s.key === "collect").link, shell.dist.back]) link.href = collectHref();
+  for (const link of [shell.steps.find((s) => s.key === "collect").link, ...shell.dist.backs]) link.href = collectHref();
 }
 
 async function addFolder(input) {
@@ -2249,24 +2251,23 @@ function buildDistribute() {
   const openNote = el("p", { class: "m-basket-empty", hidden: true });
   const doneTitle = el("h2", { class: "m-dist-sub", id: "m-dist-done" });
   const doneList = el("ul", { class: "m-pick-list", "aria-labelledby": "m-dist-done" });
+  const emptyBack = el("a", { class: "btn primary", href: collectHref() }, icon("prev"), t("mBackToCollect"));
+  const empty = el("div", { class: "m-dist-empty", hidden: true }, el("p", {}, t("mDistBasketEmpty")), emptyBack);
+  const lists = el("div", { class: "m-dist-lists" }, el("div", { class: "actions" }, pickAll, pickNone), hint, openTitle, openList, openNote, doneTitle, doneList);
   const big = el(
     "section",
     { class: "m-col m-dist-basket", "aria-labelledby": "m-dist-title" },
     el("div", { class: "m-col-head" }, el("h1", { id: "m-dist-title" }, t("mDistTitle")), collapse),
-    el("div", { class: "actions" }, pickAll, pickNone),
-    hint,
-    openTitle,
-    openList,
-    openNote,
-    doneTitle,
-    doneList,
+    empty,
+    lists,
   );
   // ... or narrow
   const expandCount = el("strong", {});
   const expand = el("button", { class: "btn m-dist-expand", type: "button", title: t("mDistExpand"), onclick: () => setBasketSmall(false) }, expandCount, el("span", {}, `${t("mDistOpenShort")} ›`));
   const smallPicked = el("span", { class: "m-dist-small-picked", role: "status" });
   const smallList = el("ul", { class: "m-dist-small-list", "aria-label": t("mBasket") });
-  const small = el("section", { class: "m-col m-dist-small", "aria-label": t("mBasket"), hidden: true }, expand, smallPicked, smallList);
+  const smallBack = el("a", { class: "btn m-dist-expand", href: collectHref(), title: t("mBackToCollect"), "aria-label": t("mBackToCollect"), hidden: true }, icon("prev"), el("span", {}, t("mStepCollect")));
+  const small = el("section", { class: "m-col m-dist-small", "aria-label": t("mBasket"), hidden: true }, smallBack, expand, smallPicked, smallList);
 
   // middle: what is in a target folder
   const gallery = el("section", { class: "m-gallery m-dist-gallery panel", "aria-labelledby": "m-target-title", hidden: true });
@@ -2290,8 +2291,9 @@ function buildDistribute() {
   [big, small, targets].forEach(watchOverflow);
   const root = el("div", { class: "m-layout m-dist", hidden: true }, big, small, gallery, targets);
   return {
-    root, big, small, targets, collapse, pickAll, pickNone, hint, openTitle, openList, openNote, doneTitle, doneList,
-    expand, expandCount, smallPicked, smallList, gallery, drive, free, tree, back,
+    root, big, small, targets, collapse, pickAll, pickNone, hint, openTitle, openList, openNote, doneTitle, doneList, empty, lists,
+    expand, expandCount, smallBack, smallPicked, smallList, gallery, drive, free, tree,
+    backs: [back, emptyBack, smallBack], // lead to step 1, see setLast
     rows: new Map(), // basket key -> { row, box } of the files without a target
     thumbs: new Map(), // basket key -> button of the narrow column
     here: [], // "Hierher (n)" buttons of the tree
@@ -2341,7 +2343,6 @@ function renderDistribute() {
   renderDrives();
   renderTargets();
   renderTarget();
-  syncBasketSmall();
 }
 
 // -- the basket
@@ -2351,11 +2352,19 @@ function setBasketSmall(small) {
   (small ? shell.dist.expand : shell.dist.collapse).focus();
 }
 
+/** Wide or narrow; without files there is only the way back to step 1, narrow beside the content of a folder. */
 function syncBasketSmall() {
   const d = shell.dist;
-  d.big.hidden = state.dist.small;
-  d.small.hidden = !state.dist.small;
-  d.root.classList.toggle("viewing", Boolean(state.dist.view));
+  const viewing = Boolean(state.dist.view);
+  const empty = state.basketEmpty === true; // null: not known yet, then nothing is said about it (see media.css)
+  const small = empty ? viewing : state.dist.small;
+  d.big.hidden = small;
+  d.small.hidden = !small;
+  d.empty.hidden = d.smallBack.hidden = !empty;
+  for (const node of [d.collapse, d.lists, d.expand, d.smallPicked, d.smallList]) node.hidden = empty;
+  d.root.classList.toggle("viewing", viewing);
+  d.root.classList.toggle("no-files", empty);
+  d.root.classList.toggle("unknown", state.basketEmpty === null);
 }
 
 function openItems() {
@@ -2392,8 +2401,8 @@ function renderPickLists() {
   d.openTitle.textContent = t("mDistOpen", { count: formatNumber(open.length) });
   d.doneTitle.textContent = t("mDistDone", { count: formatNumber(done.length) });
   d.doneTitle.hidden = !done.length;
-  d.openNote.hidden = open.length > 0;
-  d.openNote.textContent = t(all.length ? "mDistAllDone" : "mDistBasketEmpty");
+  d.openNote.hidden = open.length > 0 || !all.length;
+  d.openNote.textContent = t("mDistAllDone");
   d.expandCount.textContent = formatNumber(open.length);
   d.expand.setAttribute("aria-label", t("mDistExpandLabel", { count: formatNumber(open.length) }));
   d.rows.clear();
@@ -2446,6 +2455,7 @@ function renderPickLists() {
     }));
   });
   syncPicked();
+  syncBasketSmall(); // the first file came or the last one went
 }
 
 /** "Zurück": the file loses its target and stays in the basket. */

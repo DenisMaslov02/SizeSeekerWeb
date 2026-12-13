@@ -328,6 +328,13 @@ a.m-name-btn { font-weight: 600; text-decoration: none; }
 .m-dist-targets { flex: 1 1 400px; }
 .m-dist.viewing .m-dist-basket { flex: 0 0 340px; }
 .m-dist.viewing .m-dist-targets { flex: 0 0 431px; }
+/* without files the tree gets the room; as long as they are not known nothing is shown that may turn out wrong */
+.m-dist.no-files:not(.viewing) .m-dist-basket { flex: 1 1 300px; }
+.m-dist.no-files:not(.viewing) .m-dist-targets { flex: 999 1 400px; }
+.m-dist.no-files .m-here-big { display: none; } /* nothing can be put here */
+.m-dist.no-files .m-dist-gallery .m-target-head { margin-bottom: 12px; }
+.m-dist.unknown :is(.m-dist-lists, .m-dist-small > *) { visibility: hidden; }
+.m-dist-empty p { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
 .m-dist h1 { margin: 0; font-size: 18px; }
 .m-dist-hint { margin: 10px 0; font-size: 13px; color: var(--muted); }
 .m-col .m-dist-sub { margin: 14px 0 6px; font-size: 13px; color: var(--muted); }
