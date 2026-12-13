@@ -1,17 +1,25 @@
 /* Media area ("Medien"), see media.js and transfer.js. Colours come from style.css (light and dark). */
 
-:root { --recording: #6d28d9; --alert-bg: #fef2f2; --alert-text: #991b1b; --danger: #c81e1e; }
-@media (prefers-color-scheme: dark) { :root { --recording: #c4a5ff; --alert-bg: #3b1618; --alert-text: #fecaca; } }
+:root { --recording: #6d28d9; --alert-bg: #fef2f2; --alert-text: #991b1b; --danger: #c81e1e; --scrollbar: #a9b2bf; }
+@media (prefers-color-scheme: dark) { :root { --recording: #c4a5ff; --alert-bg: #3b1618; --alert-text: #fecaca; --scrollbar: #4d5a6b; } }
 
-main.wide { max-width: none; padding: 14px 20px 24px; }
+main.wide { max-width: none; padding: 0 20px 24px; }
 
 .btn.small { min-height: 30px; padding: 3px 10px; font-size: 13px; }
 .icon-btn.small { min-width: 30px; padding: 4px; }
 .btn.tiny { min-height: 24px; padding: 1px 8px; border-radius: 6px; font-size: 12px; white-space: nowrap; }
 
 /* ---------------------------------------------------------------- steps */
-.m-steps { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+/* They stay below the top bar; ``--stuck`` is where the page begins under both. */
+:root { --steps-height: 54px; --stuck: calc(var(--topbar-height, 57px) + var(--steps-height)); }
+html:has(.m-steps) { scroll-padding-top: calc(var(--stuck) + 8px); } /* nothing that gets the focus hides below them */
+.m-steps {
+  position: sticky; top: calc(var(--topbar-height, 57px) - 4px); z-index: 2; /* 4px of the space above go behind the top bar */
+  display: flex; gap: 6px; height: calc(var(--steps-height) + 4px); margin: 0 -20px; padding: 12px 20px 8px; background: var(--bg);
+}
+.m-step-label { overflow: hidden; text-overflow: ellipsis; }
 .m-step {
+  min-width: 0; white-space: nowrap;
   display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 6px 14px;
   border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
   color: var(--muted); text-decoration: none; font-size: 14px;
@@ -29,9 +37,13 @@ main.wide { max-width: none; padding: 14px 20px 24px; }
 /* ---------------------------------------------------------------- columns */
 .m-layout { display: flex; gap: 16px; align-items: flex-start; }
 .m-col {
-  position: sticky; top: 70px; max-height: calc(100vh - 86px); overflow-y: auto;
+  position: sticky; top: var(--stuck); max-height: calc(100vh - var(--stuck) - 16px); overflow-y: auto;
   padding: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow);
 }
+/* A column at its end keeps the mouse wheel. ``.overflows`` is set by watchOverflow (media.js): without anything to
+   scroll the wheel has to move the page, but the browser would contain it as well. Small windows: see below. */
+.m-col, .m-run-side, .m-basket-list { scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+:is(.m-col, .m-run-side, .m-basket-list).overflows { overscroll-behavior-y: contain; }
 .m-sources { flex: 0 0 300px; padding-top: 12px; }
 .m-details { flex: 0 0 320px; }
 .m-basket { flex: 0 0 270px; display: flex; flex-direction: column; overflow: hidden; }
@@ -371,7 +383,7 @@ button.m-target-name:hover { background: var(--surface-2); }
 .m-run .intro { margin-bottom: 14px; }
 .m-run-side {
   flex: 0 0 408px; min-width: 0; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); align-content: start;
-  position: sticky; top: 66px; max-height: calc(100vh - 78px); margin: -4px; padding: 4px; overflow-y: auto; /* padding: room for the focus ring */
+  position: sticky; top: calc(var(--stuck) - 4px); max-height: calc(100vh - var(--stuck) - 8px); margin: -4px; padding: 4px; overflow-y: auto; /* padding: room for the focus ring */
 }
 .m-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 16px; }
 .m-card > * { margin: 0; overflow-wrap: anywhere; }
@@ -511,6 +523,7 @@ button.m-target-name:hover { background: var(--surface-2); }
 @media (max-width: 1150px) {
   .m-layout { flex-wrap: wrap; }
   .m-col { position: static; max-height: none; }
+  .m-col.overflows:not(.m-details) { overscroll-behavior-y: auto; } /* as wide as the window: the page could not be moved any more */
   .m-sources { flex: 1 1 260px; }
   .m-gallery { flex: 999 1 420px; }
   .m-dist.viewing .m-dist-basket, .m-dist.viewing .m-dist-targets { flex: 1 1 340px; }
@@ -524,14 +537,14 @@ button.m-target-name:hover { background: var(--surface-2); }
 
   /* the details slide in from the right over the gallery */
   .m-details {
-    position: fixed; z-index: 3; top: var(--topbar-height, 57px); right: 0; bottom: var(--basket-bar); width: min(380px, 100%);
+    position: fixed; z-index: 3; top: var(--stuck); right: 0; bottom: var(--basket-bar); width: min(380px, 100%);
     border-width: 0 0 0 1px; border-radius: 0; box-shadow: -8px 0 30px rgb(0 0 0 / 25%); animation: m-slide-in 0.18s ease-out;
   }
 
   /* the basket is a bar at the bottom that opens upwards */
   :root { --basket-bar: 50px; }
   .m-basket {
-    position: fixed; z-index: 4; inset: auto 0 0; max-height: min(60vh, 100vh - var(--topbar-height, 57px));
+    position: fixed; z-index: 4; inset: auto 0 0; max-height: min(60vh, 100vh - var(--stuck));
     padding: 0 20px; border-width: 1px 0 0; border-radius: 0; box-shadow: 0 -4px 16px rgb(0 0 0 / 12%);
   }
   .m-basket .m-col-head { position: relative; flex: none; height: calc(var(--basket-bar) - 1px); margin: 0; justify-content: flex-start; gap: 12px; }
@@ -552,6 +565,12 @@ button.m-target-name:hover { background: var(--surface-2); }
   .m-layout:not(.m-dist) { padding-bottom: var(--basket-bar); }
   html:has(.m-layout:not([hidden]) > .m-basket) { scroll-padding-bottom: calc(var(--basket-bar) + 8px); }
   body:has(.m-layout:not([hidden]) > .m-basket) .toast { z-index: 6; bottom: calc(var(--basket-bar) + 12px); }
+}
+@media (max-width: 700px) { /* the numbers of the other steps are enough (their names: tooltip, screen readers) */
+  .m-step:not([aria-current]) .m-step-label { position: absolute; width: 1px; height: 1px; clip: rect(0 0 0 0); }
+  .m-step { padding: 4px 10px; min-height: 34px; }
+  .m-steps { padding: 8px 20px 6px; }
+  :root { --steps-height: 44px; }
 }
 @media (max-width: 600px) { .m-run-file { grid-template-columns: minmax(0, 1fr) 76px; } .m-run-progress { grid-column: 1 / -1; } }
 @media (max-width: 750px) { .m-sources:not(.m-choosing) { max-height: 36vh; } } /* above the gallery now, which stays in sight */

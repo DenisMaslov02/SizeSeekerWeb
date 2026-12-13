@@ -178,3 +178,45 @@ def test_the_bar_of_the_previews_is_as_high_as_those_of_a_run():
     assert heights == ["6px", "6px"]
     assert "el(\"div\", { class: \"m-state\" }, prevSpin, prevText, prevCancel), prevCounts, prevBar.node);" in MEDIA_JS  # a line of its own
     assert "white-space: nowrap" in rule(MEDIA_CSS, ".m-state .index-text, .m-state-more")
+
+
+# ---------------------------------------------------------------- steps that stay, columns below them
+def test_the_steps_stay_below_the_top_bar_and_nothing_shines_through():
+    steps, topbar = (next(body for name, body in rules(css) if name == wanted)  # more of both is for small windows
+                     for css, wanted in ((MEDIA_CSS, ".m-steps"), (STYLE_CSS, ".topbar")))
+    for part in ("position: sticky", "top: calc(var(--topbar-height, 57px) - 4px)", "background: var(--bg)", "height: calc(var(--steps-height) + 4px)"):
+        assert part in steps
+    assert 0 < int(re.search(r"z-index: (\d+)", steps).group(1)) < int(re.search(r"z-index: (\d+)", topbar).group(1))
+    assert "flex-wrap" not in steps  # one line of a known height: the columns begin below it
+
+
+def test_everything_that_stays_is_below_the_steps():
+    stuck = {name: body for name, body in rules(MEDIA_CSS) if "position: sticky" in body or ("position: fixed" in body and "top: var(--" in body)}
+    assert {".m-steps", ".m-col", ".m-run-side", ".m-details"} <= stuck.keys()
+    assert all("var(--stuck)" in body for name, body in stuck.items() if name != ".m-steps")
+    assert "calc(var(--stuck) + 8px)" in rule(MEDIA_CSS, "html:has(.m-steps)")  # what gets the focus by keyboard
+    assert MEDIA_CSS.count("--topbar-height") == 2  # --stuck and the steps themselves
+
+
+# ---------------------------------------------------------------- the mouse wheel over a column
+def test_only_columns_that_scroll_keep_the_mouse_wheel():
+    kept = {name: body for name, body in rules(MEDIA_CSS) if "overscroll-behavior" in body}
+    assert kept.pop(":is(.m-col, .m-run-side, .m-basket-list).overflows").strip() == "overscroll-behavior-y: contain;"
+    assert kept == {".m-col.overflows:not(.m-details)": " overscroll-behavior-y: auto; "}  # small windows
+
+
+def test_columns_are_watched_for_having_more_than_they_show():
+    assert "[sourcesAside, details, basketList].forEach(watchOverflow);" in MEDIA_JS
+    assert "[big, small, targets].forEach(watchOverflow);" in MEDIA_JS
+    assert "host.watchOverflow(right)" in TRANSFER_JS
+    marks = js(f"""
+        globalThis.ResizeObserver = class {{ observe() {{}} disconnect() {{}} }};
+        globalThis.MutationObserver = ResizeObserver;
+        {function("watchOverflow")}
+        const marked = (scrollHeight, clientHeight) => {{
+          let on = null;
+          watchOverflow({{ scrollHeight, clientHeight, children: [], classList: {{ toggle: (name, value) => (on = name === "overflows" && value) }} }});
+          return on;
+        }};
+        done([marked(900, 600), marked(600, 600), marked(601, 600), marked(0, 0)]);""")
+    assert marks == [True, False, False, False]  # 1px is rounding

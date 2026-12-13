@@ -207,7 +207,7 @@ function buildShell() {
     ["overview", "#/media/overview", "mStepOverview", 3],
   ].map(([key, href, label, n]) => {
     const count = el("span", { class: "m-step-count", hidden: key === "overview" }); // there: the run that is going on
-    const link = el("a", { class: "m-step", href, "data-step": key }, el("span", { class: "m-step-num" }, String(n)), t(label), count);
+    const link = el("a", { class: "m-step", href, "data-step": key }, el("span", { class: "m-step-num" }, String(n)), el("span", { class: "m-step-label", title: t(label) }, t(label)), count);
     return { key, link, count };
   });
   const stepNav = el("nav", { class: "m-steps", "aria-label": t("mStepsLabel") }, steps.map((s) => s.link));
@@ -327,10 +327,11 @@ function buildShell() {
     ),
   );
 
+  [sourcesAside, details, basketList].forEach(watchOverflow);
   const collect = el("div", { class: "m-layout" }, sourcesAside, gallery, details, basketAside);
   const dist = buildDistribute();
   const overview = buildTransfer({
-    badge: steps[2].count, thumb: entryThumb, marks: entryMarks, isOffline, source: sourceById, collectHref, drives: () => state.dist.drives, loadDrives,
+    badge: steps[2].count, thumb: entryThumb, marks: entryMarks, isOffline, source: sourceById, collectHref, drives: () => state.dist.drives, loadDrives, watchOverflow,
   });
 
   const lightbox = buildLightbox();
@@ -369,6 +370,21 @@ function buildShell() {
   });
   if (state.previews) updateNotes(state.previews);
   poll();
+}
+
+/** Marks ``box``, a column or a list, while it has more than it can show (see media.css). */
+function watchOverflow(box) {
+  const look = () => box.classList.toggle("overflows", box.scrollHeight > box.clientHeight + 1);
+  const sizes = new ResizeObserver(look);
+  const observe = () => {
+    sizes.disconnect();
+    sizes.observe(box);
+    for (const part of box.children) if (part.tagName !== "LI") sizes.observe(part); // entries only come and go
+    look();
+  };
+  new MutationObserver(observe).observe(box, { childList: true });
+  observe();
+  return box;
 }
 
 function showStep(step) {
@@ -2218,6 +2234,7 @@ function buildDistribute() {
     el("nav", { "aria-label": t("mDistTree") }, tree),
     el("div", { class: "actions m-dist-foot" }, back, toOverview),
   );
+  [big, small, targets].forEach(watchOverflow);
   const root = el("div", { class: "m-layout m-dist", hidden: true }, big, small, gallery, targets);
   return {
     root, big, small, targets, collapse, pickAll, pickNone, hint, openTitle, openList, openNote, doneTitle, doneList,

@@ -163,7 +163,7 @@ function card(title, cls, ...children) {
 // ------------------------------------------------------------------ the page
 /**
  * The DOM of step 3, hidden. ``given``: { thumb(entry), marks(entry), isOffline(entry), source(id), collectHref(),
- * drives(), loadDrives() } of media.js, and ``badge``, the element in the bar of steps that tells about a run.
+ * drives(), loadDrives(), watchOverflow(node) } of media.js, and ``badge``, the element in the bar of steps that tells about a run.
  */
 export function buildTransfer(given) {
   if (dom && !dom.root.isConnected) showTransfer(false); // left for another area; switching the language is no reason to forget
@@ -283,7 +283,7 @@ function heading(text) {
 }
 
 function columns(left, right, cls = "") {
-  return [el("div", { class: `m-run-cols ${cls}` }, left, right)];
+  return [el("div", { class: `m-run-cols ${cls}` }, left, host.watchOverflow(right))];
 }
 
 function buildLoading() {
