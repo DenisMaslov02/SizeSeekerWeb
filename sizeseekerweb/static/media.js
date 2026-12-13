@@ -61,6 +61,7 @@ const state = {
 };
 
 let shell = null; // DOM of the media area while it is shown
+let look = null; // { driveCard, driveSpace } of app.js: sources to choose from look like the drives there
 let folderSeq = 0;
 let detailsSeq = 0;
 let watchedSeq = 0; // the details (their detailsSeq) that show the progress of a job
@@ -185,8 +186,9 @@ function confirmDialog(text, okLabel) {
 }
 
 // ------------------------------------------------------------------ entry
-/** Called by the router for "#/media..." (``rest`` is what follows "#/media"). */
-export function renderMedia(rest) {
+/** Called by the router for "#/media..." (``rest`` is what follows "#/media"; for ``drives`` see ``look``). */
+export function renderMedia(rest, drives) {
+  look = drives;
   const route = parseRoute(rest);
   if (!shell || !shell.root.isConnected || shell.lang !== getLang()) buildShell();
   showStep(route.step);
@@ -279,6 +281,7 @@ function buildShell() {
   );
   const chip = el("p", { class: "m-chip", hidden: true });
   const galleryBody = el("div", { class: "m-gallery-body" });
+  const sourceTiles = el("ul", { class: "drives m-source-tiles", "aria-label": t("mSources") }); // in the body while nothing is opened
   const gallery = el(
     "section",
     { class: "m-gallery", "aria-labelledby": "m-folder-title" },
@@ -340,7 +343,7 @@ function buildShell() {
   shell = {
     root, lang: getLang(), steps, collect, dist, overview, sourcesAside, sourcesTitle, sourceFacts, sourceList, status, tree, ffmpegNote, cacheText,
     onlyInList: [refreshSources, sourceList, addForm, cacheBox], onlyInSource: [sourceFacts, changeSource, treeNav, toolbar],
-    title, upBox, meta, offline, gridButton, listButton, sortSelect, addAll, chip, galleryBody,
+    title, upBox, meta, offline, gridButton, listButton, sortSelect, addAll, chip, galleryBody, sourceTiles,
     details, basketAside, basketCount, basketBarSum, basketToggle, basketFold, basketFoldCount, basketEmpty, basketList, basketSum, toDistribute, clearBasket, basketTitle, lightbox,
     tiles: new Map(), // basket key -> tile refs of the shown folder
     failed: new Map(), // basket key -> tile refs whose picture was given up for now
@@ -474,9 +477,11 @@ function sourceKind(s) {
   return { icon: "drive", label: t("mTypeDrive") };
 }
 
+const hasSpace = (s) => Boolean(s.connected && s.total && s.free != null); // not while a phone is locked
+
 /** "Laufwerk · 1,2 TB frei von 2 TB" */
 function kindAndSpace(s) {
-  return [sourceKind(s).label, s.connected && s.total ? t("free", { free: formatSize(s.free), total: formatSize(s.total) }) : null].filter(Boolean).join(" · ");
+  return [sourceKind(s).label, hasSpace(s) ? t("free", { free: formatSize(s.free), total: formatSize(s.total) }) : null].filter(Boolean).join(" · ");
 }
 
 /** Why a source cannot be read right now, or null. */
@@ -485,7 +490,18 @@ function sourceProblem(s) {
   return s.connected ? null : t("mDisconnected");
 }
 
-/** The left column: all sources to choose from, or only the opened one. */
+/** What else there is to say about a source, the same in the list on the left and in the tiles. */
+function sourceNotes(s) {
+  const problem = sourceProblem(s);
+  return [
+    s.kind === "folder" ? el("small", {}, s.path) : null,
+    el("small", {}, indexInfo(s)),
+    problem ? el("small", { class: "m-offline" }, problem) : null,
+    s.indexing ? el("small", { class: "m-busy" }, t("mIndexingShort")) : null,
+  ];
+}
+
+/** The left column: all sources to choose from (then the middle shows them as well), or only the opened one. */
 function renderSources() {
   const { sourcesAside, sourcesTitle } = shell;
   const choosing = !state.sourceId;
@@ -496,6 +512,7 @@ function renderSources() {
   if (choosing) {
     sourcesTitle.textContent = t("mSources");
     renderSourceList();
+    renderSourceTiles();
   } else {
     const s = sourceById(state.sourceId);
     const problem = s ? sourceProblem(s) : state.sourcesJson ? t("mUnknownSource") : null;
@@ -524,17 +541,11 @@ function renderSourceList() {
       return;
     }
     shell.sourceList.replaceChildren(...state.sources.map((s) => {
-      const lines = [el("small", {}, kindAndSpace(s))];
-      if (s.kind === "folder") lines.push(el("small", {}, s.path));
-      lines.push(el("small", {}, indexInfo(s)));
-      const problem = sourceProblem(s);
-      if (problem) lines.push(el("small", { class: "m-offline" }, problem));
-      if (s.indexing) lines.push(el("small", { class: "m-busy" }, t("mIndexingShort")));
       const link = el(
         "a",
         { class: `m-source${s.connected ? "" : " offline"}`, href: mediaHref(s.id), "data-focus": `src-${s.id}` },
         icon(sourceKind(s).icon, "icon m-source-icon"),
-        el("span", { class: "m-source-text" }, el("strong", {}, s.name), lines),
+        el("span", { class: "m-source-text" }, el("strong", {}, s.name), el("small", {}, kindAndSpace(s)), sourceNotes(s)),
       );
       const refused = s.allowed === false; // there is nothing else to do with it: the button says so in words
       const remove = s.added
@@ -546,6 +557,43 @@ function renderSourceList() {
       return el("li", {}, el("div", { class: `m-source-item${refused ? " m-refused" : ""}` }, link, remove));
     }));
   });
+}
+
+function sourceTile(s) {
+  const { icon: symbol, label } = sourceKind(s);
+  const tile = look.driveCard(
+    mediaHref(s.id), symbol, s.name, label,
+    hasSpace(s) ? look.driveSpace(s.total - s.free, s.free, s.total) : null,
+    el("span", { class: "m-source-notes" }, sourceNotes(s)),
+  );
+  tile.firstChild.dataset.focus = `tile-${s.id}`;
+  tile.firstChild.classList.toggle("offline", !s.connected);
+  return tile;
+}
+
+/** The sources in the middle. This runs again whenever one of them changes: tiles that are there already stay, and with them the focus. */
+function renderSourceTiles() {
+  const { sourceTiles, galleryBody, meta, title } = shell;
+  meta.textContent = state.sources.length ? t("mPickSource") : "";
+  if (!state.sources.length) {
+    galleryBody.replaceChildren(el("p", { class: state.sourcesJson ? "empty" : "loading" }, t(state.sourcesJson ? "mNoSources" : "loading")));
+    return;
+  }
+  const focused = sourceTiles.contains(document.activeElement);
+  const shown = [...sourceTiles.children];
+  const tiles = state.sources.map((s) => {
+    const tile = sourceTile(s);
+    const known = shown.find((li) => li.firstChild.dataset.focus === tile.firstChild.dataset.focus);
+    if (!known) return tile;
+    if (!known.isEqualNode(tile)) {
+      known.firstChild.className = tile.firstChild.className;
+      known.firstChild.replaceChildren(...tile.firstChild.childNodes);
+    }
+    return known;
+  });
+  if (tiles.length !== shown.length || tiles.some((tile, i) => tile !== shown[i])) keepFocus(sourceTiles, () => sourceTiles.replaceChildren(...tiles));
+  if (sourceTiles.parentNode !== galleryBody) galleryBody.replaceChildren(sourceTiles);
+  if (focused && !sourceTiles.contains(document.activeElement)) title.focus({ preventScroll: true }); // its source is gone
 }
 
 /** "#/media": all sources to choose from, nothing opened. */
@@ -571,9 +619,7 @@ function openSources() {
   shell.title.textContent = t("mStepCollect");
   shell.upBox.replaceChildren();
   document.title = `${t("media")} – SizeSeekerWeb`;
-  shell.meta.textContent = "";
   shell.chip.hidden = true;
-  shell.galleryBody.replaceChildren(el("div", { class: "panel message" }, el("p", {}, t("mPickSource"))));
 }
 
 /** Remembers (or forgets) where step 1 leads back to. */

@@ -62,13 +62,18 @@ html:has(.m-steps) { scroll-padding-top: calc(var(--stuck) + 8px); } /* nothing 
   border: 1px solid transparent; border-radius: 8px; color: var(--text); text-decoration: none;
 }
 .m-source:hover { background: var(--surface-2); }
-.m-source.offline .m-source-icon { opacity: 0.45; }
+.m-source.offline .m-source-icon, .drive.offline .drive-icon { opacity: 0.45; }
 .m-source-icon { margin-top: 2px; color: var(--accent); }
 .m-source-text { min-width: 0; display: flex; flex-direction: column; }
 .m-source-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.m-source-text small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.m-source-text small.m-offline { color: var(--warn-text); }
-.m-source-text small.m-busy { color: var(--accent); }
+:is(.m-source-text, .m-source-notes) small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+:is(.m-source-text, .m-source-notes) small.m-offline { color: var(--warn-text); }
+:is(.m-source-text, .m-source-notes) small.m-busy { color: var(--accent); }
+
+/* the same sources in the middle, as the drives of the start page (style.css) */
+.m-source-tiles .drive { height: 100%; align-content: start; }
+.m-source-notes { grid-column: 1 / -1; min-width: 0; display: flex; flex-direction: column; }
+.m-source-notes small { font-size: 13px; }
 
 .m-source-item.m-refused { flex-direction: column; gap: 0; }
 .m-refused .m-source { align-self: stretch; }
@@ -593,6 +598,9 @@ button.m-target-name:hover { background: var(--surface-2); }
   :root { --steps-height: 44px; }
 }
 @media (max-width: 600px) { .m-run-file { grid-template-columns: minmax(0, 1fr) 76px; } .m-run-progress { grid-column: 1 / -1; } }
-@media (max-width: 750px) { .m-sources:not(.m-choosing) { max-height: 36vh; } } /* above the gallery now, which stays in sight */
+@media (max-width: 750px) { /* the sources are above the gallery now ... */
+  .m-sources:not(.m-choosing) { max-height: 36vh; } /* ... which stays in sight */
+  .m-choosing ~ .m-gallery { display: none; } /* ... and would only show the same list again */
+}
 @keyframes m-slide-in { from { transform: translateX(100%); } }
 @media (prefers-reduced-motion: reduce) { .m-details { animation: none; } }

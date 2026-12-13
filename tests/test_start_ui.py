@@ -4,7 +4,8 @@ import re
 
 from sizeseekerweb.app import STATIC_DIR
 
-from .test_layout_ui import js
+from .test_layout_ui import MEDIA_CSS, js, rule
+from .test_ui_texts import MEDIA_JS, texts
 
 APP_JS = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
 
@@ -32,3 +33,82 @@ def test_the_title_of_a_phone_is_built_like_that_of_a_drive():
         {function(APP_JS, "phoneCard")}
         done([phoneCard({{ id: "mtp-1", name: "Pixel", free: 1, total: 4 }}), phoneCard({{ id: "a b", name: "Pixel", free: null, total: 4 }})]);""")
     assert cards == [["#/media/mtp-1", "phone", "mTypePhone", "Pixel", [3, 1, 4]], ["#/media/a%20b", "phone", "mTypePhone", "Pixel", None]]
+
+
+# ---------------------------------------------------------------- sources to choose from
+NODES = """
+    const node = (attrs, ...children) => ({ attrs, children: children.flat().filter(Boolean), get textContent() { return this.children.map((c) => c.textContent ?? c).join(" "); } });
+    const el = (tag, attrs, ...children) => node({ tag, ...attrs }, ...children), t = (key) => key;
+    const formatSize = String, icon = () => null, mediaHref = (id) => `#/media/${id}`, indexInfo = (s) => `index ${s.index}`;
+    const classes = (s) => sourceNotes(s).filter(Boolean).map((n) => [n.attrs.class ?? "", n.textContent]);
+"""
+
+
+def test_list_and_tiles_say_the_same_about_a_source():
+    notes = js(f"""{NODES}
+        {function(MEDIA_JS, "sourceProblem")}
+        {function(MEDIA_JS, "sourceNotes")}
+        const drive = {{ kind: "drive", path: "E:", connected: true, index: 5 }};
+        done([drive, {{ ...drive, kind: "folder", indexing: true }}, {{ ...drive, connected: false }}, {{ ...drive, allowed: false }}].map(classes));""")
+    index = ["", "index 5"]
+    assert notes == [[index], [["", "E:"], index, ["m-busy", "mIndexingShort"]], [index, ["m-offline", "mDisconnected"]], [index, ["m-offline", "mNotAllowed"]]]
+    for name in ("renderSourceList", "sourceTile"):
+        assert function(MEDIA_JS, name).count("sourceNotes(s)") == 1
+        assert not re.search(r"indexInfo|sourceProblem|s\.path|s\.indexing", function(MEDIA_JS, name))
+    assert 'href: mediaHref(s.id), "data-focus": `src-${s.id}`' in MEDIA_JS and "mediaHref(s.id), symbol, s.name, label," in function(MEDIA_JS, "sourceTile")
+
+
+def test_tiles_look_like_drives_and_only_show_space_that_is_known():
+    tiles = js(f"""{NODES}
+        const look = {{ driveCard: (...args) => ({{ firstChild: {{ args, dataset: {{}}, classList: {{ toggle() {{}} }} }} }}), driveSpace: (...args) => args }};
+        {function(MEDIA_JS, "sourceKind")}
+        {function(MEDIA_JS, "sourceProblem")}
+        {function(MEDIA_JS, "sourceNotes")}
+        {re.search(r"^const hasSpace = .*$", MEDIA_JS, re.MULTILINE).group(0)}
+        {function(MEDIA_JS, "kindAndSpace")}
+        {function(MEDIA_JS, "sourceTile")}
+        const phone = {{ id: "p", name: "Pixel", type: "mtp", connected: true, total: 4, free: 1 }};
+        done([phone, {{ ...phone, free: null }}, {{ ...phone, connected: false }}].map((s) => [...sourceTile(s).firstChild.args.slice(0, 5), kindAndSpace(s)]));""")
+    card = ["#/media/p", "phone", "Pixel", "mTypePhone"]
+    assert tiles == [[*card, [3, 1, 4], "mTypePhone · free"], [*card, None, "mTypePhone"], [*card, None, "mTypePhone"]]
+    assert 'renderMedia(hash.slice("#/media".length), { driveCard, driveSpace });' in APP_JS
+    assert "function driveCard" not in MEDIA_JS and "function driveSpace" not in MEDIA_JS  # no copy
+
+
+def test_tiles_that_are_there_stay_when_the_sources_change():
+    """The link keeps the focus and nothing jumps; only what is inside is new."""
+    seen = js(f"""
+        const keepFocus = (box, render) => render(), t = (key) => key, document = {{ activeElement: null }};
+        const el = (tag, attrs, text) => `${{tag}}.${{attrs.class}} ${{text}}`;
+        const sourceTile = (s) => {{
+          const link = {{ className: s.cls ?? "", dataset: {{ focus: s.id }}, childNodes: [s.free], replaceChildren(...nodes) {{ this.childNodes = nodes; this.changed = (this.changed ?? 0) + 1; }} }};
+          return {{ firstChild: link, isEqualNode: (other) => other.firstChild.className === link.className && other.firstChild.childNodes[0] === link.childNodes[0] }};
+        }};
+        const parent = (extra) => ({{ children: [], moves: 0, replaceChildren(...nodes) {{ this.children = nodes; this.moves++; for (const n of nodes) if (n === tiles) n.parentNode = this; }}, contains: () => false, ...extra }});
+        const tiles = parent(), state = {{ sources: [], sourcesJson: "" }};
+        const shell = {{ sourceTiles: tiles, galleryBody: parent(), meta: {{}}, title: {{}} }};
+        {function(MEDIA_JS, "renderSourceTiles")}
+        const seen = [];
+        const now = (...sources) => {{ state.sources = sources; renderSourceTiles(); seen.push([shell.galleryBody.children[0] === tiles ? tiles.children.map((n) => [n.firstChild.dataset.focus, n.firstChild.childNodes[0], n.firstChild.changed ?? 0]) : shell.galleryBody.children[0], tiles.moves, shell.meta.textContent]); }};
+        now(); state.sourcesJson = "[]"; now();
+        now({{ id: "c", free: 1 }}, {{ id: "e", free: 2 }});
+        const first = [...tiles.children];
+        now({{ id: "c", free: 1 }}, {{ id: "e", free: 3 }});
+        seen.push(first.every((n, i) => n === tiles.children[i]));
+        now({{ id: "c", free: 1 }}, {{ id: "e", free: 3 }}, {{ id: "p", free: 0 }});
+        done([seen, first[1] === tiles.children[1], shell.galleryBody.moves]);""")
+    assert seen == [[
+        ["p.loading loading", 0, ""],
+        ["p.empty mNoSources", 0, ""],
+        [[["c", 1, 0], ["e", 2, 0]], 1, "mPickSource"],
+        [[["c", 1, 0], ["e", 3, 1]], 1, "mPickSource"],
+        True,
+        [[["c", 1, 0], ["e", 3, 1], ["p", 0, 0]], 2, "mPickSource"],
+    ], True, 3]
+
+
+def test_small_windows_do_not_show_the_sources_twice():
+    below = MEDIA_CSS[MEDIA_CSS.index("@media (max-width: 750px)"):]
+    assert ".m-choosing ~ .m-gallery { display: none; }" in below[:below.index("\n}\n")]
+    assert rule(MEDIA_CSS, ".m-choosing ~ .m-gallery")  # nowhere else
+    assert texts("mPickSource")[0] == "Wähle eine Quelle aus."

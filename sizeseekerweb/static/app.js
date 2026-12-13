@@ -908,7 +908,7 @@ function route() {
   syncNav(media);
   showCrumbs(); // pages with a path below the section add it
   if (media) {
-    renderMedia(hash.slice("#/media".length)); // keeps its own layout and focus between media routes
+    renderMedia(hash.slice("#/media".length), { driveCard, driveSpace }); // keeps its own layout and focus between media routes
     return;
   }
   const match = hash.match(/^#\/folder\/(.+)$/);
