@@ -450,8 +450,17 @@ button.m-target-name:hover { background: var(--surface-2); }
 }
 .m-lb-figure { grid-column: 2; height: 100%; margin: 0; display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .m-lb-frame { flex: 1; min-height: 0; width: 100%; display: flex; align-items: center; justify-content: center; container-type: size; }
-/* As large as the frame allows, also for small files; --ratio is set once the picture is loaded. */
-.m-lb-frame img { width: min(100cqw, 100cqh * var(--ratio)); aspect-ratio: var(--ratio); border-radius: 6px; background: rgb(255 255 255 / 6%); cursor: default; }
+/* As large as the frame allows, also for small files; --ratio is set once the picture is loaded. Zoomed and moved by
+   a transform (media.js): what does not fit is cut off, so that the buttons and the text stay free. */
+.m-lb-pic { flex: none; width: min(100cqw, 100cqh * var(--ratio)); aspect-ratio: var(--ratio); cursor: default; user-select: none; }
+.m-lb-pic img { display: block; width: 100%; height: 100%; border-radius: 6px; background: rgb(255 255 255 / 6%); }
+.m-lb-pic .m-lb-original { background: #fff; } /* as behind the preview, if it is transparent */
+.m-lb-frame.zoomed { overflow: clip; border-radius: 6px; }
+.m-lb-frame.zoomed .m-lb-pic { cursor: grab; }
+.m-lb-frame.zoomed .m-lb-pic.dragging { cursor: grabbing; }
+.m-lb-frame.zoomed img { border-radius: 0; }
+.m-lb-text { max-width: 100%; text-align: center; cursor: default; }
+.m-lb-note { margin: 0; min-height: 20px; font-size: 13px; line-height: 20px; color: rgb(255 255 255 / 75%); } /* keeps its line, or the picture would move */
 .m-lb-caption { margin: 0; max-width: 100%; font-size: 14px; overflow-wrap: anywhere; cursor: default; }
 .m-lightbox .btn { flex: none; background: rgb(255 255 255 / 12%); border-color: rgb(255 255 255 / 40%); color: #fff; }
 .m-lightbox .btn:hover { background: rgb(255 255 255 / 24%); }

@@ -8,6 +8,7 @@ import { basket, basketKey, movedPath } from "./basket.js";
 import { closePlayer, videoButtons } from "./player.js";
 import { jobStep } from "./player_rules.js";
 import { buildTransfer, planChanged, showTransfer, sourcesChanged, targetRenamed } from "./transfer.js";
+import { FITTED, NOTCH, clamped, doubleClickZoom, fitted, isDrag, keepsAim, maxZoom, needsOriginal, partAt, refitted, swappedRatio, wheelFactor, zoomed } from "./zoom_rules.js";
 
 const view = document.getElementById("view");
 
@@ -172,7 +173,7 @@ function confirmDialog(text, okLabel) {
     ok.addEventListener("click", () => dialog.close("ok"));
     dialog.addEventListener("close", () => {
       dialog.remove();
-      if (opener?.isConnected) opener.focus();
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
       resolve(dialog.returnValue === "ok");
     });
     document.body.append(dialog);
@@ -1630,7 +1631,8 @@ function syncDateHint() {
 }
 
 function showImage(sel, box) {
-  const url = `/api/media/view?${query({ source: sel.entry.source, path: sel.entry.path })}`;
+  const file = query({ source: sel.entry.source, path: sel.entry.path });
+  const url = `/api/media/view?${file}`;
   const img = el("img", { src: url, alt: "" });
   const button = el("button", { class: "m-zoomable m-image", type: "button", "aria-label": t("mImageZoom") }, icon("image", "icon m-thumb-icon"), img);
   const note = el("p", { class: "m-status-note", hidden: true }, t("mNoImage"));
@@ -1639,7 +1641,7 @@ function showImage(sel, box) {
     button.disabled = true;
     note.hidden = false;
   });
-  button.addEventListener("click", () => openLightbox([{ src: url, label: sel.entry.name }], 0, button));
+  button.addEventListener("click", () => openLightbox([{ src: url, label: sel.entry.name, original: `/api/media/full?${file}` }], 0, button));
   box.replaceChildren(button, note);
 }
 
@@ -1764,19 +1766,197 @@ function showFrames(sel, box, info) {
 }
 
 // ------------------------------------------------------------------ enlarged view
+const ORIGINAL_TEXTS = { loading: "mOriginalLoading", shown: "mOriginalShown", failed: "mOriginalMissing" };
+
+/**
+ * The picture of the enlarged view: zooms, can be moved and gets the original once it is zoomed (rules: zoom_rules.js).
+ * ``note`` tells about the original. Nothing is left of a picture after the next ``show`` or ``clear``.
+ */
+function buildPicture() {
+  const preview = el("img", { alt: "", draggable: "false" });
+  const pic = el("div", { class: "m-lb-pic", hidden: true }, preview);
+  const frame = el("div", { class: "m-lb-frame" }, pic);
+  const note = el("p", { class: "m-lb-note", "aria-live": "polite" });
+  let view = FITTED;
+  let shown = null; // size of the shown file; null until the preview is there
+  let ratio = 1;
+  let base = null; // size of the fitted picture
+  let url = null; // of the original
+  let original = "none"; // see needsOriginal
+  let loading = null; // AbortController of the original
+  let wish = null; // { point, part } a double click wants to zoom to once the original is there
+  let aim = null; // of the mouse wheel, see keepsAim
+
+  const geometry = () => {
+    const box = frame.getBoundingClientRect();
+    const room = { w: box.width, h: box.height };
+    const size = fitted(room, ratio);
+    const dpr = window.devicePixelRatio;
+    return { frame: room, base: size, dpr, picture: shown, max: maxZoom(size, original === "shown" ? shown : null, dpr) };
+  };
+  const pointOf = (event) => {
+    const box = frame.getBoundingClientRect();
+    return { x: event.clientX - box.x - box.width / 2, y: event.clientY - box.y - box.height / 2 };
+  };
+  const apply = (next) => {
+    view = next;
+    pic.style.transform = view.zoom > 1 ? `translate(${view.x}px, ${view.y}px) scale(${view.zoom})` : "";
+    frame.classList.toggle("zoomed", view.zoom > 1);
+  };
+  const refit = () => {
+    const now = geometry();
+    const next = refitted(view, base, now);
+    if (aim?.view === view) aim.view = next;
+    apply(next);
+    base = now.base;
+  };
+  const setRatio = (value) => {
+    ratio = value;
+    pic.style.setProperty("--ratio", value);
+  };
+  const setOriginal = (next) => {
+    original = next;
+    note.hidden = next === "none";
+    note.textContent = ORIGINAL_TEXTS[next] ? t(ORIGINAL_TEXTS[next]) : "";
+  };
+  const stop = () => {
+    loading?.abort();
+    loading = wish = null;
+  };
+
+  function zoomBy(factor, point = { x: 0, y: 0 }) {
+    wish = null;
+    if (!shown) return;
+    const now = geometry();
+    const part = keepsAim(aim, view, point) ? aim.part : partAt(view, point, now.base);
+    apply(zoomed(view, view.zoom * factor, point, now, part));
+    aim = { point, part, view };
+    if (needsOriginal(view, original)) loadOriginal();
+  }
+
+  /** What a double click wanted, now that the original is there or will not come. */
+  function fulfil() {
+    if (!wish) return;
+    const now = geometry();
+    const { point, part } = wish;
+    wish = null;
+    apply(zoomed(view, doubleClickZoom(view, original, now), point, now, part));
+  }
+
+  async function loadOriginal() {
+    const image = el("img", { class: "m-lb-original", alt: "", draggable: "false", decoding: "sync" });
+    loading = new AbortController();
+    const { signal } = loading;
+    signal.addEventListener("abort", () => image.removeAttribute("src"));
+    setOriginal("loading");
+    try {
+      const response = await fetch(url, { signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      await response.blob(); // all of it: the browser then has the picture in its cache (no blob: address, see the CSP)
+      image.src = url;
+      await image.decode();
+    } catch {
+      if (signal.aborted) return;
+      setOriginal("failed");
+      fulfil();
+      return;
+    }
+    if (signal.aborted) return; // another picture by now, or none
+    const size = { w: image.naturalWidth, h: image.naturalHeight };
+    setRatio(swappedRatio(shown, size));
+    shown = size;
+    setOriginal("shown");
+    pic.replaceChildren(image); // decoded, so there is always one of the two
+    refit();
+    fulfil();
+  }
+
+  preview.addEventListener("load", () => {
+    if (!preview.naturalWidth) return; // closed meanwhile
+    shown = { w: preview.naturalWidth, h: preview.naturalHeight };
+    setRatio(shown.w / shown.h);
+    pic.hidden = false;
+    base = geometry().base;
+  });
+  new ResizeObserver(() => {
+    if (!frame.offsetWidth) stop(); // closed, or taken out of the page without being closed
+    else if (shown) refit();
+  }).observe(frame);
+
+  pic.addEventListener("dragstart", (event) => event.preventDefault());
+  pic.addEventListener("dblclick", (event) => {
+    if (!shown) return;
+    const now = geometry();
+    const point = pointOf(event);
+    const zoom = doubleClickZoom(view, original, now);
+    wish = zoom === null ? { point, part: partAt(view, point, now.base) } : null;
+    if (zoom !== null) apply(zoomed(view, zoom, point, now));
+    else if (original === "idle") loadOriginal();
+  });
+  let last = null; // where the mouse was while it moves the picture
+  pic.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    pic.setPointerCapture(event.pointerId); // also outside of the window
+    pic.classList.add("dragging");
+    last = { x: event.clientX, y: event.clientY };
+  });
+  pic.addEventListener("pointermove", (event) => {
+    if (!last || !shown) return;
+    const now = geometry();
+    apply(clamped({ ...view, x: view.x + event.clientX - last.x, y: view.y + event.clientY - last.y }, now.base, now.frame));
+    last = { x: event.clientX, y: event.clientY };
+  });
+  pic.addEventListener("lostpointercapture", () => {
+    last = null;
+    pic.classList.remove("dragging");
+  });
+
+  return {
+    frame, note, zoomBy,
+    wheel(event) {
+      const point = pointOf(event);
+      if (event.deltaY && (pic.contains(event.target) || keepsAim(aim, view, point))) zoomBy(wheelFactor(event), point);
+    },
+    /** The whole picture again. */
+    reset() {
+      wish = null;
+      apply(FITTED);
+    },
+    forget: () => (wish = null),
+    show(item) {
+      stop();
+      shown = null;
+      url = item.original;
+      setOriginal(url ? "idle" : "none");
+      apply(FITTED);
+      pic.replaceChildren(preview);
+      preview.src = item.src;
+    },
+    clear() {
+      stop();
+      shown = null;
+      setOriginal("none");
+      apply(FITTED);
+      preview.removeAttribute("src");
+      pic.replaceChildren(preview);
+      pic.hidden = true;
+    },
+  };
+}
+
 function buildLightbox() {
-  const img = el("img", { alt: "" });
+  const picture = buildPicture();
   const caption = el("p", { class: "m-lb-caption", id: "m-lb-caption" });
   const prev = el("button", { class: "btn icon-btn m-lb-prev", type: "button", "aria-label": t("mPrevFrame"), title: t("mPrevFrame") }, icon("prev"));
   const next = el("button", { class: "btn icon-btn m-lb-next", type: "button", "aria-label": t("mNextFrame"), title: t("mNextFrame") }, icon("next"));
   const close = el("button", { class: "btn icon-btn m-lb-close", type: "button", "aria-label": t("mCloseZoom"), title: t("mCloseZoom") }, icon("close"));
-  const stage = el("div", { class: "m-lb-stage" }, prev, el("figure", { class: "m-lb-figure" }, el("div", { class: "m-lb-frame" }, img), caption), next);
+  const stage = el("div", { class: "m-lb-stage" }, prev, el("figure", { class: "m-lb-figure" }, picture.frame, el("div", { class: "m-lb-text" }, caption, picture.note)), next);
   const dialog = el("dialog", { class: "m-lightbox", "aria-label": t("mLightbox"), "aria-describedby": "m-lb-caption" }, close, stage);
-  const lb = { dialog, img, caption, prev, next, items: [], index: 0, opener: null };
+  const lb = { dialog, prev, next, items: [], index: 0, opener: null };
   const show = (index) => {
-    lb.index = Math.max(0, Math.min(lb.items.length - 1, index));
-    const item = lb.items[lb.index];
-    img.src = item.src;
+    lb.index = index;
+    const item = lb.items[index];
+    picture.show(item);
     caption.textContent = item.label;
     prev.hidden = next.hidden = lb.items.length < 2;
     prev.disabled = lb.index === 0;
@@ -1785,28 +1965,51 @@ function buildLightbox() {
     if (document.activeElement === prev && prev.disabled) next.focus();
     if (document.activeElement === next && next.disabled) prev.focus();
   };
+  const turn = (step) => {
+    const index = Math.max(0, Math.min(lb.items.length - 1, lb.index + step));
+    if (index === lb.index) picture.reset(); // no other picture: keeps the original
+    else show(index);
+  };
   lb.show = show;
-  prev.addEventListener("click", () => show(lb.index - 1));
-  next.addEventListener("click", () => show(lb.index + 1));
+  prev.addEventListener("click", () => turn(-1));
+  next.addEventListener("click", () => turn(1));
   close.addEventListener("click", () => dialog.close());
+
   // the picture fills the frame in its own shape (media.css), so everything beside it is empty space
-  img.addEventListener("load", () => img.style.setProperty("--ratio", img.naturalWidth / img.naturalHeight));
-  dialog.addEventListener("click", (event) => {
-    if (event.target !== img && event.target !== caption && !event.target.closest("button")) dialog.close();
+  let pressed = null; // where the mouse was pressed last
+  let dragged = false; // and whether it was moved since: the click at the end of that does not close
+  dialog.addEventListener("pointerdown", (event) => {
+    pressed = { x: event.clientX, y: event.clientY };
+    dragged = false;
   });
+  dialog.addEventListener("pointermove", (event) => {
+    if (!pressed || dragged || !event.buttons || !isDrag(event.clientX - pressed.x, event.clientY - pressed.y)) return;
+    dragged = true;
+    picture.forget();
+  });
+  dialog.addEventListener("click", (event) => {
+    if (dragged || event.detail > 1) return; // nor does the second click of a double click
+    if (!event.target.closest("button, .m-lb-pic, .m-lb-text")) dialog.close();
+  });
+  dialog.addEventListener("wheel", (event) => {
+    event.preventDefault(); // with Ctrl the browser would zoom the page
+    picture.wheel(event);
+  }, { passive: false });
+  const keys = {
+    ArrowLeft: () => turn(-1),
+    ArrowRight: () => turn(1),
+    "+": () => picture.zoomBy(NOTCH),
+    "-": () => picture.zoomBy(1 / NOTCH),
+    0: () => picture.reset(),
+  };
   dialog.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      show(lb.index - 1);
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      show(lb.index + 1);
-    }
+    if (!Object.hasOwn(keys, event.key) || event.ctrlKey || event.metaKey || event.altKey) return;
+    event.preventDefault();
+    keys[event.key]();
   });
   dialog.addEventListener("close", () => {
-    img.removeAttribute("src");
-    img.style.removeProperty("--ratio");
-    if (lb.opener?.isConnected) lb.opener.focus();
+    picture.clear();
+    if (lb.opener?.isConnected) lb.opener.focus({ preventScroll: true });
   });
   return lb;
 }
