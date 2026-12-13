@@ -7,6 +7,10 @@ export const SOURCES_EVERY = 4; // ... and every so many times for the sources, 
 const crumbs = document.getElementById("crumbs");
 const toast = document.getElementById("toast");
 
+// Does the page have a scrollbar? Its room is kept while a dialog stops the page from scrolling, see style.css.
+const page = document.documentElement;
+new ResizeObserver(() => page.classList.toggle("scrolls", window.innerWidth > page.offsetWidth)).observe(page);
+
 export function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {

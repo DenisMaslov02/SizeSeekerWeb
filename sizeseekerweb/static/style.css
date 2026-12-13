@@ -54,6 +54,11 @@
 
 html, body { margin: 0; }
 
+/* The page stands still behind a modal dialog. It keeps the room of its scrollbar, if it has one (see ui.js). In CSS, as
+   an open dialog that is taken out of the page never says that it was closed. */
+html:has(dialog:modal) { overflow: hidden; }
+html.scrolls:has(dialog:modal) { scrollbar-gutter: stable; }
+
 body {
   background: var(--bg);
   color: var(--text);

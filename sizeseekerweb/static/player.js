@@ -211,7 +211,8 @@ function openPlayer(entry, { explain, opener }) {
     player = null;
     stop();
     dialog.remove();
-    if (opener.isConnected) opener.focus();
+    // the browser gave the focus back already, without scrolling the page as focus() may do
+    if (opener.isConnected && document.activeElement !== opener) opener.focus();
   };
   dialog.addEventListener("close", end);
   player = {
