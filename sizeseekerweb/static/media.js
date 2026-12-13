@@ -258,11 +258,13 @@ function buildShell() {
   const upBox = el("div", { class: "actions" });
   const meta = el("p", { class: "meta" });
   const offline = el("p", { class: "warning m-note", role: "note", hidden: true });
-  const gridButton = el("button", { type: "button", "aria-pressed": "true", onclick: () => setMode("grid") }, icon("grid"), t("mViewGrid"));
-  const listButton = el("button", { type: "button", "aria-pressed": "false", onclick: () => setMode("list") }, icon("list"), t("mViewList"));
+  // one line also in a narrow gallery: there some words are only in the tooltips and for screen readers (see media.css)
+  const word = (text) => el("span", { class: "m-tool-word" }, text);
+  const gridButton = el("button", { type: "button", "aria-pressed": "true", title: t("mViewGrid"), onclick: () => setMode("grid") }, icon("grid"), word(t("mViewGrid")));
+  const listButton = el("button", { type: "button", "aria-pressed": "false", title: t("mViewList"), onclick: () => setMode("list") }, icon("list"), word(t("mViewList")));
   const sortSelect = el(
     "select",
-    { class: "input", id: "m-sort" },
+    { class: "input", id: "m-sort", title: t("sort") },
     [["auto", "mSortAuto"], ["name", "mSortName"], ["oldest", "mSortOldest"], ["newest", "mSortNewest"], ["size", "mSortSize"]]
       .map(([value, key]) => el("option", { value }, t(key))),
   );
@@ -270,12 +272,13 @@ function buildShell() {
     state.sort = sortSelect.value;
     loadFolder({ keep: true });
   });
-  const addAll = el("button", { class: "btn", type: "button", onclick: addAllVideos }, icon("plus"), t("mAddAllVideos"));
+  const addAll = el("button", { class: "btn m-add-all", type: "button", title: t("mAddAllVideos"), "aria-label": t("mAddAllVideos"), onclick: addAllVideos },
+    icon("plus"), el("span", {}, t("mAddAllVideosShort")), el("span", {}, t("mAddAllVideosTiny")));
   const toolbar = el(
     "div",
     { class: "toolbar m-toolbar" },
     el("div", { class: "m-seg", role: "group", "aria-label": t("mViewLabel") }, gridButton, listButton),
-    el("label", { class: "m-sort", for: "m-sort" }, t("sort")),
+    el("label", { class: "m-sort", for: "m-sort" }, word(t("sort"))),
     sortSelect,
     addAll,
   );

@@ -138,11 +138,21 @@ html:has(.m-steps) { scroll-padding-top: calc(var(--stuck) + 8px); } /* nothing 
 .m-gallery-head h1 { font-size: 20px; overflow-wrap: anywhere; }
 .m-gallery-head h1:focus { outline: none; }
 .m-gallery .m-note { margin: 0 0 10px; }
-.m-toolbar { margin-bottom: 10px; }
-.m-toolbar .btn { margin-left: auto; }
+.m-toolbar { margin-bottom: 10px; container: m-toolbar / inline-size; }
+.m-toolbar .btn { margin-left: auto; white-space: nowrap; }
+.m-toolbar select { flex: 1 1 110px; min-width: 0; max-width: max-content; } /* gives way before the button needs a line of its own */
+.m-add-all span:last-child { display: none; }
+@container m-toolbar (max-width: 670px) { /* everything in words needs more */
+  .m-tool-word { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .m-sort:has(.m-tool-word) { display: contents; }
+}
+@container m-toolbar (max-width: 440px) {
+  .m-add-all span:nth-last-child(2) { display: none; }
+  .m-add-all span:last-child { display: inline; }
+}
 .m-seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }
 .m-seg button {
-  display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 6px 12px;
+  position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 6px 12px;
   border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 14px; cursor: pointer;
 }
 .m-seg button:focus-visible { outline-offset: -3px; }

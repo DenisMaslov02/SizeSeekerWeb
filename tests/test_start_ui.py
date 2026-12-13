@@ -112,3 +112,27 @@ def test_small_windows_do_not_show_the_sources_twice():
     assert ".m-choosing ~ .m-gallery { display: none; }" in below[:below.index("\n}\n")]
     assert rule(MEDIA_CSS, ".m-choosing ~ .m-gallery")  # nowhere else
     assert texts("mPickSource")[0] == "Wähle eine Quelle aus."
+
+
+# ---------------------------------------------------------------- the tools above the gallery
+def test_the_button_for_all_videos_is_short_and_says_the_whole_sentence_elsewhere():
+    full, short, tiny = texts("mAddAllVideos"), texts("mAddAllVideosShort"), texts("mAddAllVideosTiny")
+    assert full == ["Alle Videos dieses Ordners in den Korb", "Add all videos of this folder to the basket"]
+    for whole, *parts in zip(full, short, tiny):
+        assert len(parts[1]) < len(parts[0]) <= len(whole) - 14
+        assert set(parts[0].lower().split()) <= set(whole.lower().split())
+    assert short[0] == "Alle Videos in den Korb"
+    button = re.search(r"const addAll = el\((.*?)\);\n", MEDIA_JS, re.DOTALL).group(1)
+    assert 'title: t("mAddAllVideos"), "aria-label": t("mAddAllVideos")' in button
+    assert 'el("span", {}, t("mAddAllVideosShort")), el("span", {}, t("mAddAllVideosTiny"))' in button
+    # one of both at a time
+    assert rule(MEDIA_CSS, ".m-add-all span:nth-last-child(2)").strip() == "display: none;"
+    assert re.findall(r"\.m-add-all span:last-child \{ display: (\w+); \}", MEDIA_CSS) == ["none", "inline"]
+
+
+def test_tools_without_words_still_have_a_name():
+    assert MEDIA_CSS.count("@container m-toolbar (max-width:") == 2 and "container: m-toolbar / inline-size" in rule(MEDIA_CSS, ".m-toolbar")
+    assert "display" not in rule(MEDIA_CSS, ".m-tool-word")  # out of sight, not gone: screen readers
+    for key in ("mViewGrid", "mViewList"):
+        assert re.search(rf'title: t\("{key}"\), onclick: .*word\(t\("{key}"\)\)\);', MEDIA_JS)
+    assert 'id: "m-sort", title: t("sort")' in MEDIA_JS and 'for: "m-sort" }, word(t("sort")))' in MEDIA_JS
