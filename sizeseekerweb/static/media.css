@@ -506,6 +506,10 @@ button.m-target-name:hover { background: var(--surface-2); }
 .m-negative { color: var(--high); font-weight: 700; }
 
 /* ---------------------------------------------------------------- dialogs */
+/* No dialog reaches over the room kept for the scrollbar (see style.css). It shows the background of the page: made as
+   dark as the dialog makes the rest. The body is at least as high as the window then and keeps its own background. */
+html.scrolls:has(.m-confirm:modal) { background: color-mix(in srgb, rgb(10 14 20) 45%, var(--bg)); }
+html.scrolls:has(.m-lightbox:modal) { background: color-mix(in srgb, rgb(10 14 20) 86%, var(--bg)); }
 .m-confirm {
   max-width: 460px; padding: 20px 24px; border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--surface); color: var(--text); box-shadow: 0 10px 40px rgb(0 0 0 / 25%);

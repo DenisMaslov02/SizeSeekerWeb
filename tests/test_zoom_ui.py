@@ -195,6 +195,17 @@ def test_the_browser_does_not_zoom_the_page():
     assert wheel.group(1).lstrip().startswith("event.preventDefault();") and wheel.group(2) == "{ passive: false }"
 
 
+def test_the_room_of_the_scrollbar_is_as_dark_as_the_page_behind_a_dialog():
+    css = (STATIC_DIR / "media.css").read_text(encoding="utf-8")
+    dims = {
+        ".m-confirm": re.search(r"^\.m-confirm::backdrop \{ background: rgb\((.+?) / (\d+)%\); \}$", css, re.MULTILINE),
+        ".m-lightbox": re.search(r"^\.m-lightbox \{[^}]*?\n  background: rgb\((.+?) / (\d+)%\);", css, re.MULTILINE),  # the player, too
+    }
+    for dialog, dim in dims.items():
+        colour, share = dim.groups()
+        assert f"html.scrolls:has({dialog}:modal) {{ background: color-mix(in srgb, rgb({colour}) {share}%, var(--bg)); }}" in css
+
+
 def test_the_page_stands_still_behind_every_modal_dialog():
     assert re.search(r"^html:has\(dialog:modal\) \{ overflow: hidden; \}$", STYLE_CSS, re.MULTILINE)
     assert re.search(r"^html\.scrolls:has\(dialog:modal\) \{ scrollbar-gutter: stable; \}$", STYLE_CSS, re.MULTILINE)
