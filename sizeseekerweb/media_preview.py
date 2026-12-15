@@ -368,9 +368,18 @@ def _rgb_profile(img: Image.Image) -> bytes | None:
     return profile if fits else None
 
 
+# Kinds whose pictures are made differently than they once were: a new version is a new key, so the
+# pictures made before are not sent any more (they go with the next clearing of the cache).
+# "view" 2: with the colour profile, like the picture for zooming in that takes its place.
+KIND_VERSIONS = {"view": 2}
+
+
 def cache_key(source_id: str, path: str, size: int, mtime: float | None, kind: str) -> str:
     """Content-dependent file name: a changed file (size or date) gets a new key."""
-    raw = json.dumps([source_id, path, size, mtime, kind])
+    fields = [source_id, path, size, mtime, kind]
+    if kind in KIND_VERSIONS:
+        fields.append(KIND_VERSIONS[kind])
+    raw = json.dumps(fields)
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:40]
 
 
@@ -1584,7 +1593,7 @@ class PreviewManager:
 
     @_on_request
     def view(self, source_id: str, path: str) -> tuple[str, bytes]:
-        """(cache key, JPEG) of an image scaled to at most VIEW_SIZE pixels."""
+        """(cache key, JPEG) of an image scaled to at most VIEW_SIZE pixels, with its colour profile."""
         item = self._item(source_id, path)
         if item.entry["kind"] != "image":
             raise WrongKindError("not_an_image")
@@ -1604,7 +1613,7 @@ class PreviewManager:
             else:
                 path_ = self._local_path(source, item)
                 self._check_unchanged(path_, item.entry)
-                self.cache.store(key, lambda out: render_image(path_, VIEW_SIZE, out), item.path)
+                self.cache.store(key, lambda out: render_image(path_, VIEW_SIZE, out, keep_profile=True), item.path)
         except _Failed as exc:
             self.cache.set_failure(key, str(exc))
             raise NoPreviewError(str(exc)) from None
@@ -1615,7 +1624,7 @@ class PreviewManager:
 
     def _mtp_view(self, source, item: Item, key: str) -> None:
         self._mtp_picture(source, item, DEVICE_WAIT, lambda picture: self.cache.store(
-            key, lambda out: render_image(picture, VIEW_SIZE, out), item.path))
+            key, lambda out: render_image(picture, VIEW_SIZE, out, keep_profile=True), item.path))
 
     def _mtp_picture(self, source, item: Item, wait: float, render) -> None:
         """``render(picture)`` with an image as it was transferred from a phone, a file object or a path.

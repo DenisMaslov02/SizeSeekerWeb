@@ -297,10 +297,15 @@ def test_a_changed_phone_picture_is_not_transferred(s):
     assert code(s.full(VIDEOS[0])) == (400, "wrong_kind")
 
 
-def test_the_large_view_stays_as_it_is(s):
+@pytest.mark.parametrize("in_memory", [True, False])
+def test_the_large_view_keeps_the_colour_profile(s, monkeypatch, in_memory):
+    """Like the picture for zooming in, so the colours do not change when that takes its place."""
+    if not in_memory:  # through a file
+        monkeypatch.setattr(media_preview, "MTP_IN_MEMORY", 10)
     _key, data = s.view(LARGE)
     img = image_of(data)
-    assert max(img.size) == VIEW_SIZE and "icc_profile" not in img.info and s.files() == []
+    assert max(img.size) == VIEW_SIZE and img.info["icc_profile"] == profile() and s.files() == []
+    assert img.info["icc_profile"] == image_of(s.full(LARGE).content).info["icc_profile"]
 
 
 # -- how many stay
