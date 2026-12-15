@@ -16,14 +16,19 @@ def function(script: str, name: str) -> str:
 
 
 # ---------------------------------------------------------------- drives
-def test_the_reserved_partition_comes_last():
-    order = js(f"""
-        {function(APP_JS, "reservedLast")}
-        const order = (...labels) => reservedLast(labels.map((label, i) => ({{ label, i }}))).map((d) => d.i);
-        done([order("", "System-reserviert", "Daten", ""), order("System Reserved", "B", "A"), order("SYSTEM-RESERVIERT ", "x"),
-          order("Z", "A", null), order("Meine System-reserviert Kopie", "System", "A")]);""")
-    assert order == [[0, 2, 3, 1], [1, 2, 0], [1, 0], [0, 1, 2], [0, 1, 2]]
-    assert "reservedLast(drives).map((d) => {" in APP_JS  # only where the drives are shown
+def test_the_drives_come_in_the_order_windows_gives():
+    """No sorting and nothing known by its name: the page shows /api/drives as it is."""
+    shown = js(f"""
+        const document = {{}}, t = (key) => key, el = () => ({{}}), message = () => null, setView = () => {{}};
+        const searchPanel = () => null, drivesHeader = () => null, watchPhones = () => {{}};
+        const folderHref = (path) => path, driveSpace = () => null, renderToken = 1, shown = [];
+        const driveCard = (href, kind, title, label) => (shown.push([href, title, label]), {{}});
+        const drives = [["J:\\\\", "Daten"], ["C:\\\\", "Windows"], ["D:\\\\", "System-reserviert"], ["E:\\\\", "System Reserved"], ["B:\\\\", ""]];
+        const api = async (method, url) => (method === "GET" && url === "/api/drives" ? drives.map(([path, label]) => ({{ path, label, used: 1, free: 1, total: 2 }})) : null);
+        {function(APP_JS, "renderDrives")}
+        await renderDrives(1);
+        done(shown);""")
+    assert shown == [["J:\\", "J:", "Daten"], ["C:\\", "C:", "Windows"], ["D:\\", "D:", "System-reserviert"], ["E:\\", "E:", "System Reserved"], ["B:\\", "B:", ""]]
 
 
 def test_the_title_of_a_phone_is_built_like_that_of_a_drive():
