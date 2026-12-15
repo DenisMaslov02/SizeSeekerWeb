@@ -9,7 +9,7 @@ from sizeseekerweb.media_index import MediaIndexManager
 from sizeseekerweb.media_preview import PreviewManager, Tools
 
 from .conftest import BASE_URL, PORT, WRITE_HEADERS, stop_previews
-from .test_media_index import PHONE_LISTINGS, FakeMtpSource, media_tree, phone_registry  # noqa: F401
+from .test_media_index import PHONE_LISTINGS, FakeMtpSource, media_tree, phone_registry, sized_folders  # noqa: F401
 from .test_media_preview import (  # noqa: F401
     FAKE_TOOLS,
     LRV,
@@ -193,6 +193,16 @@ def test_folder_api_sorts_by_date_both_ways(client, media_tree):
     assert listed("oldest") == ["GX010142.MP4", "GX010141.MP4", "GX020141.MP4"]
     assert listed("newest") == ["GX010141.MP4", "GX020141.MP4", "GX010142.MP4"]  # chapters stay in order
     assert client.get("/api/media/folder", params={"source": source_id, "sort": "date"}).status_code == 422
+
+
+def test_folder_api_lists_folders_by_size_when_sorted_by_size(client, tmp_path):
+    source_id = add_and_index(client, sized_folders(tmp_path / "sized"))
+
+    def folders(sort):
+        return [f["name"] for f in client.get("/api/media/folder", params={"source": source_id, "sort": sort}).json()["folders"]]
+
+    assert folders("size") == ["a", "D", "b", "C"]
+    assert folders("auto") == ["a", "b", "C", "D"]
 
 
 def test_folder_api_errors(client, media_tree):

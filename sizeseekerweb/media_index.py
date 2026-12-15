@@ -446,6 +446,8 @@ class MediaIndexManager:
         for entry, unreliable in zip(sorted_["entries"], flags):
             entry["date_unreliable"] = unreliable
         subfolders.sort(key=lambda f: f["name"].casefold())
+        if sort == "size":  # largest first by the photos and videos in them; ties stay by name
+            subfolders.sort(key=lambda f: f["total_bytes"], reverse=True)
         parent = path.rpartition("/")[0] if path else None
         return {
             "source": source_id,

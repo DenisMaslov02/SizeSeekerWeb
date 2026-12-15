@@ -131,6 +131,26 @@ def test_local_index(media, media_tree):
     assert not (media.base / source_id / "index.sqlite.new").exists()
 
 
+def sized_folders(root):
+    """a: 100 + 1000 in a/deep, D: 500, b and C: 300 each. By name: a b C D; by size: a D b C."""
+    write(root / "D" / "x.jpg", 500)
+    write(root / "b" / "x.jpg", 300)
+    write(root / "C" / "x.jpg", 300)
+    write(root / "a" / "x.jpg", 100)
+    write(root / "a" / "deep" / "y.jpg", 1000)
+    return root
+
+
+def test_folders_by_size_only_when_sorted_by_size(media, tmp_path):
+    """Largest first by total_bytes (subfolders included), ties by name; every other order keeps names."""
+    source_id = index_folder(media, sized_folders(tmp_path / "sized"))
+    listed = {sort: [(f["name"], f["total_bytes"]) for f in media.folder(source_id, "", sort)["folders"]]
+              for sort in ("auto", "name", "oldest", "newest", "size")}
+    by_name = [("a", 1100), ("b", 300), ("C", 300), ("D", 500)]
+    assert listed == {"auto": by_name, "name": by_name, "oldest": by_name, "newest": by_name,
+                      "size": [("a", 1100), ("D", 500), ("b", 300), ("C", 300)]}
+
+
 def test_gopro_folder_with_side_files(media, media_tree):
     source_id = index_folder(media, media_tree)
     gopro = media.folder(source_id, "DCIM/100GOPRO")

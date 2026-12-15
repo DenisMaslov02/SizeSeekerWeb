@@ -1,4 +1,4 @@
-"""The drives page, the sources to choose from, the tools above the gallery and step 2 without files."""
+"""The drives page, the sources to choose from, the folder tree, the tools above the gallery and step 2 without files."""
 
 import re
 
@@ -117,6 +117,28 @@ def test_small_windows_do_not_show_the_sources_twice():
     assert ".m-choosing ~ .m-gallery { display: none; }" in below[:below.index("\n}\n")]
     assert rule(MEDIA_CSS, ".m-choosing ~ .m-gallery")  # nowhere else
     assert texts("mPickSource")[0] == "Wähle eine Quelle aus."
+
+
+# ---------------------------------------------------------------- the folder tree
+NAMES = ["Urlaub", "fuß", "Äpfel", "apfel", "Zebra", "Fuss", "10", "2", "b", "C", "straße", "STRASSE"]
+
+
+def test_the_tree_keeps_the_folders_by_name_when_the_gallery_shows_them_by_size():
+    seen = js(f"""
+        let folderSeq = 0;
+        const state = {{ sourceId: "s", path: "DCIM", sort: "size", children: new Map() }}, shell = {{ sourcesReady: null }}, shown = [];
+        const folders = {NAMES}.map((name, i) => ({{ name, path: `DCIM/${{name}}`, total_bytes: 100 - i }}));
+        const api = async (method, url) => ({{ folders, url }}), query = (q) => new URLSearchParams(q);
+        const expandedSet = () => new Set(), ensureChildren = async () => {{}}, renderTree = () => {{}};
+        const renderGallery = (data) => shown.push(data.folders.map((f) => f.name), data.url);
+        {function(MEDIA_JS, "childKey")}
+        {function(MEDIA_JS, "foldersByName")}
+        {function(MEDIA_JS, "loadFolder")}
+        await loadFolder({{ keep: true }});
+        done([...shown, state.children.get(childKey("s", "DCIM")).map((f) => f.name)]);""")
+    assert seen == [NAMES, "/api/media/folder?source=s&path=DCIM&sort=size", sorted(NAMES, key=str.casefold)]  # gallery as sent, tree as the server sorts names
+    assert MEDIA_JS.count("state.children.set(") == 2  # the other one asks for names: sort "auto"
+    assert re.search(r'sort: "auto" \}\)}`\);\n\s+state\.children\.set\(childKey\(source, p\), data\.folders\);', MEDIA_JS)
 
 
 # ---------------------------------------------------------------- the tools above the gallery

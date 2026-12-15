@@ -948,6 +948,12 @@ function childKey(source, path) {
   return `${source}\u0000${path}`;
 }
 
+/** The tree keeps folders by name, as the server sorts them (casefold; upper, then lower case comes closest), also when the gallery shows them by size. A copy: the gallery keeps its order. */
+function foldersByName(folders) {
+  const key = (f) => f.name.toUpperCase().toLowerCase();
+  return [...folders].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+}
+
 function expandedSet(source) {
   if (!state.expanded.has(source)) state.expanded.set(source, new Set([""]));
   return state.expanded.get(source);
@@ -1103,7 +1109,7 @@ async function loadFolder({ keep = false } = {}) {
   }
   if (seq !== folderSeq) return;
   state.folder = data;
-  state.children.set(childKey(sourceId, path), data.folders);
+  state.children.set(childKey(sourceId, path), foldersByName(data.folders));
   // open the way to this folder in the tree
   const open = expandedSet(sourceId);
   const parts = path ? path.split("/") : [];
