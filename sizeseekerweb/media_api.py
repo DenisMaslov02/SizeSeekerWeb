@@ -13,6 +13,9 @@ as a JPEG made from it. The same goes for playing videos:
 the copy that ``POST /api/media/play`` transferred into the data folder.
 ``POST /api/media/open`` starts the user's default program with that file, see
 :func:`system.open_video`. Both only for the extensions of videos.
+``POST /api/media/reveal`` shows an indexed file of a connected phone in Explorer, its
+folder opened and the file selected, see :mod:`shell_reveal`; whether that is possible
+here, says ``reveal`` of each source in ``GET /api/media/sources``.
 Files in target folders are not indexed;
 their tiles are served for tokens issued by ``browse``, never for a path.
 ``POST /api/media/runs`` copies what the stored plan says, and ``POST /api/media/runs/{id}/delete``
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from typing import Literal
 from urllib.parse import urlencode
 
@@ -32,6 +36,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from . import shell_reveal
 from .media_index import (
     FolderNotFoundError,
     InvalidPathError,
@@ -184,15 +189,22 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
             return FileResponse(content, media_type=media_type, headers=headers)
         return Response(content=content, media_type=media_type, headers=headers)
 
+    def can_reveal(items: list[dict]) -> list[dict]:
+        """``reveal``: can "Open folder in Explorer" show the files of the source?"""
+        phones = shell_reveal.available()
+        for item in items:
+            item["reveal"] = phones if item.get("type") == "mtp" else sys.platform == "win32"
+        return items
+
     @router.get("/sources")
     def sources():
-        return media.sources()
+        return can_reveal(media.sources())
 
     @router.post("/sources", status_code=201)
     def add_source(body: FolderBody):
         path = checked_dir(body.path)
         try:
-            return media.add_folder(path)
+            return can_reveal([media.add_folder(path)])[0]
         except OSError:
             raise error(400, "unsupported_folder", "The drive of this folder cannot be identified") from None
 
@@ -316,6 +328,25 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
     def open_video(body: FileBody):
         call(lambda: previews.open_video(body.source, body.path))
         return {"ok": True}
+
+    # ------------------------------------------------------------ Explorer
+    @router.post("/reveal")
+    def reveal(body: FileBody):
+        """A file of a phone in Explorer: its folder opened, the file selected. Opens nothing else.
+
+        Only for files in the index; the device comes from the connected source, the path from
+        the index. Local files go through ``POST /api/reveal``.
+        """
+        entry = call(lambda: media.file_entry(body.source, body.path))
+        source = next((s for s in media.provider.sources() if s.id == body.source), None)
+        if source is None or not source.connected:
+            raise error(409, "source_disconnected", "The source is not connected")
+        try:
+            result = shell_reveal.reveal_phone_file(source, entry["path"])
+        except shell_reveal.RevealError as exc:
+            status, message = shell_reveal.REASONS[exc.reason]
+            raise error(status, exc.reason, message) from None
+        return {"ok": True, "selected": result["selected"]}
 
     @router.get("/previews")
     def previews_status(source: str | None = Query(None, max_length=64)):

@@ -1713,6 +1713,8 @@ function renderDetails() {
   if (source?.type === "local" && source.connected && source.path) {
     const absolute = `${source.path.replace(/[\\/]+$/, "")}\\${entry.path.replaceAll("/", "\\")}`;
     actions.push(el("button", { class: "btn", type: "button", onclick: () => reveal(absolute) }, icon("reveal"), t("mRevealFolder")));
+  } else if (source?.type === "mtp" && source.connected && source.reveal) {
+    actions.push(el("button", { class: "btn", type: "button", onclick: () => revealOnPhone(entry) }, icon("reveal"), t("mRevealFolder")));
   }
   fill(
     shell.details,
@@ -1726,6 +1728,27 @@ function renderDetails() {
   shell.details.hidden = false;
   if (file.kind === "video") loadFrames(sel, media, seq);
   else showImage(sel, media);
+}
+
+const REVEAL_ERRORS = {
+  phone_not_found: "mRevealNoPhone",
+  phone_ambiguous: "mRevealAmbiguous",
+  folder_not_found: "mRevealNoFolder",
+  folder_ambiguous: "mRevealAmbiguous",
+  busy: "mRevealBusy",
+  timeout: "mRevealTimeout",
+  unsupported: "mRevealUnsupported",
+  failed: "mRevealFailed",
+};
+
+/** A file of a phone in Explorer: the server finds its folder by the index, the browser names only the file. */
+async function revealOnPhone(entry) {
+  try {
+    const result = await api("POST", "/api/media/reveal", { source: entry.source, path: entry.path });
+    showToast(t(result.selected ? "revealed" : "mRevealFolderOnly"));
+  } catch (err) {
+    showToast(REVEAL_ERRORS[err.code] ? t(REVEAL_ERRORS[err.code]) : errorText(err), true);
+  }
 }
 
 /** The open details after the files were sorted in another way. */
