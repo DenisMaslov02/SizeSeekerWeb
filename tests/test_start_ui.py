@@ -32,12 +32,13 @@ def test_the_drives_come_in_the_order_windows_gives():
 
 
 def test_the_title_of_a_phone_is_built_like_that_of_a_drive():
-    """Large letters for what it is, small ones for its name."""
+    """Large letters for what it is, small ones for its name. It opens the analysis of the phone, like a drive."""
     cards = js(f"""
         const t = (key) => key, driveCard = (...args) => args, driveSpace = (...args) => args;
+        {function(APP_JS, "phoneHref")}
         {function(APP_JS, "phoneCard")}
         done([phoneCard({{ id: "mtp-1", name: "Pixel", free: 1, total: 4 }}), phoneCard({{ id: "a b", name: "Pixel", free: null, total: 4 }})]);""")
-    assert cards == [["#/media/mtp-1", "phone", "mTypePhone", "Pixel", [3, 1, 4]], ["#/media/a%20b", "phone", "mTypePhone", "Pixel", None]]
+    assert cards == [["#/phone/mtp-1/", "phone", "mTypePhone", "Pixel", [3, 1, 4]], ["#/phone/a%20b/", "phone", "mTypePhone", "Pixel", None]]
 
 
 # ---------------------------------------------------------------- sources to choose from

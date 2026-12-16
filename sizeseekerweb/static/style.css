@@ -229,6 +229,11 @@ h1 { font-size: 24px; margin: 0 0 4px; overflow-wrap: anywhere; }
 .tile.kind-file, .tile.kind-other, .tile.kind-link { background: hsl(215 12% calc(48% - var(--l))); }
 .tile.kind-image { background: hsl(270 48% calc(54% - var(--l))); }
 .tile.kind-rest { background: hsl(var(--rest)); color: var(--text); }
+/* what a phone uses but does not show over USB: grey and hatched, no folder to open */
+.tile.kind-hidden {
+  background: repeating-linear-gradient(135deg, hsl(var(--rest)) 0 8px, hsl(var(--rest) / 70%) 8px 16px);
+  color: var(--text);
+}
 a.tile:hover { filter: brightness(1.12); }
 .tile-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile-size { opacity: 0.9; }
