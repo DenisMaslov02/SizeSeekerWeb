@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -112,7 +113,10 @@ def hold(s, at=2, source="a"):
     """The run of ``source`` is in the middle of its still number ``at``."""
     s.runner.hold_at = at
     run = s.previews.start(s.ids[source])
-    assert s.runner.held.wait(5)
+    if not s.runner.held.wait(5):  # where it stands, to find out why (seen on CI only)
+        stacks = "\n".join(f"--- {t.name}\n" + "".join(traceback.format_stack(sys._current_frames()[t.ident]))
+                           for t in threading.enumerate() if t.ident in sys._current_frames())
+        pytest.fail(f"still {at} not reached in 5 s: {run.status()}, tools called: {s.runner.calls}\n{stacks}")
     return run
 
 
