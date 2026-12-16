@@ -15,6 +15,7 @@ from .duplicates import VerifyBusyError
 from .indexer import IndexBusyError, IndexManager, NotIndexedError, local_drive_roots
 from .media_api import media_router
 from .media_index import MediaIndexManager
+from .phone_scan import PhoneScanManager, phone_scan_router
 from .settings import Settings
 from .scanner import ScanBusyError, ScanManager, normalize_path, norm_key
 
@@ -262,6 +263,9 @@ def create_app(port: int, manager: ScanManager | None = None, index: IndexManage
         return {"ok": True}
 
     app.include_router(media_router(media, _error, _checked_dir))
+    # Phones analysed like a drive: by phone id and paths of their own scan result, never a path of Windows
+    app.state.phones = PhoneScanManager(media)
+    app.include_router(phone_scan_router(app.state.phones, _error))
 
     # ------------------------------------------------------------------ UI
     @app.get("/", include_in_schema=False)
