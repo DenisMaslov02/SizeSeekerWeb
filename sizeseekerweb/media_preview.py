@@ -63,6 +63,9 @@ log = logging.getLogger(__name__)
 THUMB_SIZE = 320       # tiles: longest side in pixels
 VIEW_SIZE = 1600       # large view of an image
 FULL_SIZE = 8192       # an image for zooming in, unless the original itself is sent
+NEAR_HALF = 0.94       # see zoom_box
+LARGEST_PICTURE = 205_000_000  # pixels of a JPEG that is still read, see open_picture
+SCALED_FORMATS = ("JPEG", "MPO")  # read at a smaller scale (draft); others are always read whole
 FRAME_SIZE = 1280      # video stills
 FRAME_COUNT = 6
 JPEG_QUALITY = 85
@@ -335,16 +338,17 @@ def tile_time(duration: float | None) -> float:
 
 
 # ---------------------------------------------------------------- images
-def render_image(source, size: int, output, keep_profile: bool = False) -> None:
+def render_image(source, size: int, output, keep_profile: bool = False, zoom: bool = False) -> None:
     """``source`` (path or file object) fitted into ``size`` x ``size``, upright, as JPEG.
 
     ``keep_profile``: with the colour profile of ``source``, if that still fits. Without it
     pictures in a larger colour space (Display P3) look paler.
+    ``zoom``: the picture for zooming in, a JPEG is read at the scale of zoom_box.
     """
     try:
-        with Image.open(source) as img:
+        with open_picture(source) as img:
             profile = _rgb_profile(img) if keep_profile else None
-            img.draft("RGB", (size, size))  # JPEG: decode at a smaller scale
+            img.draft("RGB", zoom_box(*img.size, size) if zoom else (size, size))  # JPEG: decode at a smaller scale
             img = ImageOps.exif_transpose(img)
             img.thumbnail((size, size))
             if img.mode in ("RGBA", "LA", "P", "PA"):
@@ -359,6 +363,47 @@ def render_image(source, size: int, output, keep_profile: bool = False) -> None:
         raise _Failed("unsupported_format") from None
     except (OSError, ValueError, Image.DecompressionBombError, SyntaxError) as exc:
         raise _Failed(f"unreadable: {type(exc).__name__}") from None
+
+
+_PIXELS_LOCK = threading.Lock()
+
+
+def open_picture(source) -> Image.Image:
+    """``Image.open``, for a JPEG with Pillow's limit against decompression bombs raised to LARGEST_PICTURE
+    (200-MP photos), never switched off. Above it, as for other formats above Pillow's own limit (they are
+    read whole, not at a smaller scale), it stays an ``Image.DecompressionBombError``.
+
+    The limit is global for all threads: it is raised under a lock and only while the header is read
+    (``Image.open``, the only check for a JPEG). Images opened elsewhere at that moment meet the raised limit.
+    """
+    with _PIXELS_LOCK:
+        before = Image.MAX_IMAGE_PIXELS
+        if before is not None:
+            Image.MAX_IMAGE_PIXELS = max(before, LARGEST_PICTURE // 2)  # Pillow fails above twice the value
+        try:
+            img = Image.open(source)
+        finally:
+            Image.MAX_IMAGE_PIXELS = before
+    if before is not None and img.format not in SCALED_FORMATS and img.width * img.height > 2 * before:
+        img.close()
+        raise Image.DecompressionBombError(f"{img.format} of {img.width} x {img.height} pixels")
+    return img
+
+
+def zoom_box(width: int, height: int, size: int) -> tuple[int, int]:
+    """What ``draft`` of a JPEG of ``width`` x ``height`` is given for the picture for zooming in.
+
+    Pillow takes the scale (1/2, 1/4, 1/8) by the side that fits worst into the box: with a box of the
+    shape of the picture, it is read at the smallest scale that still fills ``size``. If half the longer
+    side is just short of ``size`` (at least NEAR_HALF of it), it is read at half scale and stays that
+    small: 16320 x 12240 (200 MP) becomes 8160 x 6120, read whole it took over 2 GB. NEAR_HALF covers
+    every 4:3 picture above Pillow's own limit (179 MP, longer side 15447 and more) and loses at most
+    6 % of the longer side.
+    """
+    longest = max(width, height)
+    if NEAR_HALF * size <= longest // 2 < size:
+        return max(1, width // 2), max(1, height // 2)
+    return max(1, width * size // longest), max(1, height * size // longest)
 
 
 def _rgb_profile(img: Image.Image) -> bytes | None:
@@ -1707,7 +1752,7 @@ class PreviewManager:
         out = io.BytesIO()
 
         def render(picture) -> None:
-            render_image(picture, FULL_SIZE, out, keep_profile=True)
+            render_image(picture, FULL_SIZE, out, keep_profile=True, zoom=True)
 
         try:
             if original is None:
