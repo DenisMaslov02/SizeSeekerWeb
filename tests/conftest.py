@@ -3,8 +3,12 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
+from sizeseekerweb import media_plan
 from sizeseekerweb.app import create_app
 from sizeseekerweb.indexer import IndexManager
+from sizeseekerweb.media_index import MediaIndexManager
+from sizeseekerweb.media_preview import PreviewManager, Tools
+from sizeseekerweb.media_sources import SourceRegistry
 from sizeseekerweb.scanner import BIG_FILE_THRESHOLD, ScanManager
 from sizeseekerweb.settings import Settings
 
@@ -67,9 +71,46 @@ def scan_roots(tmp_path):
     return lambda: [str(tmp_path / "root")]
 
 
+@pytest.fixture(autouse=True)
+def isolated_data_dir(tmp_path, monkeypatch):
+    # create_app() without an explicit media manager uses system.data_dir():
+    # point it at tmp_path so no test ever touches the real %LOCALAPPDATA%.
+    monkeypatch.setenv("SIZESEEKERWEB_DATA", str(tmp_path / "appdata"))
+
+
+@pytest.fixture(autouse=True)
+def isolated_user_folder(tmp_path, monkeypatch):
+    # Windows shows phones in the folder of the user: no test may ever look at the real one.
+    monkeypatch.setattr(media_plan, "user_folders", lambda: {str(tmp_path / "profile")})
+
+
 @pytest.fixture
-def client(manager, index, settings, scan_roots):
-    return TestClient(create_app(PORT, manager, index, settings, scan_roots), base_url=BASE_URL)
+def media_registry(tmp_path):
+    # No real drives, no real phones: only folders added in tests (and fakes).
+    return SourceRegistry(tmp_path / "data" / "media" / "sources.json", drives=lambda: [], phones=lambda: [])
+
+
+@pytest.fixture
+def media(tmp_path, media_registry):
+    manager = MediaIndexManager(tmp_path / "data", media_registry)
+    # Previews without ffmpeg (like CI); tests that need the real one make their own.
+    PreviewManager(manager, tools=Tools())
+    yield manager
+    stop_previews(manager)
+
+
+@pytest.fixture
+def client(manager, index, settings, scan_roots, media):
+    return TestClient(create_app(PORT, manager, index, settings, scan_roots, media), base_url=BASE_URL)
+
+
+def stop_previews(media) -> None:
+    """Background tiles start after every media index run: end them with the test."""
+    previews = media.previews
+    if previews is not None:
+        previews.cancel()
+        previews.cancel_frames_job()
+        previews.wait(30)
 
 
 def scan_and_wait(client, path) -> dict:

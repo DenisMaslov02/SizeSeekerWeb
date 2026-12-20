@@ -250,7 +250,10 @@ def test_reveal_selects_files_and_opens_folders(client, tree):
 
 def test_reveal_rejects_missing_and_relative_paths(client, tree):
     with mock.patch("sizeseekerweb.system.subprocess.Popen") as popen:
-        for path in ["a.txt", str(tree / "missing.txt"), "/select,C:\\Windows"]:
+        for path, status in [("a.txt", 400), ("", 400), (str(tree / "missing.txt"), 404)]:
             r = client.post("/api/reveal", json={"path": path}, headers=WRITE_HEADERS)
-            assert r.status_code == 404, path
+            assert r.status_code == status, path
+        if os.name == "nt":
+            r = client.post("/api/reveal", json={"path": "/select,C:\\Windows"}, headers=WRITE_HEADERS)
+            assert r.status_code == 400
         popen.assert_not_called()

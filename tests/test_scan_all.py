@@ -1,13 +1,17 @@
 import json
+import sys
 import time
 
 import pytest
+from fastapi.testclient import TestClient
 
-from sizeseekerweb.app import scan_on_start
+from sizeseekerweb.app import create_app, scan_on_start
+from sizeseekerweb.media_index import MediaIndexManager
 from sizeseekerweb.scanner import Scan, ScanBusyError, ScanManager
 from sizeseekerweb.settings import Settings
 
-from .conftest import WRITE_HEADERS, write
+from .conftest import BASE_URL, PORT, WRITE_HEADERS, write
+from .test_media_index import FakeMtpSource, phone_registry
 
 
 def make_roots(tmp_path, count: int) -> list[str]:
@@ -152,6 +156,23 @@ def test_scan_all_api(client, tree):
     assert status["scanned"] == [str(tree)]
     assert client.get("/api/folder", params={"path": str(tree)}).json()["scanned"] is True
     assert client.delete("/api/scans/all", headers=WRITE_HEADERS).json() == {"cancelled": False}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows drive detection")
+def test_phones_are_never_scan_targets(manager, index, settings, tmp_path, monkeypatch):
+    phone = FakeMtpSource([])
+    media = MediaIndexManager(tmp_path / "data", phone_registry(tmp_path, [phone]))
+    monkeypatch.setattr("sizeseekerweb.system.list_drive_roots", lambda: [])  # only the phone is there
+    # the app's own choice of scan targets, not the one of the fixtures
+    client = TestClient(create_app(PORT, manager, index, settings, media=media), base_url=BASE_URL)
+    assert [(s["id"], s["connected"]) for s in client.get("/api/media/sources").json()] == [(phone.id, True)]
+    assert client.get("/api/drives").json() == []
+    assert client.get("/api/scans/all").json()["roots"] == []
+    r = client.post("/api/scans/all", headers=WRITE_HEADERS)
+    assert (r.status_code, r.json()["detail"]["code"]) == (400, "no_drives")
+    settings.update(scan_on_start=True)
+    assert scan_on_start(client.app) is False
+    assert manager.batch is None and not phone.walking.is_set()
 
 
 def test_settings_api(client):

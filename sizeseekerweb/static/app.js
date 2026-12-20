@@ -1,12 +1,13 @@
 import { formatDuration, formatNumber, formatPercent, formatSize, formatTime, getLang, setLang, t } from "./i18n.js";
 import { squarify } from "./treemap.js";
+import { POLL_IDLE_MS, SOURCES_EVERY, api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
+import { renderMedia } from "./media.js";
 
 const view = document.getElementById("view");
-const crumbs = document.getElementById("crumbs");
-const toast = document.getElementById("toast");
 
 const TREEMAP_MAX = 120;
 const POLL_MS = 400;
+const PHONES_MS = POLL_IDLE_MS * SOURCES_EVERY; // as often as the media area looks for sources
 
 // UI state that survives navigation between folders.
 const ui = { filter: "", sort: "size-desc", tab: "contents", query: "", searchKind: "all", dupQuery: "", dupKind: "all" };
@@ -14,39 +15,7 @@ const SEARCH_LIMIT = 200;
 let renderToken = 0;
 
 // ------------------------------------------------------------------ helpers
-function el(tag, attrs = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(attrs)) {
-    if (value == null || value === false) continue;
-    if (key === "class") node.className = value;
-    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
-    else if (key === "style") for (const [prop, v] of Object.entries(value)) node.style.setProperty(prop, v);
-    else node.setAttribute(key, value === true ? "" : value);
-  }
-  for (const child of children.flat()) {
-    if (child == null || child === false) continue;
-    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
-  }
-  return node;
-}
-
-const ICONS = {
-  drive: '<path d="M3 13h18v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M5 13 7.5 5h9L19 13"/><circle cx="17" cy="16.5" r="1"/>',
-  dir: '<path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
-  file: '<path d="M6 3h8l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4"/>',
-  image: '<rect x="3" y="4" width="18" height="16" rx="1"/><circle cx="9" cy="10" r="2"/><path d="m21 17-5-5-9 8"/>',
-  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
-  other: '<circle cx="12" cy="12" r="8"/><path d="M12 8v5M12 16h.01"/>',
-  up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
-  reveal: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
-  refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/>',
-};
-
-function icon(name, cls = "icon") {
-  const span = el("span", { class: cls, "aria-hidden": "true" });
-  span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.other}</svg>`;
-  return span;
-}
+// el, icon, api, showCrumbs, showToast and reveal live in ui.js (shared with media.js).
 
 /** Same thresholds as the original SizeSeeker: <=10 % green, >10 % blue, >=80 % red. */
 function levelClass(percent) {
@@ -63,54 +32,6 @@ function bar(percent, label, neutral = false) {
     { class: `bar ${neutral ? "level-neutral" : levelClass(percent)}`, role: "img", "aria-label": label ?? formatPercent(percent) },
     el("span", { class: "bar-fill", style: { width: `${Math.min(width, 100)}%` } }),
   );
-}
-
-class ApiError extends Error {
-  constructor(message, status, code) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-async function api(method, url, body) {
-  const options = { method, headers: {} };
-  if (method !== "GET") {
-    options.headers["X-SizeSeeker"] = "1";
-    if (body !== undefined) {
-      options.headers["Content-Type"] = "application/json";
-      options.body = JSON.stringify(body);
-    }
-  }
-  let response;
-  try {
-    response = await fetch(url, options);
-  } catch {
-    throw new ApiError(t("serverDown"), 0, "offline");
-  }
-  const data = await response.json().catch(() => null);
-  if (!response.ok) {
-    const detail = data?.detail;
-    throw new ApiError(detail?.message || response.statusText, response.status, detail?.code);
-  }
-  return data;
-}
-
-function showToast(message, isError = false) {
-  toast.textContent = message;
-  toast.className = isError ? "toast error" : "toast";
-  toast.hidden = false;
-  clearTimeout(showToast.timer);
-  showToast.timer = setTimeout(() => (toast.hidden = true), 3500);
-}
-
-async function reveal(path) {
-  try {
-    await api("POST", "/api/reveal", { path });
-    showToast(t("revealed"));
-  } catch (err) {
-    showToast(t("error", { message: err.message }), true);
-  }
 }
 
 function folderHref(path) {
@@ -133,23 +54,15 @@ function message(text, ...actions) {
 
 // ------------------------------------------------------------------ breadcrumbs
 function renderCrumbs(path) {
-  const items = [el("a", { href: "#/" }, t("drives"))];
-  if (path) {
-    const parts = path.split("\\").filter(Boolean);
-    let acc = "";
-    parts.forEach((part, index) => {
-      acc = index === 0 ? `${part}\\` : `${acc}${index > 1 ? "\\" : ""}${part}`;
-      items.push(el("span", { class: "sep", "aria-hidden": "true" }, "›"));
-      const last = index === parts.length - 1;
-      items.push(last ? el("span", { "aria-current": "page" }, part) : el("a", { href: folderHref(acc) }, part));
-    });
-  }
-  crumbs.replaceChildren(...items);
+  let acc = "";
+  showCrumbs(path.split("\\").filter(Boolean).map((part, index) => {
+    acc = index === 0 ? `${part}\\` : `${acc}${index > 1 ? "\\" : ""}${part}`;
+    return [part, folderHref(acc)];
+  }));
 }
 
 // ------------------------------------------------------------------ drives
 async function renderDrives(token) {
-  renderCrumbs(null);
   document.title = "SizeSeekerWeb";
   setView(el("p", { class: "loading" }, t("loading")));
   let drives;
@@ -162,32 +75,92 @@ async function renderDrives(token) {
   if (token !== renderToken) return;
   const badges = new Map();
   const cards = drives.map((d) => {
-    const percent = d.total ? (d.used * 100) / d.total : 0;
     const badge = el("span", { class: "scanned-badge", hidden: true }, t("scannedBadge"));
     badges.set(d.path.toLowerCase(), badge);
-    return el(
-      "li",
-      {},
-      el(
-        "a",
-        { class: "drive", href: folderHref(d.path) },
-        icon("drive", "icon drive-icon"),
-        el("span", { class: "drive-name" }, d.path.replace(/\\$/, ""), d.label ? el("small", {}, d.label) : null),
-        bar(percent, t("used", { percent: formatPercent(percent) })),
-        el("span", { class: "drive-meta" }, t("free", { free: formatSize(d.free), total: formatSize(d.total) }), el("span", {}, t("used", { percent: formatPercent(percent) }))),
-        badge,
-      ),
-    );
+    return driveCard(folderHref(d.path), "drive", d.path.replace(/\\$/, ""), d.label, driveSpace(d.used, d.free, d.total), badge);
   });
   const markScanned = (roots) => {
     const done = new Set(roots.map((r) => r.toLowerCase()));
     for (const [path, badge] of badges) badge.hidden = !done.has(path);
   };
-  setView(
-    searchPanel(token),
-    drivesHeader(token, markScanned),
-    drives.length ? el("ul", { class: "drives" }, cards) : message(t("noDrives")),
+  const list = el("ul", { class: "drives" }, cards);
+  const none = drives.length ? null : message(t("noDrives"));
+  setView(searchPanel(token), drivesHeader(token, markScanned), none ?? list);
+  watchPhones(token, list, none); // asking a phone takes a moment or fails: the drives do not wait for it
+}
+
+let sourcesRequest = null; // the one going on; a page opened again meanwhile waits for it, too
+
+/** Keeps the phones behind the drives up to date while the page is shown; everything else stays as it is. */
+async function watchPhones(token, list, none) {
+  const cards = new Map(); // source id -> { li, facts }
+  while (token === renderToken) {
+    sourcesRequest ??= api("GET", "/api/media/sources").catch(() => null).finally(() => (sourcesRequest = null));
+    const sources = await sourcesRequest;
+    if (token !== renderToken) return;
+    if (sources) showPhones(sources.filter((s) => s.type === "mtp" && s.connected), cards, list, none);
+    await new Promise((resolve) => setTimeout(resolve, PHONES_MS));
+  }
+}
+
+function showPhones(phones, cards, list, none) {
+  const ids = new Set(phones.map((p) => p.id));
+  for (const [id, { li }] of cards) {
+    if (ids.has(id)) continue;
+    if (li.contains(document.activeElement)) view.focus({ preventScroll: true });
+    li.remove();
+    cards.delete(id);
+  }
+  for (const phone of phones) {
+    const facts = JSON.stringify([phone.name, phone.free, phone.total]);
+    const known = cards.get(phone.id);
+    if (known?.facts === facts) continue;
+    const li = phoneCard(phone);
+    if (known) {
+      known.li.firstChild.replaceChildren(...li.firstChild.childNodes); // the link stays, and the focus with it
+      known.facts = facts;
+    } else {
+      list.append(li);
+      cards.set(phone.id, { li, facts });
+    }
+  }
+  if (!none) return;
+  if (cards.size) none.replaceWith(list);
+  else list.replaceWith(none);
+}
+
+function driveCard(href, iconName, name, label, ...details) {
+  return el(
+    "li",
+    {},
+    el(
+      "a",
+      { class: "drive", href },
+      icon(iconName, "icon drive-icon"),
+      el("span", { class: "drive-name" }, name, label ? el("small", {}, label) : null),
+      ...details,
+    ),
   );
+}
+
+function driveSpace(used, free, total) {
+  const percent = total ? (used * 100) / total : 0;
+  const usedText = t("used", { percent: formatPercent(percent) });
+  return [
+    bar(percent, usedText),
+    el("span", { class: "drive-meta" }, t("free", { free: formatSize(free), total: formatSize(total) }), el("span", {}, usedText)),
+  ];
+}
+
+/** Phones have no drive letter: they open in the analysis by their id, see phonePlace. Their name is in small letters, like that of a drive. */
+function phoneCard({ id, name, free, total }) {
+  const known = total && free != null; // not while the phone is locked
+  return driveCard(phoneHref(id, ""), "phone", t("mTypePhone"), name, known ? driveSpace(total - free, free, total) : null);
+}
+
+/** A folder of the scan of a phone: its path is relative to the phone ("" = the phone itself). */
+function phoneHref(id, path) {
+  return `#/phone/${encodeURIComponent(id)}/${encodeURIComponent(path)}`;
 }
 
 function drivesHeader(token, markScanned) {
@@ -443,7 +416,7 @@ function searchPanel(token) {
 const DUP_PAGE = 50;
 
 async function renderDuplicates(token) {
-  crumbs.replaceChildren(el("a", { href: "#/" }, t("drives")), el("span", { class: "sep", "aria-hidden": "true" }, "›"), el("span", { "aria-current": "page" }, t("dupTitle")));
+  showCrumbs([[t("dupTitle")]]);
   document.title = `${t("dupTitle")} – SizeSeekerWeb`;
   const meta = el("p", { class: "meta" });
   const intro = el("p", { class: "intro" });
@@ -631,6 +604,75 @@ function resultRow(r) {
   );
 }
 
+// ------------------------------------------------------------------ places
+// The analysis looks the same for a drive and a phone; a place says where folders, sizes and Explorer come from.
+const DRIVE = {
+  href: folderHref,
+  folder: (path) => api("GET", `/api/folder?path=${encodeURIComponent(path)}`),
+  largest: (path) => api("GET", `/api/largest?path=${encodeURIComponent(path)}&limit=100`),
+  status: () => api("GET", "/api/scans/current"),
+  cancel: () => api("DELETE", "/api/scans/current"),
+  rescan: (path) => renderFolder(path, ++renderToken, { forceScan: true }),
+  reveal: (path) => reveal(path),
+  canReveal: () => true,
+  texts: { unreadable: "unreadable", largestIntro: "largestIntro", largestNone: "largestNone" },
+};
+
+/** A phone: everything comes from its own scan on the server, by its id and paths of that scan, never live from the phone. */
+function phonePlace(id) {
+  const base = `/api/phone-scans/${encodeURIComponent(id)}`;
+  return {
+    id,
+    base,
+    href: (path) => phoneHref(id, path),
+    folder: (path) => api("GET", `${base}/folder?path=${encodeURIComponent(path)}`),
+    largest: (path) => api("GET", `${base}/largest?path=${encodeURIComponent(path)}&limit=100`),
+    status: async () => (await api("GET", base)).scan,
+    cancel: () => api("DELETE", base),
+    rescan: (path) => renderPhone(id, path, ++renderToken, { forceScan: true }),
+    reveal: (path) => revealOnPhone(base, path),
+    // Explorer shows the phone, then its storages: what it selects lies in one of them
+    canReveal: (data, path) => Boolean(data.reveal && data.connected && path.includes("/")),
+    texts: { unreadable: "phoneUnreadable", largestIntro: "phoneLargestIntro", largestNone: "phoneLargestNone" },
+  };
+}
+
+const PHONE_REVEAL_ERRORS = {
+  phone_not_found: "mRevealNoPhone",
+  phone_ambiguous: "mRevealAmbiguous",
+  folder_not_found: "phoneRevealNoFolder",
+  folder_ambiguous: "mRevealAmbiguous",
+  busy: "mRevealBusy",
+  timeout: "mRevealTimeout",
+  unsupported: "mRevealUnsupported",
+  failed: "mRevealFailed",
+  source_disconnected: "phoneNotConnected",
+};
+
+async function revealOnPhone(base, path) {
+  try {
+    const result = await api("POST", `${base}/reveal`, { path });
+    showToast(t(result.selected ? "revealed" : "phoneRevealAbove"));
+  } catch (err) {
+    showToast(PHONE_REVEAL_ERRORS[err.code] ? t(PHONE_REVEAL_ERRORS[err.code]) : t("error", { message: err.message }), true);
+  }
+}
+
+/** Why a phone is not scanned now; the same codes say why a scan of it stopped by itself. */
+const PHONE_BUSY = { phone_in_run: "phoneInRun", phone_deleting: "phoneDeleting", phone_indexing: "phoneIndexing" };
+
+function phoneErrorText(err) {
+  if (PHONE_BUSY[err.code]) return t(PHONE_BUSY[err.code]);
+  if (err.code === "source_disconnected") return t("phoneNotConnected");
+  if (err.code === "not_found") return t("notFound");
+  return t("error", { message: err.message });
+}
+
+function phoneCrumbs(data, place) {
+  const parts = data.path ? data.path.split("/") : [];
+  return [[data.phone, place.href("")], ...parts.map((part, i) => [part, place.href(parts.slice(0, i + 1).join("/"))])];
+}
+
 // ------------------------------------------------------------------ scanning
 async function startScan(path, token) {
   try {
@@ -642,7 +684,7 @@ async function startScan(path, token) {
 }
 
 /** Shows the progress of the running scan; resolves with its final status. */
-async function watchScan(path, token) {
+async function watchScan(path, token, place = DRIVE) {
   const stats = {
     dirs: el("strong", {}, "0"),
     files: el("strong", {}, "0"),
@@ -652,7 +694,7 @@ async function watchScan(path, token) {
   const heading = el("h1", {}, t("scanning", { path }));
   const note = el("p", { class: "intro" });
   const current = el("p", { class: "current", title: "" });
-  const cancel = el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/scans/current").catch(() => {}) }, t("cancel"));
+  const cancel = el("button", { class: "btn", type: "button", onclick: () => place.cancel().catch(() => {}) }, t("cancel"));
   setView(
     el(
       "section",
@@ -674,12 +716,12 @@ async function watchScan(path, token) {
   );
 
   for (;;) {
-    const status = await api("GET", "/api/scans/current");
+    const status = await place.status();
     if (token !== renderToken) return null;
     if (!status) return null;
     const p = status.progress;
     heading.textContent = t("scanning", { path: status.root });
-    note.textContent = isInside(path, status.root) ? "" : t("scanningOther", { path: status.root });
+    note.textContent = place.id || isInside(path, status.root) ? "" : t("scanningOther", { path: status.root }); // a phone: one scan of its own
     stats.dirs.textContent = formatNumber(p.dirs);
     stats.files.textContent = formatNumber(p.files);
     stats.bytes.textContent = formatSize(p.bytes);
@@ -697,10 +739,10 @@ async function renderFolder(path, token, { forceScan = false } = {}) {
   document.title = `${path} – SizeSeekerWeb`;
   setView(el("p", { class: "loading" }, t("loading")));
   try {
-    let data = forceScan ? null : await api("GET", `/api/folder?path=${encodeURIComponent(path)}`);
+    let data = forceScan ? null : await DRIVE.folder(path);
     if (token !== renderToken) return;
     if (!data || !data.scanned) {
-      const running = await api("GET", "/api/scans/current");
+      const running = await DRIVE.status();
       if (token !== renderToken) return;
       const status = running && ["pending", "running"].includes(running.state)
         ? await watchScan(path, token)
@@ -719,7 +761,7 @@ async function renderFolder(path, token, { forceScan = false } = {}) {
         renderFolder(path, token);
         return;
       }
-      data = await api("GET", `/api/folder?path=${encodeURIComponent(path)}`);
+      data = await DRIVE.folder(path);
       if (token !== renderToken) return;
     }
     showFolder(data, token);
@@ -730,12 +772,58 @@ async function renderFolder(path, token, { forceScan = false } = {}) {
   }
 }
 
-function scanAgainButton(path) {
-  return el("button", { class: "btn primary", type: "button", onclick: () => renderFolder(path, ++renderToken, { forceScan: true }) }, t("scanAgain"));
+function scanAgainButton(path, place = DRIVE) {
+  return el("button", { class: "btn primary", type: "button", onclick: () => place.rescan(path) }, t("scanAgain"));
 }
 
-function showFolder(data, token) {
-  const upHref = data.parent ? folderHref(data.parent) : "#/";
+/** A phone like a drive: shows its last scan, or scans it first (one scan per phone, like the button of a drive). */
+async function renderPhone(id, path, token, { forceScan = false } = {}) {
+  const place = phonePlace(id);
+  const back = () => el("a", { class: "btn", href: "#/" }, t("backToDrives"));
+  showCrumbs([[t("mTypePhone")]]);
+  document.title = `${t("mTypePhone")} – SizeSeekerWeb`;
+  setView(el("p", { class: "loading" }, t("loading")));
+  try {
+    let data = forceScan ? null : await place.folder(path).catch((err) => {
+      if (err.code === "not_scanned") return null;
+      throw err;
+    });
+    if (token !== renderToken) return;
+    if (!data) {
+      const running = await place.status();
+      if (token !== renderToken) return;
+      if (!running || !["pending", "running"].includes(running.state)) {
+        try {
+          await api("POST", place.base);
+        } catch (err) {
+          if (err.code !== "phone_scan_running") throw err;
+        }
+      }
+      const status = await watchScan(path, token, place);
+      if (token !== renderToken || !status) return;
+      if (status.state === "cancelled") {
+        const why = PHONE_BUSY[status.stopped_by] ? ` ${t(PHONE_BUSY[status.stopped_by])}` : "";
+        setView(message(`${t("cancelled")}${why}`, scanAgainButton(path, place), back()));
+        return;
+      }
+      if (status.state === "error") {
+        setView(message(t("scanFailed", { message: status.error }), scanAgainButton(path, place), back()));
+        return;
+      }
+      data = await place.folder(path);
+      if (token !== renderToken) return;
+    }
+    showCrumbs(phoneCrumbs(data, place));
+    document.title = `${data.name} – SizeSeekerWeb`;
+    showFolder(data, token, place);
+  } catch (err) {
+    if (token !== renderToken) return;
+    setView(message(phoneErrorText(err), back()));
+  }
+}
+
+function showFolder(data, token, place = DRIVE) {
+  const upHref = data.parent != null ? place.href(data.parent) : "#/"; // "" is the top of a phone
   const header = el(
     "section",
     { class: "folder-head" },
@@ -754,11 +842,13 @@ function showFolder(data, token) {
     el(
       "div",
       { class: "actions" },
-      el("button", { class: "btn", type: "button", onclick: () => reveal(data.path) }, icon("reveal"), t("openExplorer")),
-      el("button", { class: "btn primary", type: "button", onclick: () => renderFolder(data.path, ++renderToken, { forceScan: true }) }, icon("refresh"), t("rescan")),
+      place.canReveal(data, data.path) ? el("button", { class: "btn", type: "button", onclick: () => place.reveal(data.path) }, icon("reveal"), t("openExplorer")) : null,
+      el("button", { class: "btn primary", type: "button", disabled: data.connected === false, onclick: () => place.rescan(data.path) }, icon("refresh"), t("rescan")),
     ),
   );
-  const warning = data.errors ? el("p", { class: "warning", role: "note" }, t("unreadable", { count: formatNumber(data.errors) })) : null;
+  const offline = data.connected === false ? el("p", { class: "warning", role: "note" }, t("phoneOffline", { time: formatTime(data.scan.finished_at) })) : null;
+  const warning = data.errors ? el("p", { class: "warning", role: "note" }, t(place.texts.unreadable, { count: formatNumber(data.errors) })) : null;
+  const hidden = data.hidden > 0 ? el("p", { class: "intro hidden-note" }, t("phoneHiddenNote", { size: formatSize(data.hidden) })) : null;
 
   const treemapBox = el("div", { class: "treemap", role: "group", "aria-label": t("treemap") });
   const tabContents = el("button", { type: "button", role: "tab", id: "tab-contents" }, t("tabContents"));
@@ -770,22 +860,32 @@ function showFolder(data, token) {
     tabContents.setAttribute("aria-selected", String(name === "contents"));
     tabLargest.setAttribute("aria-selected", String(name === "largest"));
     panel.setAttribute("aria-labelledby", name === "contents" ? "tab-contents" : "tab-largest");
-    if (name === "contents") renderContents(panel, data);
-    else renderLargest(panel, data, token);
+    if (name === "contents") renderContents(panel, data, place);
+    else renderLargest(panel, data, token, place);
   };
   tabContents.addEventListener("click", () => selectTab("contents"));
   tabLargest.addEventListener("click", () => selectTab("largest"));
 
-  setView(header, warning, treemapBox, el("div", { class: "tabs", role: "tablist" }, tabContents, tabLargest), panel);
-  drawTreemap(treemapBox, data.entries);
+  setView(header, offline, warning, hidden, treemapBox, el("div", { class: "tabs", role: "tablist" }, tabContents, tabLargest), panel);
+  drawTreemap(treemapBox, data.entries, place, data.hidden > 0 ? [{ kind: "hidden", name: t("phoneHidden"), size: data.hidden }] : []);
   selectTab(ui.tab);
 }
 
-function drawTreemap(box, entries) {
+/** The tiles, largest first. ``extra``: tiles that are no entry of the folder, e.g. what a phone does not show. */
+function treemapTiles(entries, extra = []) {
   const items = entries.filter((e) => e.size > 0).sort((a, b) => b.size - a.size);
   const shown = items.slice(0, TREEMAP_MAX);
   const rest = items.slice(TREEMAP_MAX);
   if (rest.length) shown.push({ kind: "rest", name: t("others", { count: rest.length }), size: rest.reduce((s, e) => s + e.size, 0) });
+  if (extra.length) {
+    shown.push(...extra);
+    shown.sort((a, b) => b.size - a.size);
+  }
+  return shown;
+}
+
+function drawTreemap(box, entries, place = DRIVE, extra = []) {
+  const shown = treemapTiles(entries, extra);
   const total = shown.reduce((s, e) => s + e.size, 0);
 
   const layout = () => {
@@ -804,7 +904,7 @@ function drawTreemap(box, entries) {
         };
         const label = big ? [el("span", { class: "tile-name" }, entry.name), el("span", { class: "tile-size" }, formatSize(entry.size))] : [];
         return entry.kind === "dir"
-          ? el("a", { ...attrs, href: folderHref(entry.path), "aria-label": tip }, label)
+          ? el("a", { ...attrs, href: place.href(entry.path), "aria-label": tip }, label)
           : el("div", { ...attrs, role: "img", "aria-label": tip }, label);
       }),
     );
@@ -826,7 +926,7 @@ const SORTERS = {
   kind: (a, b) => a.kind.localeCompare(b.kind) || (b.size ?? -1) - (a.size ?? -1),
 };
 
-function renderContents(panel, data) {
+function renderContents(panel, data, place = DRIVE) {
   const filter = el("input", { type: "search", class: "input", placeholder: t("filter"), "aria-label": t("filterLabel"), value: ui.filter });
   const sort = el(
     "select",
@@ -844,7 +944,7 @@ function renderContents(panel, data) {
     count.textContent = t("entries", { count: formatNumber(rows.length) });
     if (!data.entries.length) list.replaceChildren(el("li", { class: "empty" }, t("empty")));
     else if (!rows.length) list.replaceChildren(el("li", { class: "empty" }, t("noMatch")));
-    else list.replaceChildren(...rows.map(entryRow));
+    else list.replaceChildren(...rows.map((entry) => entryRow(entry, data, place)));
   };
   filter.addEventListener("input", () => {
     ui.filter = filter.value;
@@ -858,7 +958,12 @@ function renderContents(panel, data) {
   update();
 }
 
-function entryRow(entry) {
+function revealButton(path, name, data, place) {
+  if (!place.canReveal(data, path)) return null;
+  return el("button", { class: "btn icon-btn", type: "button", title: t("openExplorer"), "aria-label": `${t("openExplorer")}: ${name}`, onclick: () => place.reveal(path) }, icon("reveal"));
+}
+
+function entryRow(entry, data, place = DRIVE) {
   const sizeText = entry.kind === "link" ? t("link") : entry.size == null ? t("notScanned") : formatSize(entry.size);
   const main = [
     icon(entry.kind, `icon kind-${entry.kind}`),
@@ -869,29 +974,29 @@ function entryRow(entry) {
   return el(
     "li",
     { class: "entry" },
-    entry.kind === "dir" ? el("a", { class: "entry-main", href: folderHref(entry.path) }, main) : el("div", { class: "entry-main" }, main),
-    el("button", { class: "btn icon-btn", type: "button", title: t("openExplorer"), "aria-label": `${t("openExplorer")}: ${entry.name}`, onclick: () => reveal(entry.path) }, icon("reveal")),
+    entry.kind === "dir" ? el("a", { class: "entry-main", href: place.href(entry.path) }, main) : el("div", { class: "entry-main" }, main),
+    revealButton(entry.path, entry.name, data, place),
   );
 }
 
-async function renderLargest(panel, data, token) {
+async function renderLargest(panel, data, token, place = DRIVE) {
   panel.replaceChildren(el("p", { class: "loading" }, t("loading")));
   let files;
   try {
-    files = await api("GET", `/api/largest?path=${encodeURIComponent(data.path)}&limit=100`);
+    files = await place.largest(data.path);
   } catch (err) {
     if (token === renderToken) panel.replaceChildren(el("p", { class: "warning" }, t("error", { message: err.message })));
     return;
   }
   if (token !== renderToken || ui.tab !== "largest") return;
   if (!files.length) {
-    panel.replaceChildren(el("p", { class: "intro" }, t("largestIntro")), el("p", { class: "empty" }, t("largestNone")));
+    panel.replaceChildren(el("p", { class: "intro" }, t(place.texts.largestIntro)), el("p", { class: "empty" }, t(place.texts.largestNone)));
     return;
   }
-  const base = data.path.replace(/\\$/, "");
+  const base = data.path.replace(/[\\/]$/, "");
   const largest = files[0].size;
   panel.replaceChildren(
-    el("p", { class: "intro" }, t("largestIntro")),
+    el("p", { class: "intro" }, t(place.texts.largestIntro)),
     el(
       "table",
       { class: "largest" },
@@ -900,15 +1005,15 @@ async function renderLargest(panel, data, token) {
         "tbody",
         {},
         files.map((f) => {
-          const dir = f.path.slice(0, f.path.length - f.name.length).replace(/\\$/, "");
-          const rel = dir.length > base.length ? `…${dir.slice(base.length)}` : "";
+          const dir = f.path.slice(0, f.path.length - f.name.length).replace(/[\\/]$/, "");
+          const rel = dir.length > base.length ? `…${base ? "" : "/"}${dir.slice(base.length)}` : ""; // the top of a phone is ""
           return el(
             "tr",
             {},
             el("td", { class: "file-cell" }, icon(f.kind, `icon kind-${f.kind}`), el("span", { title: f.path }, f.name)),
-            el("td", { class: "dir-cell", title: dir }, dir.length > base.length ? el("a", { href: folderHref(dir) }, rel) : "."),
+            el("td", { class: "dir-cell", title: dir }, dir.length > base.length ? el("a", { href: place.href(dir) }, rel) : "."),
             el("td", { class: "num" }, el("span", { class: "size-with-bar" }, bar((f.size * 100) / largest, formatSize(f.size), true), formatSize(f.size))),
-            el("td", {}, el("button", { class: "btn icon-btn", type: "button", title: t("openExplorer"), "aria-label": `${t("openExplorer")}: ${f.name}`, onclick: () => reveal(f.path) }, icon("reveal"))),
+            el("td", {}, revealButton(f.path, f.name, data, place)),
           );
         }),
       ),
@@ -917,19 +1022,39 @@ async function renderLargest(panel, data, token) {
 }
 
 // ------------------------------------------------------------------ router
+function syncNav(media) {
+  for (const link of document.querySelectorAll("[data-nav]")) {
+    link.textContent = t(link.dataset.nav);
+    const active = (link.dataset.nav === "media") === media;
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  view.classList.toggle("wide", media);
+}
+
 function route() {
   const token = ++renderToken;
   const hash = location.hash || "#/";
+  const media = /^#\/media(\/|$)/.test(hash);
+  syncNav(media);
+  showCrumbs(); // pages with a path below the section add it
+  if (media) {
+    renderMedia(hash.slice("#/media".length), { driveCard, driveSpace }); // keeps its own layout and focus between media routes
+    return;
+  }
   const match = hash.match(/^#\/folder\/(.+)$/);
-  if (match) {
-    let path;
+  const phone = hash.match(/^#\/phone\/([^/]+)\/?(.*)$/);
+  if (match || phone) {
+    let path, id;
     try {
-      path = decodeURIComponent(match[1]);
+      path = decodeURIComponent(match ? match[1] : phone[2]);
+      id = phone && decodeURIComponent(phone[1]);
     } catch {
       location.hash = "#/";
       return;
     }
-    renderFolder(path, token);
+    if (match) renderFolder(path, token);
+    else renderPhone(id, path, token);
   } else if (hash === "#/duplicates") {
     renderDuplicates(token);
   } else {

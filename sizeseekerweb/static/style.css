@@ -8,6 +8,9 @@
   --accent: #2563eb;
   --accent-text: #ffffff;
   --focus: #2563eb;
+  --off-bg: #e7eaef;
+  --off-border: #d5dae2;
+  --off-text: #5b6676;
   --low: #16a34a;
   --mid: #0891b2;
   --high: #dc2626;
@@ -33,6 +36,9 @@
     --accent: #4f8cff;
     --accent-text: #0b1220;
     --focus: #79a6ff;
+    --off-bg: #262d37;
+    --off-border: #323b47;
+    --off-text: #95a0b0;
     --low: #22c55e;
     --mid: #22b8d6;
     --high: #f05252;
@@ -53,6 +59,11 @@
 [hidden] { display: none !important; }
 
 html, body { margin: 0; }
+
+/* The page stands still behind a modal dialog. It keeps the room of its scrollbar, if it has one (see ui.js). In CSS, as
+   an open dialog that is taken out of the page never says that it was closed. */
+html:has(dialog:modal) { overflow: hidden; }
+html.scrolls:has(dialog:modal) { scrollbar-gutter: stable; }
 
 body {
   background: var(--bg);
@@ -82,15 +93,26 @@ a { color: var(--accent); }
   font-weight: 700; font-size: 17px; color: var(--text); text-decoration: none;
   white-space: nowrap;
 }
+.sections { display: flex; gap: 2px; }
+.sections a {
+  padding: 5px 10px; border-radius: 8px;
+  color: var(--muted); text-decoration: none; font-size: 14px; white-space: nowrap;
+}
+.sections a:hover { color: var(--text); background: var(--surface-2); }
+.sections a[aria-current] { color: var(--text); font-weight: 600; background: var(--surface-2); }
 .crumbs {
   flex: 1; min-width: 0;
-  display: flex; align-items: center; gap: 6px; overflow-x: auto;
+  display: flex; align-items: center; gap: 6px; overflow: hidden;
   white-space: nowrap; color: var(--muted);
 }
+.crumbs > * { flex: none; }
+.crumbs:empty { display: none; } /* no landmark and, in small windows, no row without a path */
 .crumbs a { color: var(--muted); text-decoration: none; padding: 2px 4px; border-radius: 4px; }
 .crumbs a:hover { color: var(--text); background: var(--surface-2); }
-.crumbs [aria-current] { color: var(--text); font-weight: 600; }
-.lang { display: flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.crumbs a:focus-visible { outline-offset: -3px; }
+.crumbs [aria-current] { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 600; }
+.crumbs.measuring [aria-current] { flex: none; } /* see fitCrumbs in ui.js */
+.lang { display: flex; margin-left: auto; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .lang button {
   border: 0; background: transparent; color: var(--muted);
   padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer;
@@ -116,6 +138,10 @@ h1 { font-size: 24px; margin: 0 0 4px; overflow-wrap: anywhere; }
 .btn:hover { background: var(--surface-2); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 .btn.primary:hover { filter: brightness(1.08); }
+/* Off: the same grey for every button, also under the mouse. Twice .btn: it has to win against the colours of all kinds. */
+.btn.btn:is(:disabled, [aria-disabled="true"]) {
+  background: var(--off-bg); border-color: var(--off-border); color: var(--off-text); filter: none; cursor: default;
+}
 .icon-btn { padding: 6px; min-width: 36px; justify-content: center; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
@@ -149,7 +175,7 @@ h1 { font-size: 24px; margin: 0 0 4px; overflow-wrap: anywhere; }
 }
 .drive:hover { border-color: var(--accent); }
 .drive-icon { width: 34px; height: 34px; color: var(--accent); }
-.drive-name { font-size: 20px; font-weight: 700; display: flex; flex-direction: column; line-height: 1.2; }
+.drive-name { font-size: 20px; font-weight: 700; display: flex; flex-direction: column; line-height: 1.2; overflow-wrap: anywhere; }
 .drive-name small { font-size: 13px; font-weight: 400; color: var(--muted); }
 .drive .bar { grid-column: 1 / -1; height: 12px; }
 .drive-meta { grid-column: 1 / -1; display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; gap: 8px; }
@@ -203,6 +229,11 @@ h1 { font-size: 24px; margin: 0 0 4px; overflow-wrap: anywhere; }
 .tile.kind-file, .tile.kind-other, .tile.kind-link { background: hsl(215 12% calc(48% - var(--l))); }
 .tile.kind-image { background: hsl(270 48% calc(54% - var(--l))); }
 .tile.kind-rest { background: hsl(var(--rest)); color: var(--text); }
+/* what a phone uses but does not show over USB: grey and hatched, no folder to open */
+.tile.kind-hidden {
+  background: repeating-linear-gradient(135deg, hsl(var(--rest)) 0 8px, hsl(var(--rest) / 70%) 8px 16px);
+  color: var(--text);
+}
 a.tile:hover { filter: brightness(1.12); }
 .tile-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile-size { opacity: 0.9; }
@@ -297,7 +328,6 @@ a.result-name:hover { text-decoration: underline; color: var(--accent); }
 .drives-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .switch { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; color: var(--muted); }
 .switch input { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
-.btn:disabled { opacity: 0.55; cursor: default; }
 .scanned-badge { grid-column: 1 / -1; font-size: 12px; color: var(--low); }
 
 /* ---------------------------------------------------------------- duplicates */

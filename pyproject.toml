@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sizeseekerweb"
-version = "1.2.1"
+version = "1.3.0"
 description = "See what takes up space on your drives - a local disk usage analyzer in your browser."
 readme = "README.md"
 license = "MIT"
@@ -12,9 +12,11 @@ requires-python = ">=3.12"
 authors = [{ name = "Denis Maslov" }]
 dependencies = [
     "fastapi>=0.115",
-    "uvicorn>=0.30",
+    "starlette>=0.49.1",
+    "uvicorn>=0.36",
     "pystray>=0.19",
     "pillow>=10",
+    "comtypes>=1.4; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
