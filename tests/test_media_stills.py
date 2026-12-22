@@ -4,6 +4,7 @@ import ctypes
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -76,6 +77,29 @@ class Runner(FakeRunner):
         if fate == "timeout":
             return None
         return result if fate is None else subprocess.CompletedProcess(args, fate, b"", b"broken")
+
+
+class WithoutDiskWaits:
+    """``sqlite3`` for media_preview, whose commits do not wait for the disk (synchronous=OFF).
+
+    These tests are about when stills are made. On CI one commit of the cache that waited for the
+    disk took longer than the 5 s of hold() (job 157896963498). The app itself still waits for it.
+    """
+
+    def __getattr__(self, name):
+        return getattr(sqlite3, name)
+
+    @staticmethod
+    def connect(*args, **kwargs):
+        db = sqlite3.connect(*args, **kwargs)
+        db.execute("PRAGMA synchronous=OFF")
+        return db
+
+
+@pytest.fixture(autouse=True)
+def without_disk_waits(monkeypatch):
+    """Every test here: the preview cache does not wait for the disk (see WithoutDiskWaits)."""
+    monkeypatch.setattr(media_preview, "sqlite3", WithoutDiskWaits())
 
 
 @pytest.fixture
@@ -866,6 +890,24 @@ def test_the_cache_cannot_be_cleared_meanwhile(s):
     hold(s, at=2)
     with pytest.raises(PreviewsBusyError):
         s.previews.clear_cache()
+
+
+class SlowDisk(sqlite3.Connection):
+    """A disk like that of CI at times: a commit that waits for it (synchronous not OFF) takes 2 s."""
+
+    def commit(self):
+        if self.in_transaction and self.execute("PRAGMA synchronous").fetchone()[0]:
+            time.sleep(2)
+        super().commit()
+
+
+def test_holding_the_stills_does_not_wait_for_the_disk(s, monkeypatch):
+    """On CI the run was still in the tiles after 5 s, in a commit of the cache (job 157896963498)."""
+    connect = media_preview.sqlite3.connect
+    monkeypatch.setattr(media_preview.sqlite3, "connect", lambda *args, **kwargs: connect(*args, factory=SlowDisk,
+                                                                                          **kwargs))
+    hold(s, at=2)
+    assert len(s.runner.stills()) == 2
 
 
 def test_a_transfer_from_the_phone_does_not_stop_the_stills(s):
