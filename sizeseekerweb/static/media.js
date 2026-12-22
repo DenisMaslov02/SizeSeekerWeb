@@ -460,6 +460,8 @@ async function loadSources(force = false) {
   const first = !state.sourcesJson;
   const online = (sources) => sources.filter((s) => s.connected).map((s) => s.id).join();
   const plugged = first || online(list) !== online(state.sources);
+  const selected = state.selected?.entry.source; // the source of the open details
+  const back = selected != null && !sourceById(selected)?.connected && list.some((s) => s.id === selected && s.connected);
   state.sources = list;
   state.sourcesJson = json;
   if (!shell?.root.isConnected) return;
@@ -473,6 +475,7 @@ async function loadSources(force = false) {
     renderBasketViews();
     sourcesChanged();
     shell.watching?.load();
+    if (back) sourceBack(); // what the open details could not show without it
   }
 }
 
@@ -1643,6 +1646,24 @@ function addAllVideos() {
 }
 
 // ------------------------------------------------------------------ details
+// What the details could not show for want of their source is asked for again once it is back (see loadSources).
+// What failed for another reason stays as it is.
+const SOURCE_AWAY = ["not_cached", "source_disconnected", "device_error"];
+const untilBack = new Map(); // part of the details ("stills", "image") -> { seq, again }
+
+/** ``again`` runs once the source of the details ``seq`` is connected again, unless other details are shown by then. */
+function whenBack(part, seq, again) {
+  untilBack.set(part, { seq, again });
+}
+
+/** The source of the open details is connected again. Each part is asked for once; what fails again waits again. */
+function sourceBack() {
+  const parts = [...untilBack.values()];
+  untilBack.clear();
+  for (const { seq, again } of parts) if (seq === detailsSeq) again();
+  shell.lightbox.again(); // its original, if that was missing for the same reason
+}
+
 function openDetails(ref, opener) {
   const before = state.selected;
   const same = before && basketKey(before.entry.source, before.entry.path) === ref.key;
@@ -1728,7 +1749,7 @@ function renderDetails() {
   );
   shell.details.hidden = false;
   if (file.kind === "video") loadFrames(sel, media, seq);
-  else showImage(sel, media);
+  else showImage(sel, media, seq);
 }
 
 const REVEAL_ERRORS = {
@@ -1760,7 +1781,7 @@ function syncDateHint() {
   shell.details.querySelector(".m-date.unreliable").title = note.textContent;
 }
 
-function showImage(sel, box) {
+function showImage(sel, box, seq) {
   const file = query({ source: sel.entry.source, path: sel.entry.path });
   const url = `/api/media/view?${file}`;
   const img = el("img", { src: url, alt: "" });
@@ -1770,6 +1791,13 @@ function showImage(sel, box) {
     img.hidden = true;
     button.disabled = true;
     note.hidden = false;
+    // an <img> does not tell why: once the source is back it is tried again, and stays as it is if it fails again
+    whenBack("image", seq, () => (img.src = `${url}&r=${++retryCounter}`));
+  });
+  img.addEventListener("load", () => {
+    img.hidden = false;
+    button.disabled = false;
+    note.hidden = true;
   });
   button.addEventListener("click", () => openLightbox([{ src: url, label: sel.entry.name, original: `/api/media/full?${file}` }], 0, button));
   box.replaceChildren(button, note);
@@ -1794,7 +1822,16 @@ async function loadFrames(sel, box, seq) {
     const retry = ["device_busy", "device_error", "cache_locked"].includes(err.code)
       ? el("button", { class: "btn small", type: "button", onclick: () => loadFrames(sel, box, seq) }, t("mRetry"))
       : null;
-    fill(box, el("p", { class: "m-status-note" }, text), retry);
+    const note = el("p", { class: "m-status-note" }, text);
+    fill(box, note, retry);
+    if (SOURCE_AWAY.includes(err.code)) {
+      whenBack("stills", seq, () => {
+        if (!note.isConnected) return; // the box shows something else by now, e.g. a transfer
+        const focused = box.contains(document.activeElement); // the button to try again goes
+        loadFrames(sel, box, seq);
+        if (focused) shell.details.querySelector("h2")?.focus({ preventScroll: true });
+      });
+    }
     return;
   }
   if (late()) return;
@@ -1913,6 +1950,7 @@ function buildPicture() {
   let base = null; // size of the fitted picture
   let url = null; // of the original
   let original = "none"; // see needsOriginal
+  let missing = null; // why the original failed: the code of the server, if it said one
   let loading = null; // AbortController of the original
   let wish = null; // { point, part } a double click wants to zoom to once the original is there
   let aim = null; // of the mouse wheel, see keepsAim
@@ -1979,9 +2017,13 @@ function buildPicture() {
     const { signal } = loading;
     signal.addEventListener("abort", () => image.removeAttribute("src"));
     setOriginal("loading");
+    missing = null;
     try {
       const response = await fetch(url, { signal });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) {
+        missing = (await response.json().catch(() => null))?.detail?.code ?? null;
+        throw new Error(`HTTP ${response.status}`);
+      }
       await response.blob(); // all of it: the browser then has the picture in its cache (no blob: address, see the CSP)
       image.src = url;
       await image.decode();
@@ -2053,6 +2095,12 @@ function buildPicture() {
       apply(FITTED);
     },
     forget: () => (wish = null),
+    /** The source is back: an original that was missing for want of it comes now if zoomed, else with the next zoom. The view stays. */
+    again() {
+      if (original !== "failed" || !SOURCE_AWAY.includes(missing)) return;
+      setOriginal("idle");
+      if (needsOriginal(view, original)) loadOriginal();
+    },
     show(item) {
       stop();
       shown = null;
@@ -2082,7 +2130,7 @@ function buildLightbox() {
   const close = el("button", { class: "btn icon-btn m-lb-close", type: "button", "aria-label": t("mCloseZoom"), title: t("mCloseZoom") }, icon("close"));
   const stage = el("div", { class: "m-lb-stage" }, prev, el("figure", { class: "m-lb-figure" }, picture.frame, el("div", { class: "m-lb-text" }, caption, picture.note)), next);
   const dialog = el("dialog", { class: "m-lightbox", "aria-label": t("mLightbox"), "aria-describedby": "m-lb-caption" }, close, stage);
-  const lb = { dialog, prev, next, items: [], index: 0, opener: null };
+  const lb = { dialog, prev, next, items: [], index: 0, opener: null, again: picture.again };
   const show = (index) => {
     lb.index = index;
     const item = lb.items[index];
