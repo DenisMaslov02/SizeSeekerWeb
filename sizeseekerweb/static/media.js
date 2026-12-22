@@ -2581,14 +2581,21 @@ function syncPicked() {
   d.smallPicked.textContent = t("mDistPickedShort", { count });
   d.pickAll.disabled = !d.rows.size;
   d.pickNone.disabled = !items.length;
-  for (const { button, name } of d.here) {
-    button.hidden = !items.length;
-    button.textContent = t("mDistHere", { count });
-    button.setAttribute("aria-label", t("mDistHereLabel", { files: filesText(items), name }));
-  }
+  syncHere(d.here, items);
   if (d.hereBig) {
     d.hereBig.disabled = !items.length;
     d.hereBig.textContent = items.length ? t("mDistHereBig", { files: filesText(items) }) : t("mDistHereNone");
+  }
+}
+
+/** "Hierher (n)" on these buttons of the tree; counted once for all of them, there can be tens of thousands. */
+function syncHere(buttons, items = openItems().filter((item) => state.dist.picked.has(keyOf(item)))) {
+  const text = t("mDistHere", { count: formatNumber(items.length) });
+  const files = filesText(items);
+  for (const { button, name } of buttons) {
+    button.hidden = !items.length;
+    button.textContent = text;
+    button.setAttribute("aria-label", t("mDistHereLabel", { files, name }));
   }
 }
 
@@ -2654,6 +2661,22 @@ function dropZone(node, target) {
 }
 
 // -- target folders
+// A folder can have tens of thousands of subfolders (%TEMP%). Built in one go, their rows blocked the page for seconds.
+// Long lists are built in blocks: the first one and those with what has to be there at once come right away, the
+// others a bit at a time afterwards, while the page keeps answering. Until then a stand-in of the same height keeps
+// their place. Nothing is left out, the order stays.
+const TREE_BLOCK = 200; // rows built together
+const TREE_SLICE_MS = 30; // building at once, then the page gets its turn
+let treeSeq = 0; // the blocks still to be built belong to this drawing of the tree
+let rowHeight = 0; // of one row, for the stand-ins
+const rowPaths = new WeakMap(); // row of the tree -> its folder
+
+/** ``path`` is ``folder`` or lies inside it (whole names only). */
+function inFolder(path, folder) {
+  const prefix = folder.endsWith("\\") ? folder : `${folder}\\`;
+  return samePath(path, folder) || (path.length > prefix.length && samePath(path.slice(0, prefix.length), prefix));
+}
+
 function renderDrives() {
   const d = shell.dist;
   const s = state.dist;
@@ -2738,9 +2761,44 @@ function plannedCounts() {
 function renderTargets() {
   const d = shell.dist;
   const s = state.dist;
+  const seq = ++treeSeq;
   const planned = plannedCounts();
   const used = [...planned.keys()].concat(s.view ?? []);
+  // there at once: the opened folder, the one being named, the row with the focus and the rows of open folders
+  const active = document.activeElement;
+  const focused = active && d.tree.contains(active) ? rowPaths.get(active.closest(".m-target-row")) : null;
+  const wanted = [s.view, s.edit?.place === "tree" ? s.edit.path : null, focused].filter(Boolean);
+  const now = (k) => s.open.has(k.path) || wanted.some((p) => inFolder(p, k.path));
+  const later = []; // [stand-in, folders]
+  let measured = false;
   d.here = [];
+  const standIn = (block) => {
+    if (!measured) rowHeight = d.tree.querySelector(".m-target-row")?.offsetHeight || rowHeight; // the old rows are still there
+    measured = true;
+    const li = el("li", { class: "m-target-later", "aria-hidden": "true", style: rowHeight ? { height: `${block.length * rowHeight}px` } : null });
+    later.push([li, block]);
+    return li;
+  };
+  const rows = (kids) => {
+    const out = [];
+    for (let i = 0; i < kids.length; i += TREE_BLOCK) {
+      const block = kids.slice(i, i + TREE_BLOCK);
+      if (i && !block.some(now)) out.push(standIn(block));
+      else out.push(...block.map((k) => node(k.name, k.path, "dir")));
+    }
+    return out;
+  };
+  const build = () => {
+    if (seq !== treeSeq || !d.tree.isConnected) return; // drawn again meanwhile, or the page was left
+    const end = performance.now() + TREE_SLICE_MS;
+    const from = d.here.length;
+    do {
+      const [li, block] = later.shift();
+      li.replaceWith(...block.map((k) => node(k.name, k.path, "dir")));
+    } while (later.length && performance.now() < end);
+    syncHere(d.here.slice(from));
+    if (later.length) setTimeout(build, 0);
+  };
   const node = (name, path, symbol) => {
     const isOpen = s.open.has(path);
     const kids = targetChildren(path, used);
@@ -2772,12 +2830,13 @@ function renderTargets() {
     let row = nameForm("rename", "tree", path);
     if (!row) {
       row = el("div", { class: `m-target-row${s.view && samePath(s.view, path) ? " active" : ""}` }, main, here, change, look);
+      rowPaths.set(row, path);
       dropZone(row, () => path);
     }
     const added = isOpen ? nameForm("new", "tree", path) : null;
     let below = null;
-    if (added) below = el("ul", {}, el("li", {}, added), kids.map((k) => node(k.name, k.path, "dir")));
-    else if (isOpen && kids.length) below = el("ul", {}, kids.map((k) => node(k.name, k.path, "dir")));
+    if (added) below = el("ul", {}, el("li", {}, added), rows(kids));
+    else if (isOpen && kids.length) below = el("ul", {}, rows(kids));
     else if (isOpen && s.errors.has(path)) below = el("p", { class: "m-status-note" }, s.errors.get(path));
     else if (isOpen && !s.children.has(path)) below = el("p", { class: "m-status-note" }, t("loading"));
     else if (isOpen && path === s.drive) below = el("p", { class: "m-status-note" }, t("mDistNoSubfolders"));
@@ -2787,6 +2846,13 @@ function renderTargets() {
     const drive = s.drives.find((x) => s.drive && samePath(x.path, s.drive));
     fill(d.tree, s.drive ? node(drive?.label ? `${drive.label} (${s.drive.slice(0, 2)})` : s.drive, s.drive, "drive") : null);
   });
+  if (later.length) {
+    if (!rowHeight) { // the first rows ever: nothing to keep in place yet
+      rowHeight = d.tree.querySelector(".m-target-row")?.offsetHeight ?? 0;
+      for (const [li, block] of later) li.style.height = `${block.length * rowHeight}px`;
+    }
+    setTimeout(build, 0);
+  }
   syncPicked();
 }
 
