@@ -292,6 +292,65 @@ def test_a_phone_that_cannot_be_opened(api, monkeypatch):
     assert (status["scan"]["state"], status["scan"]["error"], status["result"]) == ("error", "ERROR_DEVICE_NOT_CONNECTED", None)
 
 
+# ---------------------------------------------------------------- the results the drives page keeps
+RESULTS = "/api/phone-scans"
+
+
+def test_finished_results_are_listed_also_after_unplugging_without_asking_a_phone(api, monkeypatch):
+    """The drives page keeps an unplugged phone with a result: it learns from here which ones, also after a reload."""
+    assert api.client.get(RESULTS).json() == []
+    status = api.scan()
+    listed = api.client.get(RESULTS).json()
+    assert listed == [{"source": api.id, **status["result"]}] and listed[0]["root"] == "Pixel"
+    api.plugged.clear()
+    monkeypatch.setattr(api.client.app.state.phones, "_phones", lambda: pytest.fail("the list asked for the phones"))
+    assert api.client.get(RESULTS).json() == listed
+
+
+def test_only_finished_results_are_listed(api, monkeypatch):
+    """Running, cancelled or failed is no result; a cancelled or failed scan after one leaves it as it was."""
+    gate = api.fake.gates["cam"] = threading.Event()
+    assert api.client.post(api.base, headers=WRITE_HEADERS).status_code == 202
+    assert api.fake.waiting.wait(10)
+    assert api.client.get(RESULTS).json() == []  # running
+    api.client.delete(api.base, headers=WRITE_HEADERS)
+    gate.set()
+    api.client.app.state.phones.wait(api.id)
+    assert api.client.get(api.base).json()["scan"]["state"] == "cancelled"
+    assert api.client.get(RESULTS).json() == []
+    real_open = wpd.open_device
+
+    def unplugged(device_id):
+        raise OSError("ERROR_DEVICE_NOT_CONNECTED")
+
+    monkeypatch.setattr(wpd, "open_device", unplugged)
+    assert api.scan()["scan"]["state"] == "error"
+    assert api.client.get(RESULTS).json() == []
+    monkeypatch.setattr(wpd, "open_device", real_open)
+    done = api.scan()["result"]
+    monkeypatch.setattr(wpd, "open_device", unplugged)
+    assert api.scan()["scan"]["state"] == "error"
+    assert api.client.get(RESULTS).json() == [{"source": api.id, **done}]
+
+
+def test_results_are_listed_in_the_order_they_were_finished(tmp_path):
+    first = FakeMtpSource(PHONE_LISTINGS)
+    second = FakeMtpSource(PHONE_LISTINGS, source_id="mtp-99887766554433aa", name="Other")
+    phones = PhoneScanManager(MediaIndexManager(tmp_path / "data", phone_registry(tmp_path, [first, second])))
+    for phone in (first, second, first):  # scanned again: its new result is the last one
+        phones.start(phone.id)
+        phones.wait(phone.id)
+    assert [(r["source"], r["root"]) for r in phones.results()] == [(second.id, "Other"), (first.id, "Fake Phone")]
+
+
+def test_the_list_of_results_is_only_for_our_own_page(api):
+    api.scan()
+    assert [r["source"] for r in api.client.get(RESULTS).json()] == [api.id]
+    r = api.client.get(RESULTS, headers={"host": f"evil.example:{PORT}"})  # DNS rebinding
+    assert (r.status_code, r.json()) == (403, {"detail": {"code": "forbidden_host"}})
+    assert api.client.post(RESULTS, headers=WRITE_HEADERS).status_code == 405  # only reading
+
+
 # ---------------------------------------------------------------- only what is in the result
 @pytest.mark.parametrize("path", ["..", "Phone/../SD card", "/Phone", "C:/Windows", "C:\\Windows", "\\\\server\\share",
                                   "//server/share", "Phone/./DCIM", "a\x00b"])

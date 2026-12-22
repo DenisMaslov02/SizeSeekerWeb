@@ -367,6 +367,12 @@ class PhoneScanManager:
             raise NotScannedError(source_id)
         return scan
 
+    def results(self) -> list[dict]:
+        """The finished results, oldest first: phones that can be browsed, also unplugged ones. Asks no phone."""
+        with self._lock:
+            done = list(self._done.values())
+        return [{"source": scan.source_id, **_times(scan)} for scan in done]
+
     # ------------------------------------------------------------------ reading a result
     def folder(self, source_id: str, path: str) -> dict:
         scan = self.result(source_id)
@@ -436,7 +442,7 @@ class RevealBody(BaseModel):
 
 
 def phone_scan_router(phones: PhoneScanManager, error) -> APIRouter:
-    """``/api/phone-scans/<phone id>...``; ``error(status, code, message)`` comes from app.py."""
+    """``/api/phone-scans`` and ``/api/phone-scans/<phone id>...``; ``error(status, code, message)`` comes from app.py."""
     router = APIRouter(prefix="/api/phone-scans")
 
     def call(fn):
@@ -459,6 +465,11 @@ def phone_scan_router(phones: PhoneScanManager, error) -> APIRouter:
         except shell_reveal.RevealError as exc:
             status, message = shell_reveal.REASONS[exc.reason]
             raise error(status, exc.reason, message) from None
+
+    @router.get("")
+    def results():
+        """The phones with a finished scan, for the drives page: those stay there when unplugged. Reads only."""
+        return phones.results()
 
     @router.post("/{source_id}", status_code=202)
     def start(source_id: str = PHONE_ID):
