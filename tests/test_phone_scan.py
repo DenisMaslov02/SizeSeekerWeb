@@ -20,6 +20,7 @@ from sizeseekerweb.media_sources import MtpSource
 from sizeseekerweb.phone_scan import PhoneBusyError, PhoneScanManager
 
 from .conftest import BASE_URL, PORT, WRITE_HEADERS, stop_previews
+from .test_api import SHARE
 from .test_log_lines import LOCKED, ComError
 from .test_media_delete import body, w  # noqa: F401 - a world with runs and deletions on a fake phone
 from .test_media_index import MTIME, PHONE_LISTINGS, FakeMtpSource, phone_registry
@@ -170,7 +171,22 @@ def test_sums_per_folder(api):
     storage = api.folder("Phone").json()
     assert (storage["size"], storage["files"], storage["dirs"]) == (FILES - 4001, 6, 5)
     shares = {e["name"]: e["percent"] for e in storage["entries"]}
-    assert shares["DCIM"] == round((8 * MIB + 200) * 100 / (FILES - 4001), 2)
+    assert shares["DCIM"] == (8 * MIB + 200) * 100 / (FILES - 4001)
+
+
+def camera_with_share(api) -> dict:
+    """The folder DCIM/Camera of the phone with a video and the rest in the sizes of SHARE."""
+    part, whole = SHARE
+    api.fake.tree["cam"] = [item("video", "video", part), item("rest", "rest", whole - part)]
+    api.scan()
+    return api.folder(CAMERA).json()
+
+
+def test_shares_are_not_rounded_by_the_server(api):
+    """As on the real phone: rounded here to 5.25 and on the page once more, 5.2494 % was "5,3 %" in the list."""
+    part, whole = SHARE
+    shares = {e["name"]: e["percent"] for e in camera_with_share(api)["entries"]}
+    assert shares == pytest.approx({"video": part * 100 / whole, "rest": (whole - part) * 100 / whole}, abs=1e-12)
 
 
 def test_largest_files_of_all_sizes(api):

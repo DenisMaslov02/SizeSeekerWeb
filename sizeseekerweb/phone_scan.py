@@ -382,8 +382,8 @@ class PhoneScanManager:
             entries.append({"name": name, "path": f"{path}/{name}" if path else name, "kind": system.file_kind(name),
                             "size": size, "files": None, "dirs": None, "errors": None})
         known = sum(e["size"] for e in entries)
-        for e in entries:
-            e["percent"] = round(e["size"] * 100 / known, 2) if known else None
+        for e in entries:  # not rounded: the page rounds once, like the shares of the treemap
+            e["percent"] = e["size"] * 100 / known if known else None
         parent = path.rpartition("/")[0] if path else None
         return {
             "source": source_id,

@@ -1,6 +1,7 @@
 import os
 from unittest import mock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from sizeseekerweb.app import create_app
@@ -200,6 +201,29 @@ def test_folder_after_scan(client, tree):
     assert by_name["empty"]["size"] == 0
     assert abs(sum(e["percent"] for e in data["entries"]) - 100) < 0.05
     assert by_name["docs"]["percent"] > 99
+
+
+SHARE = (4_196_750_613, 79_947_182_005)  # a video in DCIM/Camera of a real phone: 5.2494 % of the folder
+
+
+def folder_with_share(client, tmp_path) -> dict:
+    """/api/folder of a scanned folder with two folders of the sizes of SHARE, without writing 80 GB."""
+    part, whole = SHARE
+    root = tmp_path / "camera"
+    for name in ("video", "rest"):
+        (root / name).mkdir(parents=True)
+    scan_and_wait(client, root)
+    scan = client.app.state.manager.scan_for(str(root))
+    scan.find(str(root / "video")).size = part
+    scan.find(str(root / "rest")).size = whole - part
+    return client.get("/api/folder", params={"path": str(root)}).json()
+
+
+def test_shares_are_not_rounded_by_the_server(client, tmp_path):
+    """Rounded here to 5.25 and on the page once more, 5.2494 % was "5,3 %" in the list and "5,2 %" in the treemap."""
+    part, whole = SHARE
+    shares = {e["name"]: e["percent"] for e in folder_with_share(client, tmp_path)["entries"]}
+    assert shares == pytest.approx({"video": part * 100 / whole, "rest": (whole - part) * 100 / whole}, abs=1e-12)
 
 
 def test_drive_root_has_no_parent(client):

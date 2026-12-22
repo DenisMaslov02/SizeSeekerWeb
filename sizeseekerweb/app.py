@@ -162,8 +162,8 @@ def create_app(port: int, manager: ScanManager | None = None, index: IndexManage
             raise _error(500, "read_error", str(exc)) from None
 
         known = sum(e["size"] for e in entries if e["size"] is not None)
-        for e in entries:
-            e["percent"] = round(e["size"] * 100 / known, 2) if known and e["size"] is not None else None
+        for e in entries:  # not rounded: the page rounds once, like the shares of the treemap
+            e["percent"] = e["size"] * 100 / known if known and e["size"] is not None else None
 
         parent = os.path.dirname(path)
         return {
