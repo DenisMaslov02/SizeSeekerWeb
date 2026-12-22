@@ -209,7 +209,7 @@ function drivesHeader(token, markScanned) {
         el("span", { class: "index-text" }, t("scanAllRunning", {
           drive: rootsText([b.roots[b.position]]), pos: b.position + 1, total: b.roots.length,
           dirs: formatNumber(p?.dirs ?? 0), size: formatSize(p?.bytes ?? 0), elapsed,
-        })),
+        }, { dirs: p?.dirs ?? 0 })),
         el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/scans/all").catch(() => {}).then(refresh) }, t("cancel")),
       );
       setTimeout(refresh, 1000);
@@ -303,7 +303,7 @@ function searchPanel(token) {
       dupLine.className = d.total_groups ? "dup-line found" : "dup-line";
       dupLine.replaceChildren(
         el("span", {}, d.total_groups
-          ? t("dupFound", { wasted: formatSize(d.total_wasted), groups: formatNumber(d.total_groups) })
+          ? t("dupFound", { wasted: formatSize(d.total_wasted), groups: formatNumber(d.total_groups) }, { groups: d.total_groups })
           : t("dupNone", { min: formatSize(d.min_size) })),
         d.total_groups ? el("a", { class: "btn", href: "#/duplicates" }, t("dupShow")) : null,
       );
@@ -337,7 +337,7 @@ function searchPanel(token) {
       if (mine !== seq || token !== renderToken) return;
       info.textContent = !data.results.length
         ? t("resultsNone")
-        : data.more ? t("resultsMore", { count: formatNumber(data.results.length) }) : t("results", { count: formatNumber(data.results.length) });
+        : data.more ? t("resultsMore", { count: formatNumber(data.results.length) }, { count: data.results.length }) : t("results", { count: formatNumber(data.results.length) }, { count: data.results.length });
       results.replaceChildren(...data.results.map(resultRow));
       results.hidden = !data.results.length;
     } catch (err) {
@@ -374,13 +374,13 @@ function searchPanel(token) {
       const elapsed = formatDuration(Date.now() / 1000 - (b.started_at ?? Date.now() / 1000));
       statusLine.replaceChildren(
         el("span", { class: "mini-spinner", "aria-hidden": "true" }),
-        el("span", { class: "index-text" }, t("indexRunning", { roots: rootsText(b.roots), entries: formatNumber(b.progress.entries), dirs: formatNumber(b.progress.dirs), elapsed })),
+        el("span", { class: "index-text" }, t("indexRunning", { roots: rootsText(b.roots), entries: formatNumber(b.progress.entries), dirs: formatNumber(b.progress.dirs), elapsed }, { entries: b.progress.entries, dirs: b.progress.dirs })),
         el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/index/build").catch(() => {}).then(refreshStatus) }, t("cancel")),
       );
       setTimeout(refreshStatus, 1000);
     } else {
       const text = s.index
-        ? t("indexInfo", { entries: formatNumber(s.index.entries), roots: rootsText(s.index.roots), time: formatTime(s.index.created_at) })
+        ? t("indexInfo", { entries: formatNumber(s.index.entries), roots: rootsText(s.index.roots), time: formatTime(s.index.created_at) }, { entries: s.index.entries })
         : t("indexNone", { roots: rootsText(s.roots) });
       statusLine.replaceChildren(
         el("span", { class: "index-text" }, text),
@@ -389,7 +389,7 @@ function searchPanel(token) {
       const notes = [];
       if (wasRunning && b?.state === "cancelled") notes.push(t("indexCancelled"));
       if (wasRunning && b?.state === "error") notes.push(t("indexFailed", { message: b.error }));
-      if (s.index?.errors) notes.push(t("indexErrors", { count: formatNumber(s.index.errors) }));
+      if (s.index?.errors) notes.push(t("indexErrors", { count: formatNumber(s.index.errors) }, { count: s.index.errors }));
       note.textContent = notes.join(" ");
       note.hidden = !notes.length;
       if ((wasRunning && b?.state === "done") || indexed !== hadIndex) runSearch();
@@ -471,10 +471,10 @@ async function renderDuplicates(token) {
       return;
     }
     intro.textContent = t("dupIntro", { min: formatSize(d.min_size) });
-    meta.textContent = t("dupFound", { wasted: formatSize(d.total_wasted), groups: formatNumber(d.total_groups) });
+    meta.textContent = t("dupFound", { wasted: formatSize(d.total_wasted), groups: formatNumber(d.total_groups) }, { groups: d.total_groups });
     truncated.hidden = !d.truncated;
     truncated.textContent = t("dupTruncated", { count: formatNumber(5000) });
-    count.textContent = t("dupMatching", { count: formatNumber(d.matching) });
+    count.textContent = t("dupMatching", { count: formatNumber(d.matching) }, { count: d.matching });
     const cards = d.groups.map((g) => dupCard(g, () => watchVerification(g.id)));
     if (reset) list.replaceChildren(...cards);
     else list.append(...cards);
@@ -582,9 +582,9 @@ function dupCard(g, onVerify) {
       el("div", { class: "dup-title" },
         el("strong", {}, g.name),
         el("small", {}, g.kind === "dir"
-          ? t("dupGroupDir", { entries: formatNumber(g.entries), size: formatSize(g.size) })
+          ? t("dupGroupDir", { entries: formatNumber(g.entries), size: formatSize(g.size) }, { entries: g.entries })
           : t("dupGroupFile", { size: formatSize(g.size) }),
-          ` · ${t("dupCopies", { count: g.members.length })}`)),
+          ` · ${t("dupCopies", { count: g.members.length }, { count: g.members.length })}`)),
       el("span", { class: "dup-wasted" }, t("dupWasted", { wasted: formatSize(g.wasted) })),
     ),
     verdict,
@@ -852,7 +852,7 @@ function showFolder(data, token, place = DRIVE) {
       el(
         "p",
         { class: "meta" },
-        t("summary", { size: formatSize(data.size), files: formatNumber(data.files), dirs: formatNumber(data.dirs) }),
+        t("summary", { size: formatSize(data.size), files: formatNumber(data.files), dirs: formatNumber(data.dirs) }, { files: data.files, dirs: data.dirs }),
         data.scan ? el("span", {}, ` · ${t("scannedAt", { time: formatTime(data.scan.finished_at) })}`) : null,
       ),
     ),
@@ -864,7 +864,7 @@ function showFolder(data, token, place = DRIVE) {
     ),
   );
   const offline = data.connected === false ? el("p", { class: "warning", role: "note" }, t("phoneOffline", { time: formatTime(data.scan.finished_at) })) : null;
-  const warning = data.errors ? el("p", { class: "warning", role: "note" }, t(place.texts.unreadable, { count: formatNumber(data.errors) })) : null;
+  const warning = data.errors ? el("p", { class: "warning", role: "note" }, t(place.texts.unreadable, { count: formatNumber(data.errors) }, { count: data.errors })) : null;
   const hidden = data.hidden > 0 ? el("p", { class: "intro hidden-note" }, t("phoneHiddenNote", { size: formatSize(data.hidden) })) : null;
 
   const treemapBox = el("div", { class: "treemap", role: "group", "aria-label": t("treemap") });
@@ -958,7 +958,7 @@ function renderContents(panel, data, place = DRIVE) {
   const update = () => {
     const needle = ui.filter.trim().toLowerCase();
     const rows = data.entries.filter((e) => !needle || e.name.toLowerCase().includes(needle)).sort(SORTERS[ui.sort]);
-    count.textContent = t("entries", { count: formatNumber(rows.length) });
+    count.textContent = t("entries", { count: formatNumber(rows.length) }, { count: rows.length });
     if (!data.entries.length) list.replaceChildren(el("li", { class: "empty" }, t("empty")));
     else if (!rows.length) list.replaceChildren(el("li", { class: "empty" }, t("noMatch")));
     else list.replaceChildren(...rows.map((entry) => entryRow(entry, data, place)));

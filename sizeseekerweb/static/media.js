@@ -429,7 +429,7 @@ function renderStepCounts() {
       s.count.title = t("mBasketCount", { count: formatNumber(count) });
     } else if (s.key === "distribute") {
       s.count.textContent = `${formatNumber(assignedCount)}/${formatNumber(count)}`;
-      s.count.title = t("mStepAssigned", { done: formatNumber(assignedCount), total: formatNumber(count) });
+      s.count.title = t("mStepAssigned", { done: formatNumber(assignedCount), total: formatNumber(count) }, { done: assignedCount, total: count });
     }
   }
 }
@@ -730,7 +730,7 @@ async function startIndex() {
 
 function indexInfo(source) {
   return source.index
-    ? t("mIndexInfo", { files: formatNumber(source.index.files), time: formatTime(source.index.created_at) })
+    ? t("mIndexInfo", { files: formatNumber(source.index.files), time: formatTime(source.index.created_at) }, { files: source.index.files })
     : t("mIndexNone");
 }
 
@@ -747,14 +747,14 @@ function updateIndexBox() {
   s.idxCounts.hidden = s.idxCurrent.hidden = !busy;
   if (busy) {
     setLine(s.idxText, t("mIndexRunning", { name: b.name }));
-    setLine(s.idxCounts, t("mIndexProgress", { folders: formatNumber(b.folders), files: formatNumber(b.files), size: formatSize(b.bytes), elapsed: formatDuration(b.duration) }));
+    setLine(s.idxCounts, t("mIndexProgress", { folders: formatNumber(b.folders), files: formatNumber(b.files), size: formatSize(b.bytes), elapsed: formatDuration(b.duration) }, { folders: b.folders, files: b.files }));
     setLine(s.idxCurrent, b.current ? `\u200E${b.current}\u200E` : "\u00a0", b.current ?? ""); // rtl ellipsis, like the scan view; keeps its line
     s.idxNote.hidden = true;
     return;
   }
   if (source) {
     const { index } = source;
-    setLine(s.idxText, index ? t("mIndexShort", { files: formatNumber(index.files), time: formatTime(index.created_at) }) : t("mIndexNone"), indexInfo(source));
+    setLine(s.idxText, index ? t("mIndexShort", { files: formatNumber(index.files), time: formatTime(index.created_at) }, { files: index.files }) : t("mIndexNone"), indexInfo(source));
     s.idxStart.textContent = t(source.index ? "mIndexAgain" : "mIndexStart");
     s.idxStart.className = source.index ? "btn tiny" : "btn tiny primary";
     s.idxStart.disabled = !source.connected;
@@ -763,10 +763,10 @@ function updateIndexBox() {
   const last = state.lastBuild;
   const notes = [];
   if (last && last.source === state.sourceId) {
-    if (last.state === "done") notes.push(t("mIndexDone", { name: last.name, files: formatNumber(last.files), folders: formatNumber(last.folders), elapsed: formatDuration(last.duration) }));
+    if (last.state === "done") notes.push(t("mIndexDone", { name: last.name, files: formatNumber(last.files), folders: formatNumber(last.folders), elapsed: formatDuration(last.duration) }, { files: last.files, folders: last.folders }));
     if (last.state === "cancelled") notes.push(t("indexCancelled"));
     if (last.state === "error") notes.push(t("indexFailed", { message: last.error }));
-    if (last.errors) notes.push(t("mIndexErrors", { count: formatNumber(last.errors) }));
+    if (last.errors) notes.push(t("mIndexErrors", { count: formatNumber(last.errors) }, { count: last.errors }));
   }
   setNote(s.idxNote, notes.join(" "), { minor: last?.state === "done" && !last.errors });
 }
@@ -821,7 +821,7 @@ function showRun(p) {
     setLine(s.prevCounts, previewCounts(run), all);
     const [done, total] = run.stage === "stills" ? [run.stills_done, run.stills_total] : [run.done, run.total];
     s.prevBar.fill.style.width = `${total ? (done * 100) / total : 0}%`;
-    const queued = p.pending.length ? t("mPreviewsQueued", { count: p.pending.length }) : null;
+    const queued = p.pending.length ? t("mPreviewsQueued", { count: p.pending.length }, { count: p.pending.length }) : null;
     const note = (texts) => [Object.hasOwn(texts, run.waiting ?? "") ? t(texts[run.waiting]) : null, queued].filter(Boolean).join(" ");
     setNote(s.prevNote, note(PAUSED_SHORT), { full: note(PAUSED_FOR), minor: true });
     return;
@@ -834,7 +834,7 @@ function showRun(p) {
   if (run && (shell.runNote || (run.source === state.sourceId && run.state !== "done"))) {
     if (run.state === "done") {
       const key = run.stills_errors > 0 ? "mPreviewsIncomplete" : "mPreviewsDone";
-      note = t(key, { name: name(run.source), counts: previewCounts(run), count: formatNumber(run.stills_errors) });
+      note = t(key, { name: name(run.source), counts: previewCounts(run), count: formatNumber(run.stills_errors) }, { count: run.stills_errors });
       if (run.no_preview > 0) note += ` ${t("mPreviewsNone", { count: formatNumber(run.no_preview) })}`;
       if (run.stills_none > 0) note += ` ${t("mStillsNone", { count: formatNumber(run.stills_none) })}`;
       minor = key === "mPreviewsDone";
@@ -853,14 +853,14 @@ function showRun(p) {
 
 function updateNotes(p) {
   shell.ffmpegNote.hidden = p.ffmpeg !== false;
-  shell.cacheText.textContent = t("mCache", { size: formatSize(p.cache?.bytes ?? 0), files: formatNumber(p.cache?.files ?? 0) });
+  shell.cacheText.textContent = t("mCache", { size: formatSize(p.cache?.bytes ?? 0), files: formatNumber(p.cache?.files ?? 0) }, { files: p.cache?.files ?? 0 });
 }
 
 async function clearCache() {
   if (!(await confirmDialog(t("mCacheConfirm"), t("mCacheClear")))) return;
   try {
     const r = await api("DELETE", "/api/media/cache");
-    shell.cacheText.textContent = t("mCache", { size: formatSize(r.cache.bytes), files: formatNumber(r.cache.files) });
+    shell.cacheText.textContent = t("mCache", { size: formatSize(r.cache.bytes), files: formatNumber(r.cache.files) }, { files: r.cache.files });
     turns.ready.clear();
     state.dist.data = null; // says which previews are there
     showToast(t("mCacheCleared"));
@@ -1129,8 +1129,8 @@ async function loadFolder({ keep = false } = {}) {
 function renderGallery(data) {
   const source = sourceById(data.source);
   shell.meta.textContent = [
-    t("mFolderStats", { files: formatNumber(data.media), size: formatSize(data.bytes) }),
-    data.total_media > data.media ? t("mFolderTotal", { files: formatNumber(data.total_media), size: formatSize(data.total_bytes) }) : null,
+    t("mFolderStats", { files: formatNumber(data.media), size: formatSize(data.bytes) }, { files: data.media }),
+    data.total_media > data.media ? t("mFolderTotal", { files: formatNumber(data.total_media), size: formatSize(data.total_bytes) }, { files: data.total_media }) : null,
     t("mIndexedAt", { time: formatTime(data.index.created_at) }),
   ].filter(Boolean).join(" · ");
   shell.addAll.disabled = !data.files.some((f) => f.kind === "video");
@@ -1437,7 +1437,7 @@ function groupInfo(data, group) {
   const members = data.files.filter((f) => f.group === group.key);
   const total = members.reduce((sum, f) => sum + (f.duration ?? NaN), 0);
   return [
-    t("mParts", { count: group.parts }),
+    t("mParts", { count: group.parts }, { count: group.parts }),
     Number.isNaN(total) ? null : clock(total),
     formatSize(group.size),
   ].filter(Boolean).join(" · ");
@@ -1642,7 +1642,7 @@ function addAllVideos() {
   const source = sourceById(data.source);
   const ctx = { data, source };
   const added = basket.add(data.files.filter((f) => f.kind === "video").map((f) => fileRef(ctx, f).entry));
-  showToast(added ? t("mAddedVideos", { count: formatNumber(added) }) : t("mNoNewVideos"));
+  showToast(added ? t("mAddedVideos", { count: formatNumber(added) }, { count: added }) : t("mNoNewVideos"));
 }
 
 // ------------------------------------------------------------------ details
@@ -2277,7 +2277,7 @@ function removeFromBasket(item, button) {
 
 async function confirmClearBasket() {
   if (!basket.count) return;
-  if (!(await confirmDialog(t("mBasketClearConfirm", { count: formatNumber(basket.count) }), t("mBasketClear")))) return;
+  if (!(await confirmDialog(t("mBasketClearConfirm", { count: formatNumber(basket.count) }, { count: basket.count }), t("mBasketClear")))) return;
   basket.clear();
   basketHome().focus();
 }
@@ -2482,7 +2482,7 @@ function renderPickLists() {
   d.openNote.hidden = open.length > 0 || !all.length;
   d.openNote.textContent = t("mDistAllDone");
   d.expandCount.textContent = formatNumber(open.length);
-  d.expand.setAttribute("aria-label", t("mDistExpandLabel", { count: formatNumber(open.length) }));
+  d.expand.setAttribute("aria-label", t("mDistExpandLabel", { count: formatNumber(open.length) }, { count: open.length }));
   d.rows.clear();
   d.thumbs.clear();
 
@@ -2577,7 +2577,7 @@ function syncPicked() {
     row.classList.toggle("picked", box.checked);
   }
   for (const [key, button] of d.thumbs) button.setAttribute("aria-pressed", String(picked.has(key)));
-  d.hint.textContent = items.length ? t("mDistPicked", { files: filesText(items) }) : t("mDistHint");
+  d.hint.textContent = items.length ? t("mDistPicked", { files: filesText(items) }, { count: items.length }) : t("mDistHint");
   d.smallPicked.textContent = t("mDistPickedShort", { count });
   d.pickAll.disabled = !d.rows.size;
   d.pickNone.disabled = !items.length;
@@ -3202,7 +3202,7 @@ function renderTarget() {
     head,
     form(),
     here,
-    data.truncated ? el("p", { class: "warning m-note" }, t("mDistTruncated", { count: formatNumber(data.files.length) })) : null,
+    data.truncated ? el("p", { class: "warning m-note" }, t("mDistTruncated", { count: formatNumber(data.files.length) }, { count: data.files.length })) : null,
     tiles.length ? el("ul", { class: "m-grid" }, tiles) : el("p", { class: "m-basket-empty" }, t("mDistFolderEmpty")),
   ));
   syncPicked();

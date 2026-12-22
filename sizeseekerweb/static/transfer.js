@@ -756,8 +756,8 @@ function buildProgress() {
     total.fill.style.width = `${percent}%`;
     total.node.setAttribute("aria-valuenow", String(Math.floor(percent)));
     setText(totalText, deleting
-      ? t("mDeletingTotal", { done: formatNumber(handled(job)), total: formatNumber(job.files) })
-      : t("mRunningTotal", { done: formatNumber(run.files_done), total: formatNumber(run.files), percent: formatPercent(Math.floor(percent)) }));
+      ? t("mDeletingTotal", { done: formatNumber(handled(job)), total: formatNumber(job.files) }, { total: job.files })
+      : t("mRunningTotal", { done: formatNumber(run.files_done), total: formatNumber(run.files), percent: formatPercent(Math.floor(percent)) }, { total: run.files }));
 
     const silent = deleting || s.offline || job.cancelling;
     const seconds = silent ? null : s.time.seconds(run);
