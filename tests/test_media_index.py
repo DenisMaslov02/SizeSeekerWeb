@@ -2,10 +2,12 @@ import os
 import shutil
 import sqlite3
 import threading
+import time
 from datetime import datetime
 
 import pytest
 
+from sizeseekerweb import media_index
 from sizeseekerweb.media_index import (
     FolderNotFoundError,
     InvalidPathError,
@@ -363,6 +365,28 @@ def test_failing_walk_reports_an_error_and_keeps_no_file(tmp_path):
     assert status["state"] == "error" and "device gone" in status["error"]
     assert not (media.base / phone.id / "index.sqlite.new").exists()
     assert not (media.base / phone.id / "index.sqlite").exists()
+
+
+def test_waiting_ends_only_when_the_file_of_a_failed_run_is_gone(tmp_path, monkeypatch):
+    """wait() returned as soon as the run had failed, before its file was removed (red once, locally)."""
+    class Broken(FakeMtpSource):
+        def walk(self, cancel=None, progress=None, want=None):
+            yield FolderListing("")
+            raise OSError("device gone")
+
+    real = media_index.MediaIndexBuild.run
+
+    def run(build):
+        real(build)
+        time.sleep(0.3)  # the moment between the end of the run and the removal of its file, made longer
+
+    monkeypatch.setattr(media_index.MediaIndexBuild, "run", run)
+    phone = Broken([])
+    media = MediaIndexManager(tmp_path / "data", phone_registry(tmp_path, [phone]))
+    media.start(phone.id)
+    media.wait()
+    assert media.status()["build"]["state"] == "error"
+    assert not (media.base / phone.id / "index.sqlite.new").exists()
 
 
 def test_manager_construction_touches_nothing(tmp_path):
