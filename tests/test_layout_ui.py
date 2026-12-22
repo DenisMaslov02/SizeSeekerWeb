@@ -223,6 +223,15 @@ def test_columns_are_watched_for_having_more_than_they_show():
     assert marks == [True, False, False, False]  # 1px is rounding
 
 
+# ---------------------------------------------------------------- the list view
+def test_the_list_does_not_widen_the_page():
+    # the texts for screen readers in the table (style.css .sr-only) are placed absolutely: without a positioned
+    # parent they are not cut off where the table scrolls and push the whole page wider in small windows
+    assert "position: absolute" in rule(STYLE_CSS, ".sr-only")
+    wrap = rule(MEDIA_CSS, ".m-table-wrap")
+    assert "overflow-x: auto" in wrap and "position: relative" in wrap
+
+
 # ---------------------------------------------------------------- folders
 def test_folders_have_a_shape_of_their_own_everywhere():
     assert "content:" in rule(MEDIA_CSS, ".m-tile.m-folder::before, .m-tile.m-folder::after")  # the cards behind

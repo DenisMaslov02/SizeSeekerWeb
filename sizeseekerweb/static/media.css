@@ -246,7 +246,8 @@ html:has(.m-steps) { scroll-padding-top: calc(var(--stuck) + 8px); } /* nothing 
 .m-add { white-space: nowrap; }
 .m-add.in { border-color: var(--accent); color: var(--accent); font-weight: 600; }
 
-.m-table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+/* position: what is placed absolutely in the table (.sr-only texts) scrolls with it instead of widening the page */
+.m-table-wrap { position: relative; overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
 .m-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .m-table th, .m-table td { padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
 .m-table tr:last-child td, .m-table tbody tr:last-child th { border-bottom: 0; }
