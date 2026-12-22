@@ -136,6 +136,7 @@ const ERROR_TEXTS = {
   source_disconnected: "mDisconnectedLong",
   not_cached: "mNotCached",
   index_outdated: "mIndexOutdated",
+  file_missing: "mFileMissing",
   device_busy: "mDeviceBusy",
   device_error: "mDeviceError",
   cache_locked: "mCacheLocked",

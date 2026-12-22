@@ -89,6 +89,7 @@ UNPLUGGED_AFTER = 2    # looks in a row without a source: one can fail while the
 SOURCE_GONE = "source_disconnected"  # error codes of a run or job, translated by the UI
 DEVICE_FAILED = "device_error"
 INDEX_OUTDATED = "index_outdated"
+FILE_MISSING = "file_missing"      # the indexed file is not there any more (an IndexOutdatedError, too)
 DATA_DRIVE_FULL = "data_drive_full"
 DEVICE_ERRORS = 20     # files in a row the phone fails to deliver: the run ends, it is not about the files
 RETRY_AFTER = (60.0, 300.0, 900.0)   # seconds until such a run is tried again, then not before plugging in
@@ -143,7 +144,12 @@ class SourceGoneError(NotCachedError):
 
 
 class IndexOutdatedError(PreviewError):
-    """The file changed or vanished since it was indexed."""
+    """The file changed or vanished since it was indexed; ``reason`` "file_changed" or "file_missing"."""
+
+    @property
+    def code(self) -> str:
+        """The error code for the page: FILE_MISSING if the file is not there any more, else INDEX_OUTDATED."""
+        return FILE_MISSING if self.reason == FILE_MISSING else INDEX_OUTDATED
 
 
 class WrongKindError(PreviewError):
@@ -1061,7 +1067,7 @@ class FramesJob:
             if not isinstance(exc, CacheLockedError):  # PreviewCache has logged that one
                 log.warning("stills of %s failed", one_line(self.item.path), exc_info=True)
             self.state = "error"
-            self.error_message = (INDEX_OUTDATED if isinstance(exc, IndexOutdatedError)
+            self.error_message = (exc.code if isinstance(exc, IndexOutdatedError)
                                   else getattr(exc, "reason", "") or str(exc) or type(exc).__name__)
         finally:
             if target is not None:
@@ -1077,7 +1083,7 @@ class FramesJob:
             if self.lrv:
                 found = self.manager._beside(phone, self.item, self.item.entry["lrv"])
                 if found is None:
-                    raise IndexOutdatedError("file_missing")
+                    raise IndexOutdatedError(FILE_MISSING)
             with open(target, "xb") as out, closing(phone.dev.read(found.id)) as blocks:
                 for block in blocks:
                     if self._cancel.is_set():
@@ -1238,10 +1244,22 @@ class PreviewManager:
         try:
             st = os.stat(path)
         except OSError:
-            raise IndexOutdatedError("file_missing") from None
+            raise IndexOutdatedError(FILE_MISSING) from None
         mtime = entry["mtime"]
         if st.st_size != entry["size"] or (mtime is not None and abs(st.st_mtime - mtime) > 0.001):
             raise IndexOutdatedError("file_changed")
+
+    @staticmethod
+    @contextmanager
+    def _unless_gone(source):
+        """A local file that is not as indexed, while its whole drive or folder is gone: SourceGoneError,
+        as for a source that is known to be disconnected. Not a missing file."""
+        try:
+            yield
+        except IndexOutdatedError:
+            if not os.path.isdir(source.path):
+                raise SourceGoneError(SOURCE_GONE) from None
+            raise
 
     def _check_space(self, size: int) -> None:
         """InsufficientSpaceError if a transfer does not fit, even without the kept pictures and then
@@ -1657,7 +1675,8 @@ class PreviewManager:
                 self._mtp_view(source, item, key)
             else:
                 path_ = self._local_path(source, item)
-                self._check_unchanged(path_, item.entry)
+                with self._unless_gone(source):
+                    self._check_unchanged(path_, item.entry)
                 self.cache.store(key, lambda out: render_image(path_, VIEW_SIZE, out, keep_profile=True), item.path)
         except _Failed as exc:
             self.cache.set_failure(key, str(exc))
@@ -1796,7 +1815,8 @@ class PreviewManager:
                 result.update(needs_transfer=True, size=size, estimated_seconds=_estimate(size))
                 return result
             else:
-                video = self._stills_source(source, item)
+                with self._unless_gone(source):
+                    video = self._stills_source(source, item)
             try:
                 self._render_frames(item, video)
             except _Failed as exc:

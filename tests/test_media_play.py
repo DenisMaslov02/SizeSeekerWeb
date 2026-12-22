@@ -695,11 +695,12 @@ def test_play_and_open_need_the_custom_header(movies, started):
 def test_changed_and_missing_files(movies, gallery, started):
     client, source = movies
     outdated = {name: (409, "index_outdated") for name in ("GET play", "GET video", "POST open")}
+    missing = {name: (409, "file_missing") for name in outdated}
     gone = {name: (409, "source_disconnected") for name in outdated}
     put(gallery / MOVIE, DATA + b"x")
     assert everything(client, source, MOVIE) == {**outdated, "POST play": (400, "wrong_kind")}
     os.remove(gallery / MOVIE)
-    assert everything(client, source, MOVIE) == {**outdated, "POST play": (400, "wrong_kind")}
+    assert everything(client, source, MOVIE) == {**missing, "POST play": (400, "wrong_kind")}
     os.rename(gallery, gallery.with_name("unplugged"))  # inside tmp_path
     assert everything(client, source, MOVIE) == {**gone, "POST play": (400, "wrong_kind")}  # just now
     client.app.state.media.previews._sources = (-1e9, {})
