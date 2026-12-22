@@ -14,15 +14,16 @@ from .test_ui_texts import MEDIA_JS, texts
 STYLE_CSS = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
 MEDIA_CSS = (STATIC_DIR / "media.css").read_text(encoding="utf-8")
 TRANSFER_JS = (STATIC_DIR / "transfer.js").read_text(encoding="utf-8")
+UI_JS = (STATIC_DIR / "ui.js").read_text(encoding="utf-8")
 
 NODE = shutil.which("node")
 
 OFF_RULE = '.btn.btn:is(:disabled, [aria-disabled="true"])'
 
 
-def function(name: str) -> str:
-    """The source of a function of media.js that stands on its own."""
-    return re.search(rf"^(?:async )?function {name}\(.*?^\}}$", MEDIA_JS, re.DOTALL | re.MULTILINE).group(0)
+def function(name: str, script: str = MEDIA_JS) -> str:
+    """The source of a function of media.js (or of ``script``) that stands on its own."""
+    return re.search(rf"^(?:async )?function {name}\(.*?^\}}$", script, re.DOTALL | re.MULTILINE).group(0)
 
 
 def js(source: str):
@@ -230,6 +231,48 @@ def test_the_list_does_not_widen_the_page():
     assert "position: absolute" in rule(STYLE_CSS, ".sr-only")
     wrap = rule(MEDIA_CSS, ".m-table-wrap")
     assert "overflow-x: auto" in wrap and "position: relative" in wrap
+
+
+# ---------------------------------------------------------------- the path in the top bar
+CRUMBS = """
+    const t = (key, values) => values.path;
+    const GAP = 6, ROOM = ROOM_;
+    const order = []; // the nodes of the path in the order of the page, side by side
+    const rectOf = (n) => {
+      let x = 0;
+      for (const m of order) {
+        if (m.hidden) continue;
+        if (m === n) return { left: x, right: x + m.w, width: m.w };
+        x += m.w + GAP;
+      }
+      return { left: 0, right: 0, width: 0 };
+    };
+    const node = (w) => { const n = { w, hidden: false, setAttribute(key, value) { this[key] = value; }, getBoundingClientRect: () => rectOf(n) }; order.push(n); return n; };
+    const content = () => { const shown = order.filter((m) => !m.hidden); return shown.reduce((sum, m) => sum + m.w, 0) + GAP * (shown.length - 1); };
+    const crumbs = { classList: { add() {}, remove() {} }, get clientWidth() { return Math.round(ROOM); },
+      get scrollWidth() { return Math.max(Math.round(content()), this.clientWidth); }, getBoundingClientRect: () => ({ left: 0, right: ROOM, width: ROOM }) };
+    const crumbMore = [node(12), node(8)];
+    const widths = WIDTHS_;
+    const crumbParts = widths.map(([text, w], i) => [text, "#" + text, i === widths.length - 1 ? [node(w)] : [node(w), node(8)]]);
+    FIT_
+    fitCrumbs();
+    done({ shown: crumbParts.filter(([, , nodes]) => !nodes[0].hidden).map(([text]) => text), more: !crumbMore[0].hidden, left: crumbMore[0]["aria-label"] ?? null });
+"""
+
+
+def crumbs_in(room: float, widths: list) -> dict:
+    """What fitCrumbs (ui.js) shows of a path in a bar ``room`` pixels wide; widths as the browser lays them out (1/64 px)."""
+    return js(CRUMBS.replace("ROOM_", repr(room)).replace("WIDTHS_", json.dumps(widths)).replace("FIT_", function("fitCrumbs", UI_JS)))
+
+
+def test_the_current_folder_is_not_cut_off_by_a_part_of_a_pixel():
+    path = [["media", 45], ["Kurz", 40], ["Ein_sehr_langer_Ordnername", 810.34375]]
+    assert crumbs_in(1200, path) == {"shown": ["media", "Kurz", "Ein_sehr_langer_Ordnername"], "more": False, "left": None}
+    # "…", "Kurz" and the current folder: as wide as the bar to the pixel, as measured at 1384 px in German
+    assert crumbs_in(902.34375, path) == {"shown": ["Kurz", "Ein_sehr_langer_Ordnername"], "more": True, "left": "media"}
+    # a third of a pixel too wide: scrollWidth and clientWidth are rounded and both say 902; the end of the
+    # current folder would give way to "…", so "Kurz" goes, too
+    assert crumbs_in(902.0, path) == {"shown": ["Ein_sehr_langer_Ordnername"], "more": True, "left": "media › Kurz"}
 
 
 # ---------------------------------------------------------------- folders
