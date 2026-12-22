@@ -94,29 +94,39 @@ let sourcesRequest = null; // the one going on; a page opened again meanwhile wa
 /** Keeps the phones behind the drives up to date while the page is shown; everything else stays as it is. */
 async function watchPhones(token, list, none) {
   const cards = new Map(); // source id -> { li, facts }
+  let results = []; // the finished scans of phones (the server keeps them in memory)
   while (token === renderToken) {
     sourcesRequest ??= api("GET", "/api/media/sources").catch(() => null).finally(() => (sourcesRequest = null));
-    const sources = await sourcesRequest;
+    const [sources, scans] = await Promise.all([sourcesRequest, api("GET", "/api/phone-scans").catch(() => null)]);
     if (token !== renderToken) return;
-    if (sources) showPhones(sources.filter((s) => s.type === "mtp" && s.connected), cards, list, none);
+    results = scans ?? results; // no answer this time: what was known stays
+    if (sources) showPhones(sources.filter((s) => s.type === "mtp" && s.connected), cards, list, none, results);
     await new Promise((resolve) => setTimeout(resolve, PHONES_MS));
   }
 }
 
-function showPhones(phones, cards, list, none) {
-  const ids = new Set(phones.map((p) => p.id));
+/**
+ * The connected phones, and behind them those unplugged that have a scan result (in the order of the results).
+ * A tile that is there keeps its place and its link when its phone is unplugged or plugged in again.
+ */
+function showPhones(phones, cards, list, none, results = []) {
+  const shown = new Map(phones.map((p) => [p.id, p]));
+  for (const r of results) {
+    if (!shown.has(r.source)) shown.set(r.source, { id: r.source, name: r.root, connected: false, finished_at: r.finished_at });
+  }
   for (const [id, { li }] of cards) {
-    if (ids.has(id)) continue;
+    if (shown.has(id)) continue;
     if (li.contains(document.activeElement)) view.focus({ preventScroll: true });
     li.remove();
     cards.delete(id);
   }
-  for (const phone of phones) {
-    const facts = JSON.stringify([phone.name, phone.free, phone.total]);
+  for (const phone of shown.values()) {
+    const facts = JSON.stringify(phone.connected ? [phone.name, phone.free, phone.total] : ["offline", phone.name, phone.finished_at]);
     const known = cards.get(phone.id);
     if (known?.facts === facts) continue;
-    const li = phoneCard(phone);
+    const li = phone.connected ? phoneCard(phone) : offlinePhoneCard(phone);
     if (known) {
+      known.li.firstChild.className = li.firstChild.className; // greyed or not
       known.li.firstChild.replaceChildren(...li.firstChild.childNodes); // the link stays, and the focus with it
       known.facts = facts;
     } else {
@@ -156,6 +166,13 @@ function driveSpace(used, free, total) {
 function phoneCard({ id, name, free, total }) {
   const known = total && free != null; // not while the phone is locked
   return driveCard(phoneHref(id, ""), "phone", t("mTypePhone"), name, known ? driveSpace(total - free, free, total) : null);
+}
+
+/** A phone that is not plugged in, but was scanned: greyed like a source of the gallery, it opens the last result. */
+function offlinePhoneCard({ id, name, finished_at: at }) {
+  const li = driveCard(phoneHref(id, ""), "phone", t("mTypePhone"), name, el("span", { class: "drive-meta" }, t("phoneOfflineCard", { time: formatTime(at) })));
+  li.firstChild.classList.add("offline");
+  return li;
 }
 
 /** A folder of the scan of a phone: its path is relative to the phone ("" = the phone itself). */
