@@ -221,3 +221,14 @@ python -m pytest
 ## License
 
 [MIT](LICENSE)
+
+### pi-heif (HEIC/HEIF pictures)
+
+Pillow cannot read HEIC/HEIF pictures by itself. SizeSeekerWeb uses **pi-heif 1.4.0** (BSD-3-Clause), a decoder
+only: it cannot write HEIC/HEIF and has no encoder (unlike pillow-heif, whose wheels contain the GPL encoder x265).
+Its Windows wheel brings libheif 1.23.0 and the HEVC decoder libde265 1.1.1 (both LGPL v3) and the MinGW runtime
+(GCC 16.1.0 runtime, GPL v3 with the GCC Runtime Library Exception; winpthreads, MIT), all as separate DLLs that the
+installer puts unchanged into `_internal`. Their license texts, the source code links and which DLL is which are in
+`_internal\licenses\pi-heif\` (`README.txt` there), taken from `packaging\licenses\pi-heif\` and from the wheel.
+`pyproject.toml` pins the version; the build stops if pi-heif or one of its DLLs is missing. Without pi-heif (from
+source) the app works as before, only HEIC/HEIF pictures get no previews.

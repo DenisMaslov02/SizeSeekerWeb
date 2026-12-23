@@ -24,6 +24,25 @@ a = Analysis(
     excludes=["tkinter", "unittest", "pytest"],
     noarchive=False,
 )
+
+# HEIC/HEIF pictures (media_preview): the analysis brings pi-heif, its pyd and the DLLs it loads. The build stops if
+# one of them is missing. The licences of pi-heif and of these libraries go to licenses/pi-heif, see the README.txt
+# there (packaging/licenses/pi-heif).
+import importlib.metadata
+
+try:
+    PI_HEIF = importlib.metadata.distribution("pi-heif")
+except importlib.metadata.PackageNotFoundError:
+    raise SystemExit("pi-heif is not installed - pip install -e .[dev]") from None
+bundled = {Path(dest).name.lower() for dest, _source, _kind in a.binaries}
+heif_binaries = [f.name for f in PI_HEIF.files if f.suffix.lower() in (".pyd", ".dll")]
+heif_missing = [name for name in heif_binaries if name.lower() not in bundled]
+if not heif_binaries or heif_missing:
+    raise SystemExit(f"the build lacks pi-heif's {', '.join(heif_missing) or 'binaries'}")
+heif_licenses = [Path(PI_HEIF.locate_file(f)) for f in PI_HEIF.files if f.parent.name == "licenses"]
+heif_licenses += sorted((ROOT / "packaging" / "licenses" / "pi-heif").glob("*.txt"))
+a.datas += [(f"licenses/pi-heif/{path.name}", str(path), "DATA") for path in heif_licenses]
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
