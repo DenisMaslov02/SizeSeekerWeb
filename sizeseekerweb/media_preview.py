@@ -60,6 +60,25 @@ from .system import one_line
 
 log = logging.getLogger(__name__)
 
+
+def _heif_decoder() -> str | None:
+    """Teaches Pillow HEIC/HEIF with pi-heif (a decoder only); which one it is, None without it.
+
+    Without pi-heif, or if its DLLs do not load, HEIC/HEIF pictures get no previews, as before 1.3.1.
+    """
+    try:
+        import pi_heif
+        libheif = pi_heif.libheif_version()  # loads the decoder: fails here, not with the first picture
+    except (ImportError, OSError) as exc:
+        log.warning("HEIC/HEIF pictures get no previews: %s", one_line(str(exc)))
+        return None
+    pi_heif.register_heif_opener()
+    decoder = f"pi-heif {pi_heif.__version__}, libheif {libheif}"
+    log.info("HEIC/HEIF pictures: %s", decoder)
+    return decoder
+
+
+HEIF_DECODER = _heif_decoder()
 THUMB_SIZE = 320       # tiles: longest side in pixels
 VIEW_SIZE = 1600       # large view of an image
 FULL_SIZE = 8192       # an image for zooming in, unless the original itself is sent
@@ -423,6 +442,12 @@ def _rgb_profile(img: Image.Image) -> bytes | None:
 # pictures made before are not sent any more (they go with the next clearing of the cache).
 # "view" 2: with the colour profile, like the picture for zooming in that takes its place.
 KIND_VERSIONS = {"view": 2}
+# Before 1.3.1 there was no decoder for HEIC/HEIF: every tile and large view made of such a file failed and was
+# remembered so, under its key. With the decoder these pictures get new keys and are made. The tile of one on a
+# phone keeps its key: it is the phone's own thumbnail, which never needed the decoder, so the tiles it gave stay,
+# and so do the failures the phone was the cause of. Pictures for zooming in are never remembered as failed.
+HEIF_EXTENSIONS = (".heic", ".heif")
+HEIF_KINDS = ("thumb", "view")
 
 
 def cache_key(source_id: str, path: str, size: int, mtime: float | None, kind: str) -> str:
@@ -430,8 +455,17 @@ def cache_key(source_id: str, path: str, size: int, mtime: float | None, kind: s
     fields = [source_id, path, size, mtime, kind]
     if kind in KIND_VERSIONS:
         fields.append(KIND_VERSIONS[kind])
+    if _decoded_heif(source_id, path, kind):
+        fields.append("heif")
     raw = json.dumps(fields)
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:40]
+
+
+def _decoded_heif(source_id: str, path: str, kind: str) -> bool:
+    """Is it a picture of a HEIC/HEIF file the decoder makes? Without one it stays as before, see HEIF_KINDS."""
+    if not HEIF_DECODER or kind not in HEIF_KINDS or os.path.splitext(path)[1].lower() not in HEIF_EXTENSIONS:
+        return False
+    return kind != "thumb" or not source_id.startswith("mtp-")  # mtp-: a phone, see media_sources.MtpSource
 
 
 # ---------------------------------------------------------------- cache
