@@ -90,6 +90,7 @@ FRAME_COUNT = 6
 JPEG_QUALITY = 85
 TOOL_TIMEOUT = 60      # seconds per ffmpeg call
 PROBE_TIMEOUT = 30     # seconds per ffprobe / "ffmpeg -version" call
+TOOLS_AGAIN = 300.0    # seconds until ffmpeg that was found but did not run is looked for again
 FRAMES_TIMEOUT = 180   # all stills of one local video together, without the time they waited in the background
 REQUEST_REST = 1.0     # seconds after the last request until stills are made in the background again
 PLAYING_REST = 5.0     # the same after a video was sent: the browser gets a long one piece by piece
@@ -1177,6 +1178,9 @@ class PreviewManager:
         self.cache = PreviewCache(media.base / "cache")
         self.auto = auto
         self._tools = tools
+        self._tools_lock = threading.Lock()  # one look for ffmpeg at a time, see tools
+        self._tools_due = math.inf           # when to look for it again: given tools stay as they are
+        self._tools_looking = False          # in the background right now
         self._run_tool = runner or run_tool
         self.run: PreviewRun | None = None
         self.job: FramesJob | None = None
@@ -1207,10 +1211,41 @@ class PreviewManager:
     # -- helpers
     @property
     def tools(self) -> Tools:
-        with self._lock:
-            if self._tools is None:
-                self._tools = find_tools()
+        """ffmpeg and ffprobe, looked for when they are first needed. Once found, they stay.
+
+        ffmpeg that was found but did not run ("-version" failed or took longer than
+        PROBE_TIMEOUT: a busy drive or a virus scanner, perhaps) is looked for again
+        TOOLS_AGAIN seconds later, in the background, so that nobody waits for it. If
+        there is no ffmpeg at all, it is not looked for again until the next start.
+        """
+        with self._tools_lock:  # not the lock of the previews: the look may take PROBE_TIMEOUT
+            if self._tools is None:  # the first look: whoever needs ffmpeg waits for it
+                self._tools, self._tools_due = self._look_for_tools()
+            elif not self._tools_looking and self.clock() >= self._tools_due:
+                self._tools_looking = True
+                threading.Thread(target=self._look_again, daemon=True, name="sizeseeker-ffmpeg").start()
             return self._tools
+
+    def _look_for_tools(self) -> tuple[Tools, float]:
+        """find_tools(), and when to look again: never, unless it found ffmpeg that did not run."""
+        asked = []
+
+        def version(ffmpeg: str):
+            asked.append(ffmpeg)
+            return ffmpeg_version(ffmpeg)
+
+        tools = find_tools(version=version)
+        return tools, (self.clock() + TOOLS_AGAIN if asked and not tools.available else math.inf)
+
+    def _look_again(self) -> None:
+        """The look for ffmpeg in the background, see :attr:`tools`."""
+        tools, due = self._tools, self.clock() + TOOLS_AGAIN
+        try:
+            tools, due = self._look_for_tools()
+        except Exception:  # noqa: BLE001 - the next look may work
+            log.warning("could not look for ffmpeg", exc_info=True)
+        with self._tools_lock:
+            self._tools, self._tools_due, self._tools_looking = tools, due, False
 
     def _source(self, source_id: str):
         stamp, sources = self._sources
@@ -2362,8 +2397,8 @@ class PreviewManager:
         None while that is not possible: the source is being made or waits for it, a run makes the
         tiles of another one, or the source is being indexed or has no index.
 
-        Asked for all the time by the open page: the whole index is only read when it is new or
-        the cache was cleared, the cache only when something was added to it. Never looks for
+        Asked for all the time by the open page: the whole index is only read when it is new, the
+        cache was cleared or ffmpeg was found, the cache only when something was added to it. Never looks for
         the source itself, so whether it is connected is for the caller to know.
         """
         if not self._can_start(source_id):
@@ -2374,15 +2409,16 @@ class PreviewManager:
                 self._open.pop(source_id, None)
                 return None
             clears, changes = self.cache.clears, self.cache.changes  # before looking
+            ffmpeg = self.tools.available  # what can be made, if it is found later (see tools)
             known = self._open.get(source_id)
-            if known is not None and known[0] == (index, clears):
+            if known is not None and known[0] == (index, clears, ffmpeg):
                 _, seen, tiles, stills = known
             else:
                 seen, source_type = None, self.media.indexed_type(source_id)
                 tiles, stills = self._wanted(source_id, source_type) if source_type else (set(), {})
             if (tiles or stills) and seen != changes:
                 tiles, stills = self._without(tiles, stills, self.cache.keys(), self.cache.failures())
-            self._open[source_id] = ((index, clears), changes, tiles, stills)
+            self._open[source_id] = ((index, clears, ffmpeg), changes, tiles, stills)
             return len(tiles), len(stills)
 
     def wait(self, timeout: float = 60) -> None:

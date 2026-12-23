@@ -369,6 +369,146 @@ def test_without_ffmpeg_videos_have_no_preview_but_images_do(local):
     assert previews.thumb(source_id, "DCIM/Camera/20250131_142205.jpg")
 
 
+def ffmpeg_that_answers(monkeypatch, tmp_path, *answers) -> list[str]:
+    """The app finds ffmpeg in a folder of its own. Its ``-version`` gives ``answers`` one after the
+    other and the last one from then on (None: it does not run). Returns the programs asked, one per look."""
+    folder = fake_exes(tmp_path / "found")
+    monkeypatch.setattr(media_preview, "tool_dirs", lambda: [("repo", folder)])
+    looks = []
+
+    def version(ffmpeg):
+        looks.append(ffmpeg)
+        return answers[min(len(looks), len(answers)) - 1]
+
+    monkeypatch.setattr(media_preview, "ffmpeg_version", version)
+    return looks
+
+
+def by_name(runner):
+    """``runner`` for tools that were found at a full path: it knows them by their name."""
+    return lambda args, timeout: runner([Path(args[0]).stem, *args[1:]], timeout)
+
+
+def ffmpeg_found(previews, timeout=5.0) -> bool:
+    """Asks for the status until it says ffmpeg is there: it is looked for again in the background."""
+    deadline = time.monotonic() + timeout
+    while not previews.status()["ffmpeg"]:
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def until(condition, timeout=5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def test_ffmpeg_that_did_not_run_once_is_looked_for_again_later(media, gallery, tmp_path, monkeypatch):
+    """A "ffmpeg -version" that failed or took too long once (a busy drive, a virus scanner) was kept until
+    the next start: local sources got no video tiles and stills, and the note "no ffmpeg" stayed."""
+    looks = ffmpeg_that_answers(monkeypatch, tmp_path, None, ("9.1", "LGPL"))
+    previews = PreviewManager(media, runner=by_name(FakeRunner()), auto=False)
+    now = [0.0]
+    previews.clock = lambda: now[0]
+    source_id = index_folder(media, gallery)
+    video = "DCIM/Camera/20240101_080000.mp4"
+    assert previews.status()["ffmpeg"] is False
+    with pytest.raises(FfmpegMissingError):
+        previews.thumb(source_id, video)
+    with pytest.raises(FfmpegMissingError):
+        previews.frames(source_id, video)
+    previews.start(source_id)  # meanwhile a run of all tiles, without those of the videos
+    previews.wait()
+    assert previews.status()["run"]["state"] == "done"
+    item = previews._item(source_id, video)
+    assert not {item.key("thumb"), item.key("frames")} & previews.cache.failures()  # nothing kept of that time
+
+    now[0] += 3600
+    assert ffmpeg_found(previews), looks
+    assert (previews.status()["ffmpeg_version"], len(looks)) == ("9.1", 2)
+    assert previews.thumb(source_id, video)
+    assert previews.frames(source_id, video)["available"] is True
+    now[0] += 24 * 3600
+    assert previews.status()["ffmpeg"] is True and len(looks) == 2  # found, it stays found
+
+
+def test_ffmpeg_is_looked_for_again_now_and_then_one_look_at_a_time_and_nobody_waits(media, tmp_path, monkeypatch):
+    looks = ffmpeg_that_answers(monkeypatch, tmp_path, None)
+    answer, slow = media_preview.ffmpeg_version, threading.Event()
+
+    def version(ffmpeg):
+        result = answer(ffmpeg)
+        if len(looks) == 2:
+            slow.wait(10)  # a "-version" that takes long
+        return result
+
+    monkeypatch.setattr(media_preview, "ffmpeg_version", version)
+    previews = PreviewManager(media, auto=False)
+    now = [0.0]
+    previews.clock = lambda: now[0]
+    for _ in range(3):
+        assert previews.status()["ffmpeg"] is False
+    now[0] += media_preview.TOOLS_AGAIN - 1
+    assert previews.status()["ffmpeg"] is False and len(looks) == 1  # not at every request
+    now[0] += 1
+    assert previews.status()["ffmpeg"] is False
+    assert until(lambda: len(looks) == 2)
+    for _ in range(3):  # answered while the look goes on, which holds up nothing else either
+        assert previews.status()["ffmpeg"] is False and previews._tools_looking
+    assert previews._lock.acquire(timeout=5)
+    previews._lock.release()
+    assert len(looks) == 2  # one look at a time
+    slow.set()
+    assert until(lambda: not previews._tools_looking)
+    now[0] += media_preview.TOOLS_AGAIN - 1  # from the end of the last look
+    assert previews.status()["ffmpeg"] is False and len(looks) == 2
+    now[0] += 1
+    previews.status()
+    assert until(lambda: len(looks) == 3)
+
+
+def test_once_ffmpeg_is_found_the_previews_of_videos_count_as_missing_again(media, gallery, tmp_path, monkeypatch):
+    """What could be made was worked out without ffmpeg and kept until the index or the cache changed: the
+    page did not offer to make the tiles and stills of the videos."""
+    ffmpeg_that_answers(monkeypatch, tmp_path, None, ("9.1", "LGPL"))
+    previews = PreviewManager(media, runner=by_name(FakeRunner()), auto=False)
+    now = [0.0]
+    previews.clock = lambda: now[0]
+    source_id = index_folder(media, gallery)
+    missing = previews.status(source_id)["missing"]
+    assert (missing["tiles"], missing["stills"]) == (3, 0)  # the THM gives a tile without ffmpeg
+    now[0] += 3600
+    assert ffmpeg_found(previews)
+    missing = previews.status(source_id)["missing"]
+    assert (missing["tiles"], missing["stills"]) == (5, 3)
+
+
+def test_without_any_ffmpeg_it_is_not_looked_for_again(media, tmp_path, monkeypatch):
+    """As before: only ffmpeg that was there but did not run may work a little later."""
+    real, looks = media_preview.find_tools, []
+
+    def find(**kwargs):
+        looks.append(kwargs)
+        return real([("repo", tmp_path / "nothing")], which=lambda name: None, **kwargs)
+
+    monkeypatch.setattr(media_preview, "find_tools", find)
+    previews = PreviewManager(media, auto=False)
+    now = [0.0]
+    previews.clock = lambda: now[0]
+    assert previews.status()["ffmpeg"] is False
+    now[0] += 24 * 3600
+    assert previews.status()["ffmpeg"] is False
+    for thread in threading.enumerate():
+        if thread.name == "sizeseeker-ffmpeg":
+            thread.join(5)
+    assert len(looks) == 1
+
+
 # ---------------------------------------------------------------- cache
 def test_changed_file_needs_a_new_index_and_gets_a_new_key(local, gallery):
     previews, source_id = local
