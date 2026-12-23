@@ -296,12 +296,11 @@ def run_tool(args: list[str], timeout: float,
     """
     flags = CREATE_NO_WINDOW | (BELOW_NORMAL_PRIORITY_CLASS if stop is not None else 0)
     try:
-        with subprocess.Popen(
+        with child_job.tied(subprocess.Popen)(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=flags if os.name == "nt" else 0,
         ) as process:
             try:
-                child_job.tie(process)
                 stdout, stderr = _output(process, timeout, stop)
             except (subprocess.TimeoutExpired, ToolStopped):
                 process.kill()
