@@ -118,16 +118,21 @@ This creates `dist\SizeSeekerWeb\` (PyInstaller, no console window) and `dist\Si
 ### ffmpeg (video previews)
 
 The media gallery uses **ffmpeg/ffprobe** for video tiles, durations and stills. The installer bundles a pinned
-**LGPL** build (no `--enable-gpl`, no `--enable-nonfree`) for win64 from
+**LGPL** "shared" build (no `--enable-gpl`, no `--enable-nonfree`) for win64 from
 [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) (formerly BtbN/FFmpeg-Builds):
-release `autobuild-2026-11-30-12-45`, archive `ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip` (FFmpeg 9.1 branch,
-commit `b19b76de55`). FFmpeg is licensed under the LGPL v3 (`--enable-version3`); its license text ships as
-`ffmpeg\LICENSE.txt` next to the executables, and the source code is available from <https://ffmpeg.org/> and the
-FFmpeg-Builds release above. ffmpeg runs as a separate program; SizeSeekerWeb only calls it.
+release `autobuild-2026-11-30-12-45`, archive `ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip` (FFmpeg 9.1
+branch, commit `b19b76de55`). Shared means two small programs, `ffmpeg.exe` and `ffprobe.exe`, and the FFmpeg
+libraries they both load: `avcodec-63.dll`, `avdevice-63.dll`, `avfilter-12.dll`, `avformat-63.dll`, `avutil-61.dll`,
+`swresample-7.dll` and `swscale-10.dll`, all in the `ffmpeg` folder of the app. FFmpeg is licensed under the LGPL v3
+(`--enable-version3`); its license text ships as `ffmpeg\LICENSE.txt` next to the programs, and the source code is
+available from <https://ffmpeg.org/> and the FFmpeg-Builds release above. ffmpeg runs as a separate program;
+SizeSeekerWeb only calls it.
 
-`packaging\build.ps1` downloads that archive, checks its SHA256 (the build stops on a mismatch), and extracts
-`ffmpeg.exe`, `ffprobe.exe` and `LICENSE.txt` into `packaging\ffmpeg\` (not in git; skipped when the pinned version is
-already there). Version, file name and checksum are constants at the top of the script.
+`packaging\build.ps1` downloads that archive, checks its SHA256 (the build stops on a mismatch), and extracts the two
+programs, the seven DLLs and `LICENSE.txt` into an emptied `packaging\ffmpeg\` (not in git; skipped when the pinned
+version is already there completely). Nothing else of the archive is bundled (no `ffplay.exe`, no `lib`, `include` or
+`doc`). Version, file name, checksum and the list of files are constants at the top of the script; the list is also
+`FFMPEG_FILES` in `packaging\sizeseekerweb.spec`.
 
 **Developers:** run `powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -FfmpegOnly` once; the app finds
 `packaging\ffmpeg\` when run from source. Otherwise ffmpeg/ffprobe on `PATH` are used. Without any ffmpeg the app works
