@@ -1,3 +1,4 @@
+import logging
 import os
 import shutil
 import sqlite3
@@ -387,6 +388,44 @@ def test_waiting_ends_only_when_the_file_of_a_failed_run_is_gone(tmp_path, monke
     media.wait()
     assert media.status()["build"]["state"] == "error"
     assert not (media.base / phone.id / "index.sqlite.new").exists()
+
+
+def test_an_unfinished_file_that_cannot_be_removed_is_in_the_log_and_does_no_harm(tmp_path, monkeypatch, caplog):
+    """Its removal failed without a word. The file never counts as an index, the next run removes it first."""
+    class Breaks(FakeMtpSource):
+        broken = True
+
+        def walk(self, cancel=None, progress=None, want=None):
+            if self.broken:
+                yield FolderListing("")
+                raise OSError("device gone")
+            yield from super().walk(cancel, progress, want)
+
+    phone = Breaks([FolderListing("", None, [FileItem("a.jpg", 10, MTIME, "o1")])])
+    media = MediaIndexManager(tmp_path / "data", phone_registry(tmp_path, [phone]))
+    unfinished = media.base / phone.id / "index.sqlite.new"
+    real = os.remove
+
+    def remove(path):
+        if os.path.abspath(path) == str(unfinished):
+            raise PermissionError(13, "held by a virus scanner", str(path))
+        real(path)
+
+    monkeypatch.setattr(media_index.os, "remove", remove)
+    with caplog.at_level(logging.WARNING, logger="sizeseekerweb.media_index"):
+        media.start(phone.id)
+        media.wait()
+    assert media.status()["build"]["state"] == "error" and unfinished.exists()
+    said = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and str(unfinished) in r.getMessage()]
+    assert len(said) == 1 and "held by a virus scanner" in said[0], caplog.text
+    assert media.indexed_ids() == [] and [s["index"] for s in media.sources()] == [None]
+
+    monkeypatch.setattr(media_index.os, "remove", real)
+    phone.broken = False
+    media.start(phone.id)
+    media.wait()
+    assert media.status()["build"]["state"] == "done" and not unfinished.exists()
+    assert media.indexed_ids() == [phone.id] and media.sources()[0]["index"]["files"] == 1
 
 
 def test_manager_construction_touches_nothing(tmp_path):

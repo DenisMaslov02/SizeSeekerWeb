@@ -377,8 +377,10 @@ class MediaIndexManager:
                 if build.state != "done":
                     try:
                         os.remove(build.target)  # our own unfinished file in the data dir
-                    except OSError:
+                    except FileNotFoundError:  # the run did not get as far as creating it
                         pass
+                    except OSError as exc:  # it never counts as an index, and the next run removes it first
+                        log.warning("unfinished media index %s not removed: %s", build.target, exc)
                     return
                 with self._read_lock:
                     os.replace(build.target, build.target.with_name(INDEX_FILE))  # data dir only
