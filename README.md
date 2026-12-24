@@ -25,7 +25,9 @@ It is the web successor of [SizeSeeker](https://github.com/DenisMaslov02/sizesee
   or move them with every copy checked – see [below](#media-gallery)
 - **Drive overview** with free/used space for every drive, **"Scan all"** to pre-scan all local disks one
   after another (folders then open instantly), and an option to do that automatically whenever the app starts –
-  handy for slow HDDs
+  handy for slow HDDs. Phones connected by USB are listed there too; a phone with a finished scan keeps its tile
+  when it is unplugged, greyed with "Not connected · As of" and the time of the scan, and its result can still be
+  browsed until the app ends (results of up to four phones are kept in memory).
 - **Background scan** with live progress (folders, files, size, elapsed time) and cancel
 - **Instant browsing** after the scan: sizes and share of every folder and file
 - **Treemap** of the current folder – click a tile to open that folder
@@ -123,9 +125,9 @@ The media gallery uses **ffmpeg/ffprobe** for video tiles, durations and stills.
 release `autobuild-2026-11-30-12-45`, archive `ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip` (FFmpeg 9.1
 branch, commit `b19b76de55`). Shared means two small programs, `ffmpeg.exe` and `ffprobe.exe`, and the FFmpeg
 libraries they both load: `avcodec-63.dll`, `avdevice-63.dll`, `avfilter-12.dll`, `avformat-63.dll`, `avutil-61.dll`,
-`swresample-7.dll` and `swscale-10.dll`, all in the `ffmpeg` folder of the app. FFmpeg is licensed under the LGPL v3
-(`--enable-version3`); its license text ships as `ffmpeg\LICENSE.txt` next to the programs, and the source code is
-available from <https://ffmpeg.org/> and the FFmpeg-Builds release above. ffmpeg runs as a separate program;
+`swresample-7.dll` and `swscale-10.dll`, all in `_internal\ffmpeg\` of the app. FFmpeg is licensed under the LGPL v3
+(`--enable-version3`); its license text ships as `_internal\ffmpeg\LICENSE.txt` next to the programs, and the source
+code is available from <https://ffmpeg.org/> and the FFmpeg-Builds release above. ffmpeg runs as a separate program;
 SizeSeekerWeb only calls it.
 
 `packaging\build.ps1` downloads that archive, checks its SHA256 (the build stops on a mismatch), and extracts the two
@@ -157,7 +159,8 @@ skipped when none is found.
   under `%LOCALAPPDATA%\SizeSeekerWeb\index`. Searching memory-maps those files and uses `bytes.find` on the
   lowercased names. Measured on a PC with five disks: 5.07 million entries, built in 5.5 minutes, 381 MB on disk,
   searches in 3–150 ms. The index is only rebuilt when you click "Re-index"; the old one stays searchable until
-  the new one is complete. Uninstalling removes it.
+  the new one is complete. Uninstalling removes it. An unfinished index, left when the app ended during indexing,
+  is removed at the next start.
 - Symlinks and junctions are not followed, so nothing is counted twice.
 - Sizes are logical file sizes. Folders without read permission are skipped and reported.
 
@@ -165,7 +168,9 @@ skipped when none is found.
 
 The server listens on `127.0.0.1` only. Requests must carry a `Host` header for that address (protects against
 DNS rebinding), and every state-changing request needs a custom header that other websites cannot send – so a
-web page you visit cannot start scans or open Explorer windows. A strict Content Security Policy is set.
+web page you visit cannot start scans or open Explorer windows. A strict Content Security Policy is set, and
+`Cross-Origin-Resource-Policy: same-origin` keeps other web pages from embedding the app's pictures, videos and
+scripts.
 
 ## API
 
@@ -227,8 +232,8 @@ python -m pytest
 Pillow cannot read HEIC/HEIF pictures by itself. SizeSeekerWeb uses **pi-heif 1.4.0** (BSD-3-Clause), a decoder
 only: it cannot write HEIC/HEIF and has no encoder (unlike pillow-heif, whose wheels contain the GPL encoder x265).
 Its Windows wheel brings libheif 1.23.0 and the HEVC decoder libde265 1.1.1 (both LGPL v3) and the MinGW runtime
-(GCC 16.1.0 runtime, GPL v3 with the GCC Runtime Library Exception; winpthreads, MIT), all as separate DLLs that the
-installer puts unchanged into `_internal`. Their license texts, the source code links and which DLL is which are in
-`_internal\licenses\pi-heif\` (`README.txt` there), taken from `packaging\licenses\pi-heif\` and from the wheel.
-`pyproject.toml` pins the version; the build stops if pi-heif or one of its DLLs is missing. Without pi-heif (from
-source) the app works as before, only HEIC/HEIF pictures get no previews.
+(GCC 16.1.0 runtime, GPL v3 with the GCC Runtime Library Exception; winpthreads, MIT and BSD-3-Clause), all as
+separate DLLs that the installer puts unchanged into `_internal`. Their license texts, the source code links and which
+DLL is which are in `_internal\licenses\pi-heif\` (`README.txt` there), taken from `packaging\licenses\pi-heif\` and
+from the wheel. `pyproject.toml` pins the version; the build stops if pi-heif or one of its DLLs is missing. Without
+pi-heif (from source) the app works as before, only HEIC/HEIF pictures get no previews.
