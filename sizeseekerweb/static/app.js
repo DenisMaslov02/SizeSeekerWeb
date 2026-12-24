@@ -882,18 +882,31 @@ function showFolder(data, token, place = DRIVE) {
   const tabLargest = el("button", { type: "button", role: "tab", id: "tab-largest" }, t("tabLargest"));
   const panel = el("div", { class: "tab-panel", role: "tabpanel" });
 
+  const tabs = [[tabContents, "contents"], [tabLargest, "largest"]];
   const selectTab = (name) => {
     ui.tab = name;
-    tabContents.setAttribute("aria-selected", String(name === "contents"));
-    tabLargest.setAttribute("aria-selected", String(name === "largest"));
+    for (const [tab, key] of tabs) {
+      tab.setAttribute("aria-selected", String(name === key));
+      tab.setAttribute("tabindex", name === key ? "0" : "-1"); // Tab reaches the chosen one, the arrow keys the other
+    }
     panel.setAttribute("aria-labelledby", name === "contents" ? "tab-contents" : "tab-largest");
     if (name === "contents") renderContents(panel, data, place);
     else renderLargest(panel, data, token, place);
   };
   tabContents.addEventListener("click", () => selectTab("contents"));
   tabLargest.addEventListener("click", () => selectTab("largest"));
+  // as in the ARIA pattern for tabs: the arrow keys (round), Home and End choose a tab and focus it
+  const onKey = (event) => {
+    const at = tabs.findIndex(([tab]) => tab === event.target);
+    const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: tabs.length - 1 }[event.key];
+    if (at < 0 || to === undefined || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return; // Alt+Left: back in the browser
+    event.preventDefault();
+    const [tab, key] = tabs[(to + tabs.length) % tabs.length];
+    tab.focus();
+    if (key !== ui.tab) selectTab(key);
+  };
 
-  setView(header, offline, warning, hidden, treemapBox, el("div", { class: "tabs", role: "tablist" }, tabContents, tabLargest), panel);
+  setView(header, offline, warning, hidden, treemapBox, el("div", { class: "tabs", role: "tablist", onkeydown: onKey }, tabContents, tabLargest), panel);
   drawTreemap(treemapBox, data.entries, place, data.hidden > 0 ? [{ kind: "hidden", name: t("phoneHidden"), size: data.hidden }] : []);
   selectTab(ui.tab);
 }

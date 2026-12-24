@@ -1,4 +1,4 @@
-"""Where the focus goes by keyboard after switching the language.
+"""Where the focus goes by keyboard: after switching the language, and in the tabs of a folder.
 
 The parts run as they are in app.js, by node, in a small DOM of their own that keeps the focus as the browser does in
 the end: what is removed, hidden or switched off has lost it to <body>, and focus() does nothing on such an element or
@@ -194,3 +194,46 @@ def test_the_focus_stays_on_the_language_button_that_was_used():
         done(seen);""")
     assert seen == [[hash, "#view", ["button EN", "en", "true"], ["button DE", "de", "true"]]
                     for hash in ("#/", "#/folder/C%3A%5C", "#/phone/mtp-1/", "#/duplicates", "#/media", "#/media/distribute")]
+
+
+# ---------------------------------------------------------------- tabs
+def test_the_arrow_keys_choose_the_tab_of_a_folder():
+    """As in the ARIA pattern for tabs: arrows (round), Home and End choose a tab and focus it; Tab reaches the chosen one."""
+    seen = js(PAGE + r"""
+        const ui = { tab: "contents" }, renderToken = 1, drawn = [];
+        const drawTreemap = () => {}, renderContents = () => drawn.push("contents"), renderLargest = () => drawn.push("largest");
+        const place = { href: (path) => path, canReveal: () => false, rescan: () => {}, texts: { unreadable: "unreadable" } };
+        """ + function(APP_JS, "showFolder") + r"""
+        showFolder({ name: "x", path: "C:\\x", parent: "C:\\", size: 1, files: 1, dirs: 0, errors: 0, hidden: 0, entries: [] }, 1, place);
+        const [contents, largest] = view.querySelectorAll('[role="tab"]');
+        const look = () => [holder(), ui.tab, contents.getAttribute("aria-selected"), largest.getAttribute("aria-selected"),
+                            contents.getAttribute("tabindex"), largest.getAttribute("tabindex"), drawn.splice(0).join()];
+        const seen = [["start", null, ...look()]];
+        contents.focus();
+        for (const key of ["ArrowRight", "ArrowRight", "ArrowLeft", "ArrowLeft", "Home", "End", "End"]) seen.push([key, press(document.activeElement, key), ...look()]);
+        // other keys, and those with Alt or Ctrl (Alt+Left is "back" in the browser), are left to the browser
+        for (const [key, more] of [["ArrowDown", {}], ["Enter", {}], [" ", {}], ["ArrowLeft", { altKey: true }], ["Home", { ctrlKey: true }]]) {
+          seen.push([key, press(document.activeElement, key, more), ...look()]);
+        }
+        contents.focus();
+        await click(contents); // the mouse, or Enter
+        seen.push(["click", null, ...look()]);
+        done(seen);""")
+    contents = ["#tab-contents", "contents", "true", "false", "0", "-1"]
+    largest = ["#tab-largest", "largest", "false", "true", "-1", "0"]
+    assert seen == [
+        ["start", None, "body", "contents", "true", "false", "0", "-1", "contents"],
+        ["ArrowRight", True, *largest, "largest"],
+        ["ArrowRight", True, *contents, "contents"],
+        ["ArrowLeft", True, *largest, "largest"],
+        ["ArrowLeft", True, *contents, "contents"],
+        ["Home", True, *contents, ""],  # chosen already: not drawn again
+        ["End", True, *largest, "largest"],
+        ["End", True, *largest, ""],
+        ["ArrowDown", False, *largest, ""],
+        ["Enter", False, *largest, ""],
+        [" ", False, *largest, ""],
+        ["ArrowLeft", False, *largest, ""],
+        ["Home", False, *largest, ""],
+        ["click", None, *contents, "contents"],
+    ]
