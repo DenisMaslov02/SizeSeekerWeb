@@ -909,7 +909,9 @@ async function poll() {
 
   // previews
   const oldRun = state.previews?.run;
+  const ffmpegNow = prev.ffmpeg && !state.previews?.ffmpeg; // found since the last poll (or this is the first)
   state.previews = prev;
+  if (ffmpegNow) ffmpegFound();
   const run = prev.run;
   const tiling = running(run) && run.stage !== "stills"; // the stills that follow can take hours
   if (running(run)) {
@@ -1277,6 +1279,7 @@ function thumb(source, path, kind, { offline = false, cached = true, onload, ong
     retryJobs.add(job);
     scheduleRetries();
   };
+  job.again = again; // also once ffmpeg is found (see ffmpegFound)
   return { ...pic, again };
 }
 
@@ -1284,6 +1287,7 @@ function thumb(source, path, kind, { offline = false, cached = true, onload, ong
 const retryJobs = new Set();
 let retryTimer = null;
 let retryActive = false;
+const ffmpegJobs = new Set(); // pictures that need ffmpeg, which was not found: they wait for it, see ffmpegFound
 
 function retryLater(job) {
   if (!job.img.isConnected) return; // no longer shown
@@ -1318,6 +1322,7 @@ function nextRetry() {
 async function runRetry() {
   retryTimer = null;
   for (const job of retryJobs) if (!job.img.isConnected) retryJobs.delete(job);
+  for (const job of ffmpegJobs) if (!job.img.isConnected) ffmpegJobs.delete(job);
   const job = nextRetry();
   if (job) {
     retryActive = true;
@@ -1330,11 +1335,21 @@ async function runRetry() {
     } catch (err) {
       if (TEMPORARY_ERRORS.includes(err.code)) retryLater(job);
       else if (err.code === "not_cached" && job.img.isConnected) job.ongiveup?.(); // source unplugged
-      // anything else stays as it is (no_preview, ffmpeg_missing, ...): the symbol remains
+      else if (err.code === "ffmpeg_missing" && job.img.isConnected) ffmpegJobs.add(job); // the symbol remains until then
+      // anything else stays as it is (no_preview, ...): the symbol remains
     }
     retryActive = false;
   }
   scheduleRetries(job ? 0 : RETRY_TICK_MS);
+}
+
+/** The server found ffmpeg after all (it looks again when it was found but did not run): one more try for what needed it. */
+function ffmpegFound() {
+  for (const job of ffmpegJobs) if (job.img.isConnected) job.again();
+  ffmpegJobs.clear();
+  const stills = stillsWithoutFfmpeg;
+  stillsWithoutFfmpeg = null;
+  if (stills?.seq === detailsSeq) stills.again();
 }
 
 /** ``turn``: the picture may have to be made first and waits for its turn (see loadInTurn); names its content. */
@@ -1650,6 +1665,7 @@ function addAllVideos() {
 // What failed for another reason stays as it is.
 const SOURCE_AWAY = ["not_cached", "source_disconnected", "device_error"];
 const untilBack = new Map(); // part of the details ("stills", "image") -> { seq, again }
+let stillsWithoutFfmpeg = null; // { seq, again }: asked for again once ffmpeg is found (see ffmpegFound)
 
 /** ``again`` runs once the source of the details ``seq`` is connected again, unless other details are shown by then. */
 function whenBack(part, seq, again) {
@@ -1824,6 +1840,7 @@ async function loadFrames(sel, box, seq) {
       : null;
     const note = el("p", { class: "m-status-note" }, text);
     fill(box, note, retry);
+    if (err.code === "ffmpeg_missing") stillsWithoutFfmpeg = { seq, again: () => note.isConnected && loadFrames(sel, box, seq) };
     if (SOURCE_AWAY.includes(err.code)) {
       whenBack("stills", seq, () => {
         if (!note.isConnected) return; // the box shows something else by now, e.g. a transfer
