@@ -1099,6 +1099,7 @@ function initLanguage() {
       setLang(b.dataset.lang);
       sync();
       route();
+      b.focus({ preventScroll: true }); // the page is the same in the other language: the focus stays here, not on the page
     }),
   );
   sync();
