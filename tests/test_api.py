@@ -4,7 +4,7 @@ from unittest import mock
 import pytest
 from fastapi.testclient import TestClient
 
-from sizeseekerweb.app import create_app
+from sizeseekerweb.app import CSP, create_app
 from sizeseekerweb.scanner import BIG_FILE_THRESHOLD
 
 from .conftest import PORT, WRITE_HEADERS, scan_and_wait
@@ -177,6 +177,28 @@ def test_cors_preflight_is_not_granted(client):
         headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"},
     )
     assert "access-control-allow-origin" not in r.headers
+
+
+SECURITY_HEADERS = {"content-security-policy": CSP, "x-content-type-options": "nosniff", "x-frame-options": "DENY",
+                    "referrer-policy": "no-referrer", "cross-origin-resource-policy": "same-origin"}
+
+
+def test_other_sites_cannot_embed_answers_of_the_app(client, manager, index, settings, scan_roots):
+    # <img>, <video>, <script> and fonts of a foreign page are loaded without an Origin: the browser refuses them.
+    answers = [client.get("/"), client.get("/static/app.js"), client.get("/static/style.css"),
+               client.get("/static/icon.png"), client.get("/api/version"), client.get("/api/nowhere"),
+               client.get("/api/search", params={"q": ""})]
+    etag = answers[1].headers["etag"]
+    answers.append(client.get("/static/app.js", headers={"If-None-Match": etag}))
+    # The refusals of the middleware get the same headers as every other answer.
+    answers.append(client.post("/api/scans", json={"path": "C:\\"}))
+    answers.append(client.post("/api/index", headers={**WRITE_HEADERS, "Origin": "https://evil.example"}))
+    foreign = TestClient(create_app(PORT, manager, index, settings, scan_roots), base_url=f"http://evil.example:{PORT}")
+    answers.append(foreign.get("/api/version"))
+    assert [r.status_code for r in answers] == [200, 200, 200, 200, 200, 404, 422, 304, 403, 403, 403]
+    for r in answers:
+        assert {key: r.headers.get(key) for key in SECURITY_HEADERS} == SECURITY_HEADERS, (r.request.method, r.url)
+    assert client.app.state.manager.current is None and client.app.state.index.build is None
 
 
 # ---------------------------------------------------------------- API

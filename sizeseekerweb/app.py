@@ -35,6 +35,21 @@ class PathBody(BaseModel):
     path: str
 
 
+def _secured(response):
+    """The headers of every answer, refusals included.
+
+    ``Cross-Origin-Resource-Policy``: a GET of ``<img>``, ``<video>``, ``<script>`` or a font has no
+    Origin and passes the middleware; without it, any web page could show the pictures and videos
+    of the app and so find out which files are in the media index. Our own page is the same origin.
+    """
+    response.headers["Content-Security-Policy"] = CSP
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    return response
+
+
 def _error(status: int, code: str, message: str) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": code, "message": message})
 
@@ -102,23 +117,19 @@ def create_app(port: int, manager: ScanManager | None = None, index: IndexManage
     async def local_only(request: Request, call_next):
         # Blocks DNS rebinding: only requests addressed to our own loopback host.
         if request.headers.get("host", "") not in allowed_hosts:
-            return JSONResponse({"detail": {"code": "forbidden_host"}}, status_code=403)
+            return _secured(JSONResponse({"detail": {"code": "forbidden_host"}}, status_code=403))
         if request.method not in SAFE_METHODS:
             # Other websites can neither send this custom header (it needs a CORS
             # preflight we never allow) nor fake the Origin.
             origin = request.headers.get("origin")
             if request.headers.get(CSRF_HEADER) != "1" or (origin and origin not in allowed_origins):
-                return JSONResponse({"detail": {"code": "forbidden_origin"}}, status_code=403)
+                return _secured(JSONResponse({"detail": {"code": "forbidden_origin"}}, status_code=403))
         response = await call_next(request)
         if request.url.path.startswith("/static/"):
             # Always revalidate (cheap via ETag), otherwise browsers keep the
             # JavaScript of the previous version after an update.
             response.headers["Cache-Control"] = "no-cache"
-        response.headers["Content-Security-Policy"] = CSP
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        return response
+        return _secured(response)
 
     # ------------------------------------------------------------------ API
     @app.get("/api/version")
