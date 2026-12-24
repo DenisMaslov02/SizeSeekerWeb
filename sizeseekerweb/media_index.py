@@ -260,6 +260,27 @@ class MediaIndexManager:
         self._read_lock = threading.Lock()  # no reader may hold the file while it is replaced
         self.on_indexed: Callable[[str], None] | None = None  # called with the source id after a run
         self.previews = None  # media_preview.PreviewManager, registers itself
+        self._discard_unfinished()
+
+    def _discard_unfinished(self) -> None:
+        """The files of runs the app did not outlive (Ctrl+C or "Quit" during one, a crash).
+
+        None counts as an index, and the next run of its source would remove it first anyway.
+        """
+        try:
+            names = os.listdir(self.base)
+        except OSError:  # no media folder yet
+            return
+        for name in names:
+            if not SOURCE_ID.match(name):
+                continue
+            unfinished = self.base / name / (INDEX_FILE + ".new")
+            try:
+                os.remove(unfinished)  # our own unfinished file in the data dir
+            except FileNotFoundError:  # nothing left over
+                pass
+            except OSError as exc:  # the next run of the source removes it first, or says why it cannot
+                log.warning("unfinished media index %s not removed: %s", unfinished, exc)
 
     def _index_file(self, source_id: str) -> Path:
         if not SOURCE_ID.match(source_id):
