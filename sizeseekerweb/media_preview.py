@@ -87,6 +87,7 @@ LARGEST_PICTURE = 205_000_000  # pixels of a JPEG that is still read, see open_p
 SCALED_FORMATS = ("JPEG", "MPO")  # read at a smaller scale (draft); others are always read whole
 FRAME_SIZE = 1280      # video stills
 FRAME_COUNT = 6
+LOOK_BACK = 1.0        # seconds before a still past the last frame in which that frame is looked for
 JPEG_QUALITY = 85
 TOOL_TIMEOUT = 60      # seconds per ffmpeg call
 PROBE_TIMEOUT = 30     # seconds per ffprobe / "ffmpeg -version" call
@@ -349,6 +350,20 @@ def frame_command(ffmpeg: str, source: str, seconds: float, size: int, output: s
     return [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
             "-ss", f"{max(seconds, 0.0):.3f}", "-i", source,
             "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn", "-vf", fit,
+            "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-update", "1", "-y", output]
+
+
+def last_frame_command(ffmpeg: str, source: str, seconds: float, size: int, output: str) -> list[str]:
+    """Like frame_command, but the frame shown at ``seconds``: the last one of the LOOK_BACK seconds up to it.
+
+    Each of them overwrites ``output`` (``-update 1``), so there is one even if ``seconds`` lies past the
+    last frame: a time rounded up, or a short video whose sound goes on longer than its picture.
+    """
+    start = max(seconds - LOOK_BACK, 0.0)
+    fit = f"scale=w='min(iw,{size})':h='min(ih,{size})':force_original_aspect_ratio=decrease"
+    return [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+            "-ss", f"{start:.3f}", "-t", f"{seconds - start + 0.001:.3f}", "-i", source,
+            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", fit,
             "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-update", "1", "-y", output]
 
 
@@ -1362,11 +1377,11 @@ class PreviewManager:
         return seconds if math.isfinite(seconds) and seconds > 0 else None
 
     def _frame(self, item: Item, kind: str, source: str, seconds: float, size: int,
-               timeout: float = TOOL_TIMEOUT, run: PreviewRun | None = None) -> None:
+               timeout: float = TOOL_TIMEOUT, run: PreviewRun | None = None, command=frame_command) -> None:
         tools = self.tools
 
         def render(output):
-            result = self._tool(frame_command(tools.ffmpeg, source, seconds, size, output), timeout, run)
+            result = self._tool(command(tools.ffmpeg, source, seconds, size, output), timeout, run)
             if result is None:
                 raise _TimedOut("ffmpeg timed out")
             if result.returncode != 0:
@@ -1397,7 +1412,18 @@ class PreviewManager:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise _TimedOut("timed out")
-            self._frame(item, f"frame-{i}", source, seconds, FRAME_SIZE, min(TOOL_TIMEOUT, left), run)
+            try:
+                self._frame(item, f"frame-{i}", source, seconds, FRAME_SIZE, min(TOOL_TIMEOUT, left), run)
+            except _TimedOut:
+                raise
+            except _Failed:
+                # Nothing at ``seconds``: it can lie past the last frame (see last_frame_command). Then the
+                # frame shown at that time; only then, so that the stills of all other videos stay as they are.
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise
+                self._frame(item, f"frame-{i}", source, seconds, FRAME_SIZE, min(TOOL_TIMEOUT, left), run,
+                            last_frame_command)
         return duration
 
     # -- stills in the background

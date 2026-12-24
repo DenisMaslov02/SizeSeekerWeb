@@ -32,6 +32,7 @@ from sizeseekerweb.media_preview import (
     find_tools,
     frame_command,
     frame_times,
+    last_frame_command,
     probe_command,
     tile_time,
     tool_dirs,
@@ -160,6 +161,21 @@ def test_frame_command_seeks_before_the_input_and_writes_one_jpeg():
     assert cmd.count(r"J:\DCIM\GX010141.MP4") == 1  # the source is only an input
     assert "-nostdin" in cmd and "-y" in cmd
     assert frame_command("f", "in", -3, 10, "out")[frame_command("f", "in", -3, 10, "out").index("-ss") + 1] == "0.000"
+
+
+def test_last_frame_command_takes_the_frame_shown_at_that_time():
+    cmd = last_frame_command("ffmpeg.exe", r"J:\DCIM\20251028_120156.mp4", 1.095092, 1280, r"C:\data\x.part")
+    assert cmd[0] == "ffmpeg.exe" and cmd[-1] == r"C:\data\x.part"
+    assert cmd.index("-ss") < cmd.index("-t") < cmd.index("-i")
+    # every frame of the second up to 1.095 s (and a little more, for one just at that time), the last one stays
+    assert (cmd[cmd.index("-ss") + 1], cmd[cmd.index("-t") + 1]) == ("0.095", "1.001")
+    assert "-frames:v" not in cmd and cmd[cmd.index("-update") + 1] == "1"
+    assert cmd[cmd.index("-i") + 1] == r"J:\DCIM\20251028_120156.mp4"
+    assert cmd.count(r"J:\DCIM\20251028_120156.mp4") == 1  # the source is only an input
+    assert cmd[cmd.index("-protocol_whitelist") + 1] == "file" and cmd[cmd.index("-c:v") + 1] == "mjpeg"
+    assert "1280" in cmd[cmd.index("-vf") + 1] and "-nostdin" in cmd and "-y" in cmd
+    short = last_frame_command("f", "in", 0.366667, 10, "out")
+    assert (short[short.index("-ss") + 1], short[short.index("-t") + 1]) == ("0.000", "0.368")
 
 
 def test_probe_command():
@@ -353,6 +369,84 @@ def test_failed_stills_are_reported(media, gallery):
     with pytest.raises(NoPreviewError):
         previews.frames(source_id, "DCIM/Camera/20240101_080000.mp4")
     assert not list((media.base / "cache").glob("*.part"))
+
+
+class PastTheEndRunner(FakeRunner):
+    """A video whose last frame starts at ``last`` seconds, like ffmpeg sees it: from just past that on
+    there is nothing to write."""
+
+    def __init__(self, duration, last):
+        super().__init__(duration=duration)
+        self.last = last
+
+    def __call__(self, args, timeout):
+        if args[0] == "ffmpeg" and float(args[args.index("-ss") + 1]) > self.last:
+            self.calls.append(list(args))
+            return subprocess.CompletedProcess(args, 4294967274, b"", b"Nothing was written into output file")
+        return super().__call__(args, timeout)
+
+
+def seeks(runner) -> list[tuple]:
+    """(-ss, -t, -frames:v) of every ffmpeg call, None for what is not there."""
+    def value(c, option):
+        return c[c.index(option) + 1] if option in c else None
+    return [(value(c, "-ss"), value(c, "-t"), value(c, "-frames:v")) for c in runner.calls if c[0] == "ffmpeg"]
+
+
+@pytest.mark.parametrize("duration, last, shown", [
+    (0.4, 11 / 30, ("0.000", "0.368", None)),   # 12 frames at 30 fps: the last still, 11/30 s, rounded up to 0.367
+    (1.194646, 1.066211, ("0.095", "1.001", None)),  # a phone video whose sound is longer: the last still at 1.095 s
+])
+def test_a_short_video_gets_its_stills(media, gallery, duration, last, shown):
+    runner = PastTheEndRunner(duration, last)
+    previews = previews_for(media, FAKE_TOOLS, runner)
+    source_id = index_folder(media, gallery)
+    info = previews.frames(source_id, "DCIM/Camera/20240101_080000.mp4")
+    assert info["available"] is True and info["duration"] == duration
+    for i in range(6):
+        assert image_of(previews.frame(source_id, "DCIM/Camera/20240101_080000.mp4", i)[1]).format == "JPEG"
+    tried = seeks(runner)
+    assert [t[1:] for t in tried[:6]] == [(None, "1")] * 6  # each still as before
+    assert float(tried[5][0]) > last and tried[6] == shown  # past the last frame: the frame shown then
+    assert len(tried) == 7
+
+
+def test_stills_of_other_videos_are_taken_where_they_were(media, gallery):
+    runner = FakeRunner(duration=10.0)
+    previews = previews_for(media, FAKE_TOOLS, runner)
+    source_id = index_folder(media, gallery)
+    assert previews.frames(source_id, "DCIM/Camera/20240101_080000.mp4")["available"] is True
+    # rounded as before, not down (4.166 or 9.166 would be another frame of a 30 fps video): the same stills
+    assert seeks(runner) == [(ss, None, "1") for ss in ["0.833", "2.500", "4.167", "5.833", "7.500", "9.167"]]
+
+
+def test_a_broken_video_is_tried_once_more_at_most(media, gallery):
+    runner = FakeRunner(duration=12.0, returncode=1)
+    previews = previews_for(media, FAKE_TOOLS, runner)
+    source_id = index_folder(media, gallery)
+    with pytest.raises(NoPreviewError):
+        previews.frames(source_id, "DCIM/Camera/20240101_080000.mp4")
+    assert seeks(runner) == [("1.000", None, "1"), ("0.000", "1.001", None)]
+    assert not list((media.base / "cache").glob("*.part"))
+
+
+class SlowRunner(FakeRunner):
+    """ffmpeg never finishes in time."""
+
+    def __call__(self, args, timeout):
+        if args[0] == "ffmpeg":
+            self.calls.append(list(args))
+            return None
+        return super().__call__(args, timeout)
+
+
+def test_a_still_that_timed_out_is_not_tried_again(media, gallery):
+    runner = SlowRunner(duration=0.5)
+    previews = previews_for(media, FAKE_TOOLS, runner)
+    source_id = index_folder(media, gallery)
+    with pytest.raises(NoPreviewError, match="timed out"):
+        previews.frames(source_id, "DCIM/Camera/20240101_080000.mp4")
+    assert seeks(runner) == [("0.042", None, "1")]
 
 
 # ---------------------------------------------------------------- ffmpeg missing
@@ -1254,4 +1348,33 @@ def test_real_ffmpeg_tile_and_stills(media, tmp_path):
     for i in range(6):
         assert image_of(previews.frame(source_id, "clip.mp4", i)[1]).size == (640, 360)
     assert clip.read_bytes() == before and sorted(os.listdir(clip.parent)) == ["clip.mp4"]
+    assert not list((media.base / "cache").glob("*.part"))
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("sound, distinct", [
+    (None, 6),  # 12 frames: the last one starts at 0.36667 s, the last still at 0.367 s
+    (0.6, 4),   # sound 0.2 s longer: the stills at 0.45 and 0.55 s lie past the picture
+])
+def test_real_ffmpeg_stills_of_a_very_short_video(media, tmp_path, sound, distinct):
+    clip = tmp_path / "clips" / "short.mp4"  # a picture of 0.4 s
+    clip.parent.mkdir()
+    audio = [] if sound is None else ["-f", "lavfi", "-i", f"sine=frequency=440:duration={sound}", "-c:a", "aac"]
+    made = subprocess.run(
+        [REAL_TOOLS.ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+         "-i", "testsrc=duration=0.4:size=640x360:rate=30", *audio, "-c:v", "mpeg4", "-y", str(clip)],
+        capture_output=True, timeout=60, creationflags=media_preview.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    assert made.returncode == 0, made.stderr
+    before = clip.read_bytes()
+    previews = previews_for(media, REAL_TOOLS)
+    source_id = index_folder(media, clip.parent)
+    info = previews.frames(source_id, "short.mp4")
+    assert info["available"] is True and info["duration"] == pytest.approx(sound or 0.4, abs=0.01)
+    stills = [previews.frame(source_id, "short.mp4", i)[1] for i in range(6)]
+    assert all(image_of(still).size == (640, 360) for still in stills)
+    assert len(set(stills)) == distinct  # different frames, the last one too
+    if sound:  # still 3 (0.35 s) is the last frame already: the two after it are that frame as well
+        assert stills[3] == stills[4] == stills[5]
+    assert clip.read_bytes() == before and sorted(os.listdir(clip.parent)) == ["short.mp4"]
     assert not list((media.base / "cache").glob("*.part"))
