@@ -185,6 +185,8 @@ function drivesHeader(token, markScanned) {
   const toggle = el("input", { type: "checkbox", id: "scan-on-start" });
   const status = el("div", { class: "index-line", hidden: true });
   const hint = el("p", { class: "intro" }, t("drivesIntro"));
+  const runningText = el("span", { class: "index-text" });
+  const cancel = el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/scans/all").catch(() => {}).then(refresh) }, t("cancel"));
   let wasRunning = false;
   let planned = null; // the next look while the scan runs
   let looks = 0;
@@ -204,20 +206,21 @@ function drivesHeader(token, markScanned) {
     markScanned(s.scanned);
     const b = s.batch;
     const running = b && ["pending", "running"].includes(b.state);
+    // "Alle scannen" is switched off while the scan runs and "Abbrechen" goes with its end: the focus goes to the other one
+    const focused = [button, cancel].includes(document.activeElement);
     button.disabled = Boolean(running);
     if (running) {
       wasRunning = true;
       const p = b.current?.progress;
       const elapsed = formatDuration(Date.now() / 1000 - (b.started_at ?? Date.now() / 1000));
       status.hidden = false;
-      status.replaceChildren(
-        el("span", { class: "mini-spinner", "aria-hidden": "true" }),
-        el("span", { class: "index-text" }, t("scanAllRunning", {
-          drive: rootsText([b.roots[b.position]]), pos: b.position + 1, total: b.roots.length,
-          dirs: formatNumber(p?.dirs ?? 0), size: formatSize(p?.bytes ?? 0), elapsed,
-        }, { dirs: p?.dirs ?? 0 })),
-        el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/scans/all").catch(() => {}).then(refresh) }, t("cancel")),
-      );
+      runningText.textContent = t("scanAllRunning", {
+        drive: rootsText([b.roots[b.position]]), pos: b.position + 1, total: b.roots.length,
+        dirs: formatNumber(p?.dirs ?? 0), size: formatSize(p?.bytes ?? 0), elapsed,
+      }, { dirs: p?.dirs ?? 0 });
+      // "Abbrechen" stays while the scan runs, and keeps the focus
+      if (cancel.parentNode !== status) status.replaceChildren(el("span", { class: "mini-spinner", "aria-hidden": "true" }), runningText, cancel);
+      if (focused) cancel.focus({ preventScroll: true });
       planned = setTimeout(refresh, 1000);
       return;
     }
@@ -230,6 +233,7 @@ function drivesHeader(token, markScanned) {
       status.hidden = true;
     }
     wasRunning = false;
+    if (focused) button.focus({ preventScroll: true });
   };
 
   button.addEventListener("click", async () => {
@@ -326,6 +330,8 @@ function searchPanel(token) {
   let timer;
   let plannedStatus = null; // the next look while the index is built, one at a time as in drivesHeader
   let statusLooks = 0;
+  const runningText = el("span", { class: "index-text" });
+  const cancel = el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/index/build").catch(() => {}).then(refreshStatus) }, t("cancel"));
 
   const runSearch = async () => {
     const q = ui.query.trim();
@@ -379,14 +385,14 @@ function searchPanel(token) {
     indexed = Boolean(s.index);
     const b = s.build;
     note.hidden = true;
+    // the focus stays in the line: from "Alles indexieren" or "Neu indexieren" to "Abbrechen", and back when that goes
+    const focused = document.activeElement?.parentNode === statusLine;
     if (b && ["pending", "running"].includes(b.state)) {
       wasRunning = true;
       const elapsed = formatDuration(Date.now() / 1000 - (b.started_at ?? Date.now() / 1000));
-      statusLine.replaceChildren(
-        el("span", { class: "mini-spinner", "aria-hidden": "true" }),
-        el("span", { class: "index-text" }, t("indexRunning", { roots: rootsText(b.roots), entries: formatNumber(b.progress.entries), dirs: formatNumber(b.progress.dirs), elapsed }, { entries: b.progress.entries, dirs: b.progress.dirs })),
-        el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/index/build").catch(() => {}).then(refreshStatus) }, t("cancel")),
-      );
+      runningText.textContent = t("indexRunning", { roots: rootsText(b.roots), entries: formatNumber(b.progress.entries), dirs: formatNumber(b.progress.dirs), elapsed }, { entries: b.progress.entries, dirs: b.progress.dirs });
+      // "Abbrechen" stays while the index is built, and keeps the focus
+      if (cancel.parentNode !== statusLine) statusLine.replaceChildren(el("span", { class: "mini-spinner", "aria-hidden": "true" }), runningText, cancel);
       plannedStatus = setTimeout(refreshStatus, 1000);
     } else {
       const text = s.index
@@ -406,6 +412,7 @@ function searchPanel(token) {
       wasRunning = false;
       if (indexed) refreshDuplicates();
     }
+    if (focused) statusLine.querySelector("button").focus({ preventScroll: true });
   };
 
   input.addEventListener("input", () => {
@@ -496,6 +503,8 @@ async function renderDuplicates(token) {
   const watchVerification = async (groupId) => {
     const card = list.querySelector(`[data-group="${groupId}"]`);
     const box = card?.querySelector(".dup-actions");
+    const progress = el("span", { class: "dup-progress" });
+    const cancel = el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/duplicates/verify").catch(() => {}) }, t("cancel"));
     for (;;) {
       if (token !== renderToken) return;
       let s;
@@ -505,19 +514,22 @@ async function renderDuplicates(token) {
         return;
       }
       if (!s || s.group !== groupId) return;
+      // "Inhalt prüfen" makes way for "Abbrechen" while the check runs, and comes back with the card: the focus goes along
+      const focused = box?.contains(document.activeElement);
       if (["pending", "running"].includes(s.state)) {
         const percent = s.bytes_total ? (s.bytes_done * 100) / s.bytes_total : 0;
-        box?.replaceChildren(
-          bar(percent, t("dupVerifying", { done: formatSize(s.bytes_done), total: formatSize(s.bytes_total) }), true),
-          el("span", { class: "dup-progress" }, t("dupVerifying", { done: formatSize(s.bytes_done), total: formatSize(s.bytes_total) })),
-          el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/duplicates/verify").catch(() => {}) }, t("cancel")),
-        );
+        progress.textContent = t("dupVerifying", { done: formatSize(s.bytes_done), total: formatSize(s.bytes_total) });
+        const shown = bar(percent, progress.textContent, true);
+        if (cancel.parentNode === box) box.firstChild.replaceWith(shown); // "Abbrechen" stays, and keeps the focus
+        else box?.replaceChildren(shown, progress, cancel);
+        if (focused) cancel.focus({ preventScroll: true });
         await new Promise((resolve) => setTimeout(resolve, 500));
         continue;
       }
       if (s.state === "error") showToast(t("verFailed", { message: s.error }), true);
       if (s.state === "cancelled") showToast(t("verCancelled"));
       await load(true, loaded);
+      if (focused) list.querySelector(`[data-group="${groupId}"] .dup-actions button`)?.focus({ preventScroll: true });
       return;
     }
   };
@@ -776,11 +788,11 @@ async function renderFolder(path, token, { forceScan = false } = {}) {
         : await startScan(path, token);
       if (token !== renderToken || !status) return;
       if (status.state === "cancelled") {
-        setView(message(t("cancelled"), scanAgainButton(path), el("a", { class: "btn", href: "#/" }, t("backToDrives"))));
+        scanStopped(t("cancelled"), scanAgainButton(path), el("a", { class: "btn", href: "#/" }, t("backToDrives")));
         return;
       }
       if (status.state === "error") {
-        setView(message(t("scanFailed", { message: status.error }), scanAgainButton(path)));
+        scanStopped(t("scanFailed", { message: status.error }), scanAgainButton(path));
         return;
       }
       if (!isInside(path, status.root)) {
@@ -801,6 +813,13 @@ async function renderFolder(path, token, { forceScan = false } = {}) {
 
 function scanAgainButton(path, place = DRIVE) {
   return el("button", { class: "btn primary", type: "button", onclick: () => place.rescan(path) }, t("scanAgain"));
+}
+
+/** The message of a scan that did not finish, in place of its progress: "Abbrechen" goes, "Erneut scannen" gets its focus. */
+function scanStopped(text, again, ...more) {
+  const focused = view.querySelector(".scan")?.contains(document.activeElement);
+  setView(message(text, again, ...more));
+  if (focused) again.focus({ preventScroll: true });
 }
 
 /** A phone like a drive: shows its last scan, or scans it first (one scan per phone, like the button of a drive). */
@@ -830,11 +849,11 @@ async function renderPhone(id, path, token, { forceScan = false } = {}) {
       if (token !== renderToken || !status) return;
       if (status.state === "cancelled") {
         const why = PHONE_BUSY[status.stopped_by] ? ` ${t(PHONE_BUSY[status.stopped_by])}` : "";
-        setView(message(`${t("cancelled")}${why}`, scanAgainButton(path, place), back()));
+        scanStopped(`${t("cancelled")}${why}`, scanAgainButton(path, place), back());
         return;
       }
       if (status.state === "error") {
-        setView(message(t("scanFailed", { message: status.error }), scanAgainButton(path, place), back()));
+        scanStopped(t("scanFailed", { message: status.error }), scanAgainButton(path, place), back());
         return;
       }
       data = await place.folder(path);

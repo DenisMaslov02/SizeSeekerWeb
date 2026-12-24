@@ -192,11 +192,15 @@ export function renderMedia(rest, drives) {
   look = drives;
   const route = parseRoute(rest);
   if (!shell || !shell.root.isConnected || shell.lang !== getLang()) buildShell();
+  const onward = document.activeElement === shell.toDistribute; // "Weiter zum Verteilen" goes with step 1
   showStep(route.step);
   if (route.step !== "collect") {
     renderCrumbs();
     document.title = `${t(route.step === "distribute" ? "mStepDistribute" : "mStepOverview")} – ${t("media")} – SizeSeekerWeb`;
-    if (route.step === "distribute") openDistribute(route.target);
+    if (route.step === "distribute") {
+      openDistribute(route.target);
+      if (onward && !shell.dist.root.contains(document.activeElement)) firstControl(shell.dist.root)?.focus();
+    }
     return;
   }
   if (route.sourceId) openFolder(route.sourceId, route.path);
@@ -407,6 +411,11 @@ function showStep(step) {
   shell.dist.root.hidden = step !== "distribute";
   showTransfer(step === "overview");
   if (step === "collect") renderBasket();
+}
+
+/** The first control in ``box`` that can be used (on the page and not switched off). */
+function firstControl(box) {
+  return [...box.querySelectorAll("a[href], button, input, select")].find((node) => !node.disabled && node.getClientRects().length) ?? null;
 }
 
 /** Redraws what the shown step displays of the basket. */
