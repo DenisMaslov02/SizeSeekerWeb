@@ -186,15 +186,21 @@ function drivesHeader(token, markScanned) {
   const status = el("div", { class: "index-line", hidden: true });
   const hint = el("p", { class: "intro" }, t("drivesIntro"));
   let wasRunning = false;
+  let planned = null; // the next look while the scan runs
+  let looks = 0;
 
+  // One look at a time: "Abbrechen" looks at once, so the planned look goes, and the answer to an earlier look that is
+  // still on its way no longer counts. With two looks the second one hid "abgebrochen" right after the first showed it.
   const refresh = async () => {
+    clearTimeout(planned);
+    const look = ++looks;
     let s;
     try {
       s = await api("GET", "/api/scans/all");
     } catch {
       return;
     }
-    if (token !== renderToken) return;
+    if (token !== renderToken || look !== looks) return;
     markScanned(s.scanned);
     const b = s.batch;
     const running = b && ["pending", "running"].includes(b.state);
@@ -212,7 +218,7 @@ function drivesHeader(token, markScanned) {
         }, { dirs: p?.dirs ?? 0 })),
         el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/scans/all").catch(() => {}).then(refresh) }, t("cancel")),
       );
-      setTimeout(refresh, 1000);
+      planned = setTimeout(refresh, 1000);
       return;
     }
     hint.textContent = t("scanAllHint", { drives: rootsText(s.roots) });
@@ -318,6 +324,8 @@ function searchPanel(token) {
   let wasRunning = false;
   let seq = 0;
   let timer;
+  let plannedStatus = null; // the next look while the index is built, one at a time as in drivesHeader
+  let statusLooks = 0;
 
   const runSearch = async () => {
     const q = ui.query.trim();
@@ -357,6 +365,8 @@ function searchPanel(token) {
   };
 
   const refreshStatus = async () => {
+    clearTimeout(plannedStatus);
+    const look = ++statusLooks;
     let s;
     try {
       s = await api("GET", "/api/index");
@@ -364,7 +374,7 @@ function searchPanel(token) {
       if (token === renderToken) statusLine.replaceChildren(el("span", {}, t("error", { message: err.message })));
       return;
     }
-    if (token !== renderToken) return;
+    if (token !== renderToken || look !== statusLooks) return;
     const hadIndex = indexed;
     indexed = Boolean(s.index);
     const b = s.build;
@@ -377,7 +387,7 @@ function searchPanel(token) {
         el("span", { class: "index-text" }, t("indexRunning", { roots: rootsText(b.roots), entries: formatNumber(b.progress.entries), dirs: formatNumber(b.progress.dirs), elapsed }, { entries: b.progress.entries, dirs: b.progress.dirs })),
         el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/index/build").catch(() => {}).then(refreshStatus) }, t("cancel")),
       );
-      setTimeout(refreshStatus, 1000);
+      plannedStatus = setTimeout(refreshStatus, 1000);
     } else {
       const text = s.index
         ? t("indexInfo", { entries: formatNumber(s.index.entries), roots: rootsText(s.index.roots), time: formatTime(s.index.created_at) }, { entries: s.index.entries })
