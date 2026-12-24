@@ -92,6 +92,9 @@ a { color: var(--accent); }
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
+/* What gets the focus is scrolled into view below the top bar, with room for its ring (WCAG 2.4.11). media.js keeps
+   --topbar-height up to date on every page; the media page adds its steps (media.css). */
+html { scroll-padding-top: calc(var(--topbar-height, 57px) + 8px); }
 .brand {
   display: flex; align-items: center; gap: 10px;
   font-weight: 700; font-size: 17px; color: var(--text); text-decoration: none;

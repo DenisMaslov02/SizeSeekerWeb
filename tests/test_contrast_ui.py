@@ -9,6 +9,7 @@ import re
 import pytest
 
 from .test_layout_ui import MEDIA_CSS, STYLE_CSS, contrast, rule
+from .test_ui_texts import APP_JS, MEDIA_JS
 
 SHEETS = (STYLE_CSS, MEDIA_CSS)
 THEMES = ("light", "dark")
@@ -161,6 +162,26 @@ def test_other_focus_rings_stay_as_they_are():
     assert rule(STYLE_CSS, ":focus-visible").strip() == "outline: 3px solid var(--focus); outline-offset: 2px;"
     assert rule(MEDIA_CSS, ".m-folder-link:focus-visible").strip() == "outline-offset: -3px;"
     assert rule(STYLE_CSS, ".crumbs a:focus-visible").strip() == "outline-offset: -3px;"
+
+
+# ---------------------------------------------------------------- what gets the focus is not hidden (WCAG 2.4.11)
+def test_nothing_that_gets_the_focus_hides_below_the_top_bar():
+    """The top bar stays at the top of every page. What the browser scrolls into view for the focus (Tab, Shift+Tab)
+    begins below it, with room for the ring: on the drives, folders, search and duplicates as on the media page.
+    A rule for ``html`` without :has(), which would make every change of a large tree dearer (B6.4)."""
+    assert (declared(".topbar", "position", "light"), declared(".topbar", "top", "light")) == ("sticky", "0")
+    padding = re.fullmatch(r"calc\(var\(--topbar-height, 57px\) \+ (\d+)px\)", declared("html", "scroll-padding-top", "light") or "")
+    assert padding, declared("html", "scroll-padding-top", "light")
+    ring = outline([":focus-visible"], "light")
+    assert int(padding.group(1)) >= ring["width"] + ring["offset"], (padding.group(0), ring)
+    # the height of the top bar on every page: media.js, which app.js imports, watches it from the start
+    assert 'import { renderMedia } from "./media.js";' in APP_JS
+    assert re.search(r'^const topbar = document\.querySelector\("\.topbar"\);$', MEDIA_JS, re.MULTILINE)
+    assert re.search(r'^new ResizeObserver\(\(\) => document\.documentElement\.style\.setProperty\("--topbar-height", '
+                     r'`\$\{topbar\.offsetHeight\}px`\)\)\.observe\(topbar\);$', MEDIA_JS, re.MULTILINE)
+    # the media page keeps its own: below the top bar and the steps (the more specific rule wins)
+    assert declared("html:has(.m-steps)", "scroll-padding-top", "light") == "calc(var(--stuck) + 8px)"
+    assert [name for name, body, _ in RULES if "scroll-padding-top" in body] == ["html", "html:has(.m-steps)"]
 
 
 # ---------------------------------------------------------------- text (T7)
