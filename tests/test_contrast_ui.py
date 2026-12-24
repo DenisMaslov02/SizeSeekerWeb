@@ -12,6 +12,7 @@ from .test_layout_ui import MEDIA_CSS, STYLE_CSS, contrast, rule
 
 SHEETS = (STYLE_CSS, MEDIA_CSS)
 THEMES = ("light", "dark")
+CHROME_PLACEHOLDER = "#757575"  # the grey of placeholders in Chrome, where the app sets none
 
 
 def blocks(css: str) -> list[tuple[str, dict[str, str], bool]]:
@@ -160,3 +161,69 @@ def test_other_focus_rings_stay_as_they_are():
     assert rule(STYLE_CSS, ":focus-visible").strip() == "outline: 3px solid var(--focus); outline-offset: 2px;"
     assert rule(MEDIA_CSS, ".m-folder-link:focus-visible").strip() == "outline-offset: -3px;"
     assert rule(STYLE_CSS, ".crumbs a:focus-visible").strip() == "outline-offset: -3px;"
+
+
+# ---------------------------------------------------------------- text (T7)
+# (text, its rule, the rule of what lies behind it)
+TEXTS = [
+    ("mark of a checked file that is the same", ".mark.good", ".mark"),
+    ("mark of a checked file that differs", ".mark.bad", ".mark"),
+    ("drive that was scanned", ".scanned-badge", ".drive"),
+    ("verdict: identical", ".verdict.identical", ".dup-group"),
+    ("verdict: different", ".verdict.different", ".dup-group"),
+    ("space that duplicates take", ".dup-wasted", ".dup-group"),
+    ("message", ".toast", ".toast"),
+    ("error message", ".toast.error", ".toast.error"),
+]
+
+
+@pytest.mark.parametrize("theme", THEMES)
+@pytest.mark.parametrize("what, text, behind", TEXTS, ids=[t[0] for t in TEXTS])
+def test_coloured_text_can_be_read(what, text, behind, theme):
+    fg, bg = colour(declared(text, "color", theme), theme), background(behind, theme)
+    assert contrast(fg, bg) >= 4.5, (fg, bg, round(contrast(fg, bg), 2))
+
+
+@pytest.mark.parametrize("theme", THEMES)
+def test_placeholders_can_be_read(theme):
+    fg = declared("::placeholder", "color", theme) or CHROME_PLACEHOLDER
+    assert contrast(colour(fg, theme), background(".input", theme)) >= 4.5, (theme, fg)
+
+
+@pytest.mark.parametrize("theme", THEMES)
+def test_text_on_the_tiles_of_the_treemap_can_be_read(theme):
+    assert declared(".tile-size", "opacity", theme) in (None, "1")  # the size is as white as the name
+    white = colour(declared(".tile", "color", theme), theme)
+    for kind in ("dir", "file", "image"):
+        assert contrast(white, tile(kind, 0)) >= 4.5, (kind, tile(kind, 0))  # the lightest shade
+    assert contrast(colour(declared(".tile.kind-rest", "color", theme), theme), colour("hsl(var(--rest))", theme)) >= 4.5
+
+
+@pytest.mark.parametrize("theme", THEMES)
+def test_the_name_of_a_folder_under_the_mouse_can_be_read(theme):
+    card = dict(next(body for name, body, _ in RULES if name == ".m-tile.m-folder"))
+    paper = colour("var(--folder-paper)", theme, {k: v for k, v in card.items() if k.startswith("--")})
+    name = colour(declared(".m-folder-link:hover .m-name", "color", theme), theme)
+    assert contrast(name, paper) >= 4.5, (name, paper)
+
+
+# ---------------------------------------------------------------- what shows a control (T7, WCAG 1.4.11)
+@pytest.mark.parametrize("theme", THEMES)
+def test_input_fields_and_lists_have_a_border_that_can_be_seen(theme):
+    """A field is as light as the surface it lies on; only its border shows where it is."""
+    border = colour(colour_of(declared(".input", "border", theme)), theme)
+    for behind in ("var(--surface)", "var(--bg)"):  # in panels and columns, and on the page (toolbars)
+        assert contrast(border, colour(behind, theme)) >= 3, (border, behind)
+
+
+@pytest.mark.parametrize("theme", THEMES)
+def test_the_card_of_a_dangerous_run_has_a_border_that_can_be_seen(theme):
+    border = colour(colour_of(declared(".m-card.danger", "border", theme)), theme)
+    for behind in ("var(--surface)", "var(--bg)"):
+        assert contrast(border, colour(behind, theme)) >= 3, (border, behind)
+    assert contrast(colour(declared(".btn.danger", "color", theme), theme), background(".btn.danger", theme)) >= 4.5
+
+
+@pytest.mark.parametrize("theme", THEMES)
+def test_red_bars_can_be_seen_on_their_track(theme):
+    assert contrast(background(".level-high .bar-fill", theme), background(".bar", theme)) >= 3
