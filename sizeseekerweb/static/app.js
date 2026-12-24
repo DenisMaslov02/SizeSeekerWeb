@@ -1,6 +1,6 @@
 import { formatDuration, formatNumber, formatPercent, formatSize, formatTime, getLang, setLang, t } from "./i18n.js";
 import { squarify } from "./treemap.js";
-import { POLL_IDLE_MS, SOURCES_EVERY, api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
+import { POLL_IDLE_MS, SOURCES_EVERY, api, el, fill, icon, reveal, showCrumbs, showToast } from "./ui.js";
 import { renderMedia } from "./media.js";
 
 const view = document.getElementById("view");
@@ -301,7 +301,7 @@ function searchPanel(token) {
       setTimeout(refreshDuplicates, 1500);
     } else if (d.state === "ready") {
       dupLine.className = d.total_groups ? "dup-line found" : "dup-line";
-      dupLine.replaceChildren(
+      fill(dupLine, // without duplicates there is no link, and no "null" in its place
         el("span", {}, d.total_groups
           ? t("dupFound", { wasted: formatSize(d.total_wasted), groups: formatNumber(d.total_groups) }, { groups: d.total_groups })
           : t("dupNone", { min: formatSize(d.min_size) })),
