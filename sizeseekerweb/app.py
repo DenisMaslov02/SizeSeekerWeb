@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictBool
@@ -51,6 +54,32 @@ class SettingsBody(BaseModel):
     scan_on_start: StrictBool  # no "yes"/"1" -> True coercion
 
 
+def _json_safe(value):
+    """``value`` with NaN and Infinity as their names ("nan", "inf", "-inf"): JSON has no such numbers."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return repr(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+async def _invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """The answer of FastAPI's own handler, which failed with a 500 when it could not name the wrong value again.
+
+    Python's JSON reader accepts ``NaN``, ``Infinity`` and ``1e999``, and values nested deeper than the
+    stack allows for naming them again; then the answer leaves the value out.
+    """
+    errors = exc.errors()
+    try:
+        detail = _json_safe(jsonable_encoder(errors))
+    except RecursionError:
+        detail = jsonable_encoder([{key: error[key] for key in ("type", "loc", "msg") if key in error}
+                                   for error in errors])
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
 def create_app(port: int, manager: ScanManager | None = None, index: IndexManager | None = None,
                settings: Settings | None = None, scan_roots=None, media: MediaIndexManager | None = None) -> FastAPI:
     manager = manager or ScanManager()
@@ -62,6 +91,7 @@ def create_app(port: int, manager: ScanManager | None = None, index: IndexManage
     allowed_origins = {f"http://{h}" for h in allowed_hosts}
 
     app = FastAPI(title="SizeSeekerWeb", version=__version__, docs_url=None, redoc_url=None)
+    app.add_exception_handler(RequestValidationError, _invalid_request)
     app.state.manager = manager
     app.state.index = index
     app.state.settings = settings

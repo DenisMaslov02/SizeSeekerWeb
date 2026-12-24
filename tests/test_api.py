@@ -49,6 +49,45 @@ def test_indexing_needs_the_custom_header(client, tree):
     assert client.app.state.index.build is None
 
 
+def test_nan_and_infinity_in_a_body_are_refused_like_other_wrong_values(client):
+    # Python reads them from JSON, but the answer naming the wrong value could not be written: a 500 with a traceback.
+    headers = {**WRITE_HEADERS, "Content-Type": "application/json"}
+    for method, url, field in (("PUT", "/api/settings", "scan_on_start"), ("POST", "/api/scans", "path"),
+                               ("POST", "/api/scans", "other"), ("POST", "/api/media/sources", "path")):
+        for number in ("1e999", "-1e999", "NaN", "Infinity", "-Infinity"):
+            r = client.request(method, url, content=f'{{"{field}": {number}}}', headers=headers)
+            assert r.status_code == 422, (method, url, field, number, r.text)
+            [error] = r.json()["detail"]
+            assert error["loc"][0] == "body"
+            wrong = error["input"][field] if field == "other" else error["input"]
+            assert wrong in ("inf", "-inf", "nan"), error
+    assert client.get("/api/settings").json()["scan_on_start"] is False
+    assert client.app.state.manager.current is None
+    assert client.get("/api/media/sources").json() == []
+
+
+def test_a_wrong_value_nested_too_deep_is_refused_without_naming_it(client):
+    # Between ~1000 and ~3000 levels the JSON reader still worked, but naming the value again ran out of stack: a 500.
+    headers = {**WRITE_HEADERS, "Content-Type": "application/json"}
+    for depth in (1000, 2900):
+        for method, url, field in (("PUT", "/api/settings", "scan_on_start"), ("POST", "/api/scans", "path")):
+            r = client.request(method, url, content=f'{{"{field}": {"[" * depth}1{"]" * depth}}}', headers=headers)
+            assert r.status_code == 422, (method, url, depth, r.text[:200])
+            [error] = r.json()["detail"]
+            assert error["loc"] == ["body", field] and error["msg"] and "input" not in error
+    assert client.get("/api/settings").json()["scan_on_start"] is False
+    assert client.app.state.manager.current is None
+
+
+def test_other_wrong_bodies_keep_the_answer_of_fastapi(client):
+    r = client.put("/api/settings", json={"scan_on_start": "yes"}, headers=WRITE_HEADERS)
+    assert r.status_code == 422
+    assert r.json() == {"detail": [{"type": "bool_type", "loc": ["body", "scan_on_start"],
+                                    "msg": "Input should be a valid boolean", "input": "yes"}]}
+    r = client.post("/api/scans", json={}, headers=WRITE_HEADERS)
+    assert r.json() == {"detail": [{"type": "missing", "loc": ["body", "path"], "msg": "Field required", "input": {}}]}
+
+
 # ---------------------------------------------------------------- search
 def index_and_wait(client) -> None:
     r = client.post("/api/index", headers=WRITE_HEADERS)
