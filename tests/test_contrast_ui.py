@@ -221,6 +221,18 @@ def test_text_on_the_tiles_of_the_treemap_can_be_read(theme):
 
 
 @pytest.mark.parametrize("theme", THEMES)
+def test_text_on_a_folder_tile_under_the_mouse_can_be_read(theme):
+    """Under the mouse a folder tile gets lighter (filter: brightness(), every channel times the factor); its white text
+    keeps 4.5:1 on every shade. Only folders are links; the other tiles stay as they are under the mouse."""
+    assert [name for name, _, _ in RULES if re.search(r"\.(tile|treemap)(?![\w-])", name) and ":hover" in name] == ["a.tile:hover"]
+    factor = float(re.fullmatch(r"brightness\(([\d.]+)\)", declared("a.tile:hover", "filter", theme)).group(1))
+    white = colour(declared(".tile", "color", theme), theme)
+    for shade in range(6):
+        lit = "#" + "".join(f"{min(255, round(int(tile('dir', shade)[i:i + 2], 16) * factor)):02x}" for i in (1, 3, 5))
+        assert contrast(white, lit) >= 4.5, (shade, lit, round(contrast(white, lit), 2))
+
+
+@pytest.mark.parametrize("theme", THEMES)
 def test_the_name_of_a_folder_under_the_mouse_can_be_read(theme):
     card = dict(next(body for name, body, _ in RULES if name == ".m-tile.m-folder"))
     paper = colour("var(--folder-paper)", theme, {k: v for k, v in card.items() if k.startswith("--")})
