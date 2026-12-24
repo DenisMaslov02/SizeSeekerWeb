@@ -157,6 +157,7 @@ html:has(.m-steps) { scroll-padding-top: calc(var(--stuck) + 8px); } /* nothing 
 }
 .m-seg button:focus-visible { outline-offset: -3px; }
 .m-seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); }
+.m-seg button[aria-pressed="true"]:focus-visible { outline-color: var(--accent-text); } /* the ring lies on its colour */
 .m-seg .icon { width: 16px; height: 16px; }
 .m-sort { font-size: 14px; color: var(--muted); }
 .m-chip {
@@ -182,7 +183,10 @@ html:has(.m-steps) { scroll-padding-top: calc(var(--stuck) + 8px); } /* nothing 
   position: relative; display: block; width: 100%; aspect-ratio: 4 / 3; padding: 0; overflow: hidden;
   border: 0; background: var(--surface-2); cursor: pointer;
 }
-.m-tile .m-thumb:focus-visible { outline-offset: -3px; }
+/* The focus of a picture is shown around its tile: on the picture the ring could have its colours, around the picture
+   the tile cuts it off. */
+.m-tile:has(> .m-thumb:focus-visible) { outline: 3px solid var(--focus); outline-offset: 2px; }
+.m-tile > .m-thumb:focus-visible { outline: none; }
 .m-thumb-box { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .m-thumb-icon { width: 32px; height: 32px; color: var(--muted); }
 .m-thumb-box img, .m-zoomable img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
