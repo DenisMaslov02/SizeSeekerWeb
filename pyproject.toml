@@ -16,6 +16,7 @@ dependencies = [
     "uvicorn>=0.36",
     "pystray>=0.19",
     "pillow>=10",
+    "pi-heif==1.4.0",  # HEIC/HEIF pictures: a decoder only, see README
     "comtypes>=1.4; sys_platform == 'win32'",
 ]
 

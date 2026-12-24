@@ -3,6 +3,7 @@
   --surface: #ffffff;
   --surface-2: #eef1f5;
   --border: #dde2ea;
+  --input-border: #7c8fae;
   --text: #18202b;
   --muted: #5b6676;
   --accent: #2563eb;
@@ -13,7 +14,8 @@
   --off-text: #5b6676;
   --low: #16a34a;
   --mid: #0891b2;
-  --high: #dc2626;
+  --high: #d62222;
+  --low-text: #117f39;
   --warn-bg: #fff7e6;
   --warn-text: #7a4b00;
   --dir: 217 70% 52%;
@@ -31,6 +33,7 @@
     --surface: #171e27;
     --surface-2: #1f2833;
     --border: #2b3542;
+    --input-border: #566a83;
     --text: #e6ebf2;
     --muted: #97a3b4;
     --accent: #4f8cff;
@@ -41,7 +44,8 @@
     --off-text: #95a0b0;
     --low: #22c55e;
     --mid: #22b8d6;
-    --high: #f05252;
+    --high: #f15a5a;
+    --low-text: #22c55e;
     --warn-bg: #2d2412;
     --warn-text: #f3cf8a;
     --dir: 217 65% 50%;
@@ -88,6 +92,9 @@ a { color: var(--accent); }
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
+/* What gets the focus is scrolled into view below the top bar, with room for its ring (WCAG 2.4.11). media.js keeps
+   --topbar-height up to date on every page; the media page adds its steps (media.css). */
+html { scroll-padding-top: calc(var(--topbar-height, 57px) + 8px); }
 .brand {
   display: flex; align-items: center; gap: 10px;
   font-weight: 700; font-size: 17px; color: var(--text); text-decoration: none;
@@ -118,6 +125,9 @@ a { color: var(--accent); }
   padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer;
 }
 .lang button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); }
+/* .lang cuts off what lies outside a button: the ring inside, on the pressed one in the colour of its text */
+.lang button:focus-visible { outline-offset: -3px; }
+.lang button[aria-pressed="true"]:focus-visible { outline-color: var(--accent-text); }
 
 main { max-width: 1200px; margin: 0 auto; padding: 24px; }
 /* #view only receives focus programmatically on navigation (for screen readers); no ring. */
@@ -226,7 +236,7 @@ h1 { font-size: 24px; margin: 0 0 4px; overflow-wrap: anywhere; }
   --l: calc(var(--shade) * 3.5%);
 }
 .tile.kind-dir { background: hsl(217 62% calc(50% - var(--l))); }
-.tile.kind-file, .tile.kind-other, .tile.kind-link { background: hsl(215 12% calc(48% - var(--l))); }
+.tile.kind-file, .tile.kind-other, .tile.kind-link { background: hsl(215 12% calc(47.8% - var(--l))); }
 .tile.kind-image { background: hsl(270 48% calc(54% - var(--l))); }
 .tile.kind-rest { background: hsl(var(--rest)); color: var(--text); }
 /* what a phone uses but does not show over USB: grey and hatched, no folder to open */
@@ -234,9 +244,11 @@ h1 { font-size: 24px; margin: 0 0 4px; overflow-wrap: anywhere; }
   background: repeating-linear-gradient(135deg, hsl(var(--rest)) 0 8px, hsl(var(--rest) / 70%) 8px 16px);
   color: var(--text);
 }
-a.tile:hover { filter: brightness(1.12); }
+a.tile:hover { filter: brightness(1.05); } /* white keeps 4.5:1 on the lightest shade */
+/* The treemap cuts off what lies outside a tile and its neighbours cover it: the ring inside, white with the colour of
+   the focus within, which can be seen on every shade. Only folders are links. */
+a.tile:focus-visible { outline-color: #fff; outline-offset: -3px; box-shadow: inset 0 0 0 5px var(--focus); }
 .tile-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tile-size { opacity: 0.9; }
 
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
 .tabs button {
@@ -247,10 +259,11 @@ a.tile:hover { filter: brightness(1.12); }
 .tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
 
 .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
-.input {
+.input { /* the border shows where the field is: 3:1 on surfaces and on the page */
   min-height: 36px; padding: 6px 10px; font: inherit; font-size: 14px;
-  border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text);
+  border: 1px solid var(--input-border); border-radius: 8px; background: var(--surface); color: var(--text);
 }
+@media (prefers-color-scheme: dark) { ::placeholder { color: #858585; } } /* the grey of the browser is too dark here */
 .toolbar input { flex: 1; min-width: 180px; }
 .count { color: var(--muted); font-size: 13px; margin-left: auto; }
 
@@ -284,6 +297,7 @@ a.entry-main:hover { background: var(--surface-2); }
   background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 8px; box-shadow: var(--shadow);
 }
 .toast.error { background: var(--high); color: #fff; }
+@media (prefers-color-scheme: dark) { .toast.error { color: var(--bg); } } /* white is too light on this red */
 
 /* ---------------------------------------------------------------- search */
 .search-panel { margin-bottom: 28px; padding: 20px; }
@@ -328,7 +342,7 @@ a.result-name:hover { text-decoration: underline; color: var(--accent); }
 .drives-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .switch { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; color: var(--muted); }
 .switch input { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
-.scanned-badge { grid-column: 1 / -1; font-size: 12px; color: var(--low); }
+.scanned-badge { grid-column: 1 / -1; font-size: 12px; color: var(--low-text); }
 
 /* ---------------------------------------------------------------- duplicates */
 .dup-line {
@@ -353,10 +367,10 @@ a.result-name:hover { text-decoration: underline; color: var(--accent); }
 .dup-member { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .dup-member .result-path { flex: 1; font-size: 13px; }
 .mark { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2); white-space: nowrap; }
-.mark.good { color: var(--low); }
+.mark.good { color: var(--low-text); }
 .mark.bad { color: var(--high); }
 .verdict { margin: 8px 0 0; font-size: 13px; }
-.verdict.identical { color: var(--low); }
+.verdict.identical { color: var(--low-text); }
 .verdict.partial, .verdict.missing { color: var(--warn-text); }
 .verdict.different { color: var(--high); }
 .dup-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

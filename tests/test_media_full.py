@@ -181,11 +181,12 @@ def test_no_way_out_of_the_source(album, path):
 
 def test_changed_and_missing_files_not_even_as_a_304(album):
     etags = {name: album.get(name).headers["etag"] for name in ("a.jpg", "raw.dng")}
-    for change in (lambda path: put(path, path.read_bytes() + b"x"), os.remove):
+    for change, expected in ((lambda path: put(path, path.read_bytes() + b"x"), "index_outdated"),
+                             (os.remove, "file_missing")):
         for name, etag in etags.items():
             change(album.folder / name)
             for headers in ({}, {"If-None-Match": etag}):
-                assert code(album.get(name, **headers)) == (409, "index_outdated"), name
+                assert code(album.get(name, **headers)) == (409, expected), name
     os.rename(album.folder, album.folder.with_name("unplugged"))  # inside tmp_path
     assert code(album.get("a.jpg")) == (409, "source_disconnected")  # just now
 

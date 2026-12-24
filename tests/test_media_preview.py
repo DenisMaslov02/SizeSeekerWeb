@@ -32,6 +32,7 @@ from sizeseekerweb.media_preview import (
     find_tools,
     frame_command,
     frame_times,
+    last_frame_command,
     probe_command,
     tile_time,
     tool_dirs,
@@ -160,6 +161,21 @@ def test_frame_command_seeks_before_the_input_and_writes_one_jpeg():
     assert cmd.count(r"J:\DCIM\GX010141.MP4") == 1  # the source is only an input
     assert "-nostdin" in cmd and "-y" in cmd
     assert frame_command("f", "in", -3, 10, "out")[frame_command("f", "in", -3, 10, "out").index("-ss") + 1] == "0.000"
+
+
+def test_last_frame_command_takes_the_frame_shown_at_that_time():
+    cmd = last_frame_command("ffmpeg.exe", r"J:\DCIM\20251028_120156.mp4", 1.095092, 1280, r"C:\data\x.part")
+    assert cmd[0] == "ffmpeg.exe" and cmd[-1] == r"C:\data\x.part"
+    assert cmd.index("-ss") < cmd.index("-t") < cmd.index("-i")
+    # every frame of the second up to 1.095 s (and a little more, for one just at that time), the last one stays
+    assert (cmd[cmd.index("-ss") + 1], cmd[cmd.index("-t") + 1]) == ("0.095", "1.001")
+    assert "-frames:v" not in cmd and cmd[cmd.index("-update") + 1] == "1"
+    assert cmd[cmd.index("-i") + 1] == r"J:\DCIM\20251028_120156.mp4"
+    assert cmd.count(r"J:\DCIM\20251028_120156.mp4") == 1  # the source is only an input
+    assert cmd[cmd.index("-protocol_whitelist") + 1] == "file" and cmd[cmd.index("-c:v") + 1] == "mjpeg"
+    assert "1280" in cmd[cmd.index("-vf") + 1] and "-nostdin" in cmd and "-y" in cmd
+    short = last_frame_command("f", "in", 0.366667, 10, "out")
+    assert (short[short.index("-ss") + 1], short[short.index("-t") + 1]) == ("0.000", "0.368")
 
 
 def test_probe_command():
@@ -355,6 +371,84 @@ def test_failed_stills_are_reported(media, gallery):
     assert not list((media.base / "cache").glob("*.part"))
 
 
+class PastTheEndRunner(FakeRunner):
+    """A video whose last frame starts at ``last`` seconds, like ffmpeg sees it: from just past that on
+    there is nothing to write."""
+
+    def __init__(self, duration, last):
+        super().__init__(duration=duration)
+        self.last = last
+
+    def __call__(self, args, timeout):
+        if args[0] == "ffmpeg" and float(args[args.index("-ss") + 1]) > self.last:
+            self.calls.append(list(args))
+            return subprocess.CompletedProcess(args, 4294967274, b"", b"Nothing was written into output file")
+        return super().__call__(args, timeout)
+
+
+def seeks(runner) -> list[tuple]:
+    """(-ss, -t, -frames:v) of every ffmpeg call, None for what is not there."""
+    def value(c, option):
+        return c[c.index(option) + 1] if option in c else None
+    return [(value(c, "-ss"), value(c, "-t"), value(c, "-frames:v")) for c in runner.calls if c[0] == "ffmpeg"]
+
+
+@pytest.mark.parametrize("duration, last, shown", [
+    (0.4, 11 / 30, ("0.000", "0.368", None)),   # 12 frames at 30 fps: the last still, 11/30 s, rounded up to 0.367
+    (1.194646, 1.066211, ("0.095", "1.001", None)),  # a phone video whose sound is longer: the last still at 1.095 s
+])
+def test_a_short_video_gets_its_stills(media, gallery, duration, last, shown):
+    runner = PastTheEndRunner(duration, last)
+    previews = previews_for(media, FAKE_TOOLS, runner)
+    source_id = index_folder(media, gallery)
+    info = previews.frames(source_id, "DCIM/Camera/20240101_080000.mp4")
+    assert info["available"] is True and info["duration"] == duration
+    for i in range(6):
+        assert image_of(previews.frame(source_id, "DCIM/Camera/20240101_080000.mp4", i)[1]).format == "JPEG"
+    tried = seeks(runner)
+    assert [t[1:] for t in tried[:6]] == [(None, "1")] * 6  # each still as before
+    assert float(tried[5][0]) > last and tried[6] == shown  # past the last frame: the frame shown then
+    assert len(tried) == 7
+
+
+def test_stills_of_other_videos_are_taken_where_they_were(media, gallery):
+    runner = FakeRunner(duration=10.0)
+    previews = previews_for(media, FAKE_TOOLS, runner)
+    source_id = index_folder(media, gallery)
+    assert previews.frames(source_id, "DCIM/Camera/20240101_080000.mp4")["available"] is True
+    # rounded as before, not down (4.166 or 9.166 would be another frame of a 30 fps video): the same stills
+    assert seeks(runner) == [(ss, None, "1") for ss in ["0.833", "2.500", "4.167", "5.833", "7.500", "9.167"]]
+
+
+def test_a_broken_video_is_tried_once_more_at_most(media, gallery):
+    runner = FakeRunner(duration=12.0, returncode=1)
+    previews = previews_for(media, FAKE_TOOLS, runner)
+    source_id = index_folder(media, gallery)
+    with pytest.raises(NoPreviewError):
+        previews.frames(source_id, "DCIM/Camera/20240101_080000.mp4")
+    assert seeks(runner) == [("1.000", None, "1"), ("0.000", "1.001", None)]
+    assert not list((media.base / "cache").glob("*.part"))
+
+
+class SlowRunner(FakeRunner):
+    """ffmpeg never finishes in time."""
+
+    def __call__(self, args, timeout):
+        if args[0] == "ffmpeg":
+            self.calls.append(list(args))
+            return None
+        return super().__call__(args, timeout)
+
+
+def test_a_still_that_timed_out_is_not_tried_again(media, gallery):
+    runner = SlowRunner(duration=0.5)
+    previews = previews_for(media, FAKE_TOOLS, runner)
+    source_id = index_folder(media, gallery)
+    with pytest.raises(NoPreviewError, match="timed out"):
+        previews.frames(source_id, "DCIM/Camera/20240101_080000.mp4")
+    assert seeks(runner) == [("0.042", None, "1")]
+
+
 # ---------------------------------------------------------------- ffmpeg missing
 def test_without_ffmpeg_videos_have_no_preview_but_images_do(local):
     previews, source_id = local
@@ -367,6 +461,146 @@ def test_without_ffmpeg_videos_have_no_preview_but_images_do(local):
     item = previews._item(source_id, "DCIM/Camera/20240101_080000.mp4")
     assert previews.cache.failure(item.key("thumb")) is None  # works once ffmpeg is there
     assert previews.thumb(source_id, "DCIM/Camera/20250131_142205.jpg")
+
+
+def ffmpeg_that_answers(monkeypatch, tmp_path, *answers) -> list[str]:
+    """The app finds ffmpeg in a folder of its own. Its ``-version`` gives ``answers`` one after the
+    other and the last one from then on (None: it does not run). Returns the programs asked, one per look."""
+    folder = fake_exes(tmp_path / "found")
+    monkeypatch.setattr(media_preview, "tool_dirs", lambda: [("repo", folder)])
+    looks = []
+
+    def version(ffmpeg):
+        looks.append(ffmpeg)
+        return answers[min(len(looks), len(answers)) - 1]
+
+    monkeypatch.setattr(media_preview, "ffmpeg_version", version)
+    return looks
+
+
+def by_name(runner):
+    """``runner`` for tools that were found at a full path: it knows them by their name."""
+    return lambda args, timeout: runner([Path(args[0]).stem, *args[1:]], timeout)
+
+
+def ffmpeg_found(previews, timeout=5.0) -> bool:
+    """Asks for the status until it says ffmpeg is there: it is looked for again in the background."""
+    deadline = time.monotonic() + timeout
+    while not previews.status()["ffmpeg"]:
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def until(condition, timeout=5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def test_ffmpeg_that_did_not_run_once_is_looked_for_again_later(media, gallery, tmp_path, monkeypatch):
+    """A "ffmpeg -version" that failed or took too long once (a busy drive, a virus scanner) was kept until
+    the next start: local sources got no video tiles and stills, and the note "no ffmpeg" stayed."""
+    looks = ffmpeg_that_answers(monkeypatch, tmp_path, None, ("9.1", "LGPL"))
+    previews = PreviewManager(media, runner=by_name(FakeRunner()), auto=False)
+    now = [0.0]
+    previews.clock = lambda: now[0]
+    source_id = index_folder(media, gallery)
+    video = "DCIM/Camera/20240101_080000.mp4"
+    assert previews.status()["ffmpeg"] is False
+    with pytest.raises(FfmpegMissingError):
+        previews.thumb(source_id, video)
+    with pytest.raises(FfmpegMissingError):
+        previews.frames(source_id, video)
+    previews.start(source_id)  # meanwhile a run of all tiles, without those of the videos
+    previews.wait()
+    assert previews.status()["run"]["state"] == "done"
+    item = previews._item(source_id, video)
+    assert not {item.key("thumb"), item.key("frames")} & previews.cache.failures()  # nothing kept of that time
+
+    now[0] += 3600
+    assert ffmpeg_found(previews), looks
+    assert (previews.status()["ffmpeg_version"], len(looks)) == ("9.1", 2)
+    assert previews.thumb(source_id, video)
+    assert previews.frames(source_id, video)["available"] is True
+    now[0] += 24 * 3600
+    assert previews.status()["ffmpeg"] is True and len(looks) == 2  # found, it stays found
+
+
+def test_ffmpeg_is_looked_for_again_now_and_then_one_look_at_a_time_and_nobody_waits(media, tmp_path, monkeypatch):
+    looks = ffmpeg_that_answers(monkeypatch, tmp_path, None)
+    answer, slow = media_preview.ffmpeg_version, threading.Event()
+
+    def version(ffmpeg):
+        result = answer(ffmpeg)
+        if len(looks) == 2:
+            slow.wait(10)  # a "-version" that takes long
+        return result
+
+    monkeypatch.setattr(media_preview, "ffmpeg_version", version)
+    previews = PreviewManager(media, auto=False)
+    now = [0.0]
+    previews.clock = lambda: now[0]
+    for _ in range(3):
+        assert previews.status()["ffmpeg"] is False
+    now[0] += media_preview.TOOLS_AGAIN - 1
+    assert previews.status()["ffmpeg"] is False and len(looks) == 1  # not at every request
+    now[0] += 1
+    assert previews.status()["ffmpeg"] is False
+    assert until(lambda: len(looks) == 2)
+    for _ in range(3):  # answered while the look goes on, which holds up nothing else either
+        assert previews.status()["ffmpeg"] is False and previews._tools_looking
+    assert previews._lock.acquire(timeout=5)
+    previews._lock.release()
+    assert len(looks) == 2  # one look at a time
+    slow.set()
+    assert until(lambda: not previews._tools_looking)
+    now[0] += media_preview.TOOLS_AGAIN - 1  # from the end of the last look
+    assert previews.status()["ffmpeg"] is False and len(looks) == 2
+    now[0] += 1
+    previews.status()
+    assert until(lambda: len(looks) == 3)
+
+
+def test_once_ffmpeg_is_found_the_previews_of_videos_count_as_missing_again(media, gallery, tmp_path, monkeypatch):
+    """What could be made was worked out without ffmpeg and kept until the index or the cache changed: the
+    page did not offer to make the tiles and stills of the videos."""
+    ffmpeg_that_answers(monkeypatch, tmp_path, None, ("9.1", "LGPL"))
+    previews = PreviewManager(media, runner=by_name(FakeRunner()), auto=False)
+    now = [0.0]
+    previews.clock = lambda: now[0]
+    source_id = index_folder(media, gallery)
+    missing = previews.status(source_id)["missing"]
+    assert (missing["tiles"], missing["stills"]) == (3, 0)  # the THM gives a tile without ffmpeg
+    now[0] += 3600
+    assert ffmpeg_found(previews)
+    missing = previews.status(source_id)["missing"]
+    assert (missing["tiles"], missing["stills"]) == (5, 3)
+
+
+def test_without_any_ffmpeg_it_is_not_looked_for_again(media, tmp_path, monkeypatch):
+    """As before: only ffmpeg that was there but did not run may work a little later."""
+    real, looks = media_preview.find_tools, []
+
+    def find(**kwargs):
+        looks.append(kwargs)
+        return real([("repo", tmp_path / "nothing")], which=lambda name: None, **kwargs)
+
+    monkeypatch.setattr(media_preview, "find_tools", find)
+    previews = PreviewManager(media, auto=False)
+    now = [0.0]
+    previews.clock = lambda: now[0]
+    assert previews.status()["ffmpeg"] is False
+    now[0] += 24 * 3600
+    assert previews.status()["ffmpeg"] is False
+    for thread in threading.enumerate():
+        if thread.name == "sizeseeker-ffmpeg":
+            thread.join(5)
+    assert len(looks) == 1
 
 
 # ---------------------------------------------------------------- cache
@@ -1114,4 +1348,33 @@ def test_real_ffmpeg_tile_and_stills(media, tmp_path):
     for i in range(6):
         assert image_of(previews.frame(source_id, "clip.mp4", i)[1]).size == (640, 360)
     assert clip.read_bytes() == before and sorted(os.listdir(clip.parent)) == ["clip.mp4"]
+    assert not list((media.base / "cache").glob("*.part"))
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("sound, distinct", [
+    (None, 6),  # 12 frames: the last one starts at 0.36667 s, the last still at 0.367 s
+    (0.6, 4),   # sound 0.2 s longer: the stills at 0.45 and 0.55 s lie past the picture
+])
+def test_real_ffmpeg_stills_of_a_very_short_video(media, tmp_path, sound, distinct):
+    clip = tmp_path / "clips" / "short.mp4"  # a picture of 0.4 s
+    clip.parent.mkdir()
+    audio = [] if sound is None else ["-f", "lavfi", "-i", f"sine=frequency=440:duration={sound}", "-c:a", "aac"]
+    made = subprocess.run(
+        [REAL_TOOLS.ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+         "-i", "testsrc=duration=0.4:size=640x360:rate=30", *audio, "-c:v", "mpeg4", "-y", str(clip)],
+        capture_output=True, timeout=60, creationflags=media_preview.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    assert made.returncode == 0, made.stderr
+    before = clip.read_bytes()
+    previews = previews_for(media, REAL_TOOLS)
+    source_id = index_folder(media, clip.parent)
+    info = previews.frames(source_id, "short.mp4")
+    assert info["available"] is True and info["duration"] == pytest.approx(sound or 0.4, abs=0.01)
+    stills = [previews.frame(source_id, "short.mp4", i)[1] for i in range(6)]
+    assert all(image_of(still).size == (640, 360) for still in stills)
+    assert len(set(stills)) == distinct  # different frames, the last one too
+    if sound:  # still 3 (0.35 s) is the last frame already: the two after it are that frame as well
+        assert stills[3] == stills[4] == stills[5]
+    assert clip.read_bytes() == before and sorted(os.listdir(clip.parent)) == ["short.mp4"]
     assert not list((media.base / "cache").glob("*.part"))

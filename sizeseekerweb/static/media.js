@@ -136,6 +136,7 @@ const ERROR_TEXTS = {
   source_disconnected: "mDisconnectedLong",
   not_cached: "mNotCached",
   index_outdated: "mIndexOutdated",
+  file_missing: "mFileMissing",
   device_busy: "mDeviceBusy",
   device_error: "mDeviceError",
   cache_locked: "mCacheLocked",
@@ -191,11 +192,15 @@ export function renderMedia(rest, drives) {
   look = drives;
   const route = parseRoute(rest);
   if (!shell || !shell.root.isConnected || shell.lang !== getLang()) buildShell();
+  const onward = document.activeElement === shell.toDistribute; // "Weiter zum Verteilen" goes with step 1
   showStep(route.step);
   if (route.step !== "collect") {
     renderCrumbs();
     document.title = `${t(route.step === "distribute" ? "mStepDistribute" : "mStepOverview")} – ${t("media")} – SizeSeekerWeb`;
-    if (route.step === "distribute") openDistribute(route.target);
+    if (route.step === "distribute") {
+      openDistribute(route.target);
+      if (onward && !shell.dist.root.contains(document.activeElement)) firstControl(shell.dist.root)?.focus();
+    }
     return;
   }
   if (route.sourceId) openFolder(route.sourceId, route.path);
@@ -408,6 +413,11 @@ function showStep(step) {
   if (step === "collect") renderBasket();
 }
 
+/** The first control in ``box`` that can be used (on the page and not switched off). */
+function firstControl(box) {
+  return [...box.querySelectorAll("a[href], button, input, select")].find((node) => !node.disabled && node.getClientRects().length) ?? null;
+}
+
 /** Redraws what the shown step displays of the basket. */
 function renderBasketViews() {
   renderStepCounts();
@@ -428,7 +438,7 @@ function renderStepCounts() {
       s.count.title = t("mBasketCount", { count: formatNumber(count) });
     } else if (s.key === "distribute") {
       s.count.textContent = `${formatNumber(assignedCount)}/${formatNumber(count)}`;
-      s.count.title = t("mStepAssigned", { done: formatNumber(assignedCount), total: formatNumber(count) });
+      s.count.title = t("mStepAssigned", { done: formatNumber(assignedCount), total: formatNumber(count) }, { done: assignedCount, total: count });
     }
   }
 }
@@ -459,6 +469,8 @@ async function loadSources(force = false) {
   const first = !state.sourcesJson;
   const online = (sources) => sources.filter((s) => s.connected).map((s) => s.id).join();
   const plugged = first || online(list) !== online(state.sources);
+  const selected = state.selected?.entry.source; // the source of the open details
+  const back = selected != null && !sourceById(selected)?.connected && list.some((s) => s.id === selected && s.connected);
   state.sources = list;
   state.sourcesJson = json;
   if (!shell?.root.isConnected) return;
@@ -472,6 +484,7 @@ async function loadSources(force = false) {
     renderBasketViews();
     sourcesChanged();
     shell.watching?.load();
+    if (back) sourceBack(); // what the open details could not show without it
   }
 }
 
@@ -726,7 +739,7 @@ async function startIndex() {
 
 function indexInfo(source) {
   return source.index
-    ? t("mIndexInfo", { files: formatNumber(source.index.files), time: formatTime(source.index.created_at) })
+    ? t("mIndexInfo", { files: formatNumber(source.index.files), time: formatTime(source.index.created_at) }, { files: source.index.files })
     : t("mIndexNone");
 }
 
@@ -743,14 +756,14 @@ function updateIndexBox() {
   s.idxCounts.hidden = s.idxCurrent.hidden = !busy;
   if (busy) {
     setLine(s.idxText, t("mIndexRunning", { name: b.name }));
-    setLine(s.idxCounts, t("mIndexProgress", { folders: formatNumber(b.folders), files: formatNumber(b.files), size: formatSize(b.bytes), elapsed: formatDuration(b.duration) }));
+    setLine(s.idxCounts, t("mIndexProgress", { folders: formatNumber(b.folders), files: formatNumber(b.files), size: formatSize(b.bytes), elapsed: formatDuration(b.duration) }, { folders: b.folders, files: b.files }));
     setLine(s.idxCurrent, b.current ? `\u200E${b.current}\u200E` : "\u00a0", b.current ?? ""); // rtl ellipsis, like the scan view; keeps its line
     s.idxNote.hidden = true;
     return;
   }
   if (source) {
     const { index } = source;
-    setLine(s.idxText, index ? t("mIndexShort", { files: formatNumber(index.files), time: formatTime(index.created_at) }) : t("mIndexNone"), indexInfo(source));
+    setLine(s.idxText, index ? t("mIndexShort", { files: formatNumber(index.files), time: formatTime(index.created_at) }, { files: index.files }) : t("mIndexNone"), indexInfo(source));
     s.idxStart.textContent = t(source.index ? "mIndexAgain" : "mIndexStart");
     s.idxStart.className = source.index ? "btn tiny" : "btn tiny primary";
     s.idxStart.disabled = !source.connected;
@@ -759,10 +772,10 @@ function updateIndexBox() {
   const last = state.lastBuild;
   const notes = [];
   if (last && last.source === state.sourceId) {
-    if (last.state === "done") notes.push(t("mIndexDone", { name: last.name, files: formatNumber(last.files), folders: formatNumber(last.folders), elapsed: formatDuration(last.duration) }));
+    if (last.state === "done") notes.push(t("mIndexDone", { name: last.name, files: formatNumber(last.files), folders: formatNumber(last.folders), elapsed: formatDuration(last.duration) }, { files: last.files, folders: last.folders }));
     if (last.state === "cancelled") notes.push(t("indexCancelled"));
     if (last.state === "error") notes.push(t("indexFailed", { message: last.error }));
-    if (last.errors) notes.push(t("mIndexErrors", { count: formatNumber(last.errors) }));
+    if (last.errors) notes.push(t("mIndexErrors", { count: formatNumber(last.errors) }, { count: last.errors }));
   }
   setNote(s.idxNote, notes.join(" "), { minor: last?.state === "done" && !last.errors });
 }
@@ -817,7 +830,7 @@ function showRun(p) {
     setLine(s.prevCounts, previewCounts(run), all);
     const [done, total] = run.stage === "stills" ? [run.stills_done, run.stills_total] : [run.done, run.total];
     s.prevBar.fill.style.width = `${total ? (done * 100) / total : 0}%`;
-    const queued = p.pending.length ? t("mPreviewsQueued", { count: p.pending.length }) : null;
+    const queued = p.pending.length ? t("mPreviewsQueued", { count: p.pending.length }, { count: p.pending.length }) : null;
     const note = (texts) => [Object.hasOwn(texts, run.waiting ?? "") ? t(texts[run.waiting]) : null, queued].filter(Boolean).join(" ");
     setNote(s.prevNote, note(PAUSED_SHORT), { full: note(PAUSED_FOR), minor: true });
     return;
@@ -830,7 +843,7 @@ function showRun(p) {
   if (run && (shell.runNote || (run.source === state.sourceId && run.state !== "done"))) {
     if (run.state === "done") {
       const key = run.stills_errors > 0 ? "mPreviewsIncomplete" : "mPreviewsDone";
-      note = t(key, { name: name(run.source), counts: previewCounts(run), count: formatNumber(run.stills_errors) });
+      note = t(key, { name: name(run.source), counts: previewCounts(run), count: formatNumber(run.stills_errors) }, { count: run.stills_errors });
       if (run.no_preview > 0) note += ` ${t("mPreviewsNone", { count: formatNumber(run.no_preview) })}`;
       if (run.stills_none > 0) note += ` ${t("mStillsNone", { count: formatNumber(run.stills_none) })}`;
       minor = key === "mPreviewsDone";
@@ -849,14 +862,14 @@ function showRun(p) {
 
 function updateNotes(p) {
   shell.ffmpegNote.hidden = p.ffmpeg !== false;
-  shell.cacheText.textContent = t("mCache", { size: formatSize(p.cache?.bytes ?? 0), files: formatNumber(p.cache?.files ?? 0) });
+  shell.cacheText.textContent = t("mCache", { size: formatSize(p.cache?.bytes ?? 0), files: formatNumber(p.cache?.files ?? 0) }, { files: p.cache?.files ?? 0 });
 }
 
 async function clearCache() {
   if (!(await confirmDialog(t("mCacheConfirm"), t("mCacheClear")))) return;
   try {
     const r = await api("DELETE", "/api/media/cache");
-    shell.cacheText.textContent = t("mCache", { size: formatSize(r.cache.bytes), files: formatNumber(r.cache.files) });
+    shell.cacheText.textContent = t("mCache", { size: formatSize(r.cache.bytes), files: formatNumber(r.cache.files) }, { files: r.cache.files });
     turns.ready.clear();
     state.dist.data = null; // says which previews are there
     showToast(t("mCacheCleared"));
@@ -905,7 +918,9 @@ async function poll() {
 
   // previews
   const oldRun = state.previews?.run;
+  const ffmpegNow = prev.ffmpeg && !state.previews?.ffmpeg; // found since the last poll (or this is the first)
   state.previews = prev;
+  if (ffmpegNow) ffmpegFound();
   const run = prev.run;
   const tiling = running(run) && run.stage !== "stills"; // the stills that follow can take hours
   if (running(run)) {
@@ -1125,8 +1140,8 @@ async function loadFolder({ keep = false } = {}) {
 function renderGallery(data) {
   const source = sourceById(data.source);
   shell.meta.textContent = [
-    t("mFolderStats", { files: formatNumber(data.media), size: formatSize(data.bytes) }),
-    data.total_media > data.media ? t("mFolderTotal", { files: formatNumber(data.total_media), size: formatSize(data.total_bytes) }) : null,
+    t("mFolderStats", { files: formatNumber(data.media), size: formatSize(data.bytes) }, { files: data.media }),
+    data.total_media > data.media ? t("mFolderTotal", { files: formatNumber(data.total_media), size: formatSize(data.total_bytes) }, { files: data.total_media }) : null,
     t("mIndexedAt", { time: formatTime(data.index.created_at) }),
   ].filter(Boolean).join(" · ");
   shell.addAll.disabled = !data.files.some((f) => f.kind === "video");
@@ -1273,6 +1288,7 @@ function thumb(source, path, kind, { offline = false, cached = true, onload, ong
     retryJobs.add(job);
     scheduleRetries();
   };
+  job.again = again; // also once ffmpeg is found (see ffmpegFound)
   return { ...pic, again };
 }
 
@@ -1280,6 +1296,7 @@ function thumb(source, path, kind, { offline = false, cached = true, onload, ong
 const retryJobs = new Set();
 let retryTimer = null;
 let retryActive = false;
+const ffmpegJobs = new Set(); // pictures that need ffmpeg, which was not found: they wait for it, see ffmpegFound
 
 function retryLater(job) {
   if (!job.img.isConnected) return; // no longer shown
@@ -1314,6 +1331,7 @@ function nextRetry() {
 async function runRetry() {
   retryTimer = null;
   for (const job of retryJobs) if (!job.img.isConnected) retryJobs.delete(job);
+  for (const job of ffmpegJobs) if (!job.img.isConnected) ffmpegJobs.delete(job);
   const job = nextRetry();
   if (job) {
     retryActive = true;
@@ -1326,11 +1344,21 @@ async function runRetry() {
     } catch (err) {
       if (TEMPORARY_ERRORS.includes(err.code)) retryLater(job);
       else if (err.code === "not_cached" && job.img.isConnected) job.ongiveup?.(); // source unplugged
-      // anything else stays as it is (no_preview, ffmpeg_missing, ...): the symbol remains
+      else if (err.code === "ffmpeg_missing" && job.img.isConnected) ffmpegJobs.add(job); // the symbol remains until then
+      // anything else stays as it is (no_preview, ...): the symbol remains
     }
     retryActive = false;
   }
   scheduleRetries(job ? 0 : RETRY_TICK_MS);
+}
+
+/** The server found ffmpeg after all (it looks again when it was found but did not run): one more try for what needed it. */
+function ffmpegFound() {
+  for (const job of ffmpegJobs) if (job.img.isConnected) job.again();
+  ffmpegJobs.clear();
+  const stills = stillsWithoutFfmpeg;
+  stillsWithoutFfmpeg = null;
+  if (stills?.seq === detailsSeq) stills.again();
 }
 
 /** ``turn``: the picture may have to be made first and waits for its turn (see loadInTurn); names its content. */
@@ -1433,7 +1461,7 @@ function groupInfo(data, group) {
   const members = data.files.filter((f) => f.group === group.key);
   const total = members.reduce((sum, f) => sum + (f.duration ?? NaN), 0);
   return [
-    t("mParts", { count: group.parts }),
+    t("mParts", { count: group.parts }, { count: group.parts }),
     Number.isNaN(total) ? null : clock(total),
     formatSize(group.size),
   ].filter(Boolean).join(" · ");
@@ -1638,10 +1666,29 @@ function addAllVideos() {
   const source = sourceById(data.source);
   const ctx = { data, source };
   const added = basket.add(data.files.filter((f) => f.kind === "video").map((f) => fileRef(ctx, f).entry));
-  showToast(added ? t("mAddedVideos", { count: formatNumber(added) }) : t("mNoNewVideos"));
+  showToast(added ? t("mAddedVideos", { count: formatNumber(added) }, { count: added }) : t("mNoNewVideos"));
 }
 
 // ------------------------------------------------------------------ details
+// What the details could not show for want of their source is asked for again once it is back (see loadSources).
+// What failed for another reason stays as it is.
+const SOURCE_AWAY = ["not_cached", "source_disconnected", "device_error"];
+const untilBack = new Map(); // part of the details ("stills", "image") -> { seq, again }
+let stillsWithoutFfmpeg = null; // { seq, again }: asked for again once ffmpeg is found (see ffmpegFound)
+
+/** ``again`` runs once the source of the details ``seq`` is connected again, unless other details are shown by then. */
+function whenBack(part, seq, again) {
+  untilBack.set(part, { seq, again });
+}
+
+/** The source of the open details is connected again. Each part is asked for once; what fails again waits again. */
+function sourceBack() {
+  const parts = [...untilBack.values()];
+  untilBack.clear();
+  for (const { seq, again } of parts) if (seq === detailsSeq) again();
+  shell.lightbox.again(); // its original, if that was missing for the same reason
+}
+
 function openDetails(ref, opener) {
   const before = state.selected;
   const same = before && basketKey(before.entry.source, before.entry.path) === ref.key;
@@ -1727,7 +1774,7 @@ function renderDetails() {
   );
   shell.details.hidden = false;
   if (file.kind === "video") loadFrames(sel, media, seq);
-  else showImage(sel, media);
+  else showImage(sel, media, seq);
 }
 
 const REVEAL_ERRORS = {
@@ -1759,7 +1806,7 @@ function syncDateHint() {
   shell.details.querySelector(".m-date.unreliable").title = note.textContent;
 }
 
-function showImage(sel, box) {
+function showImage(sel, box, seq) {
   const file = query({ source: sel.entry.source, path: sel.entry.path });
   const url = `/api/media/view?${file}`;
   const img = el("img", { src: url, alt: "" });
@@ -1769,6 +1816,13 @@ function showImage(sel, box) {
     img.hidden = true;
     button.disabled = true;
     note.hidden = false;
+    // an <img> does not tell why: once the source is back it is tried again, and stays as it is if it fails again
+    whenBack("image", seq, () => (img.src = `${url}&r=${++retryCounter}`));
+  });
+  img.addEventListener("load", () => {
+    img.hidden = false;
+    button.disabled = false;
+    note.hidden = true;
   });
   button.addEventListener("click", () => openLightbox([{ src: url, label: sel.entry.name, original: `/api/media/full?${file}` }], 0, button));
   box.replaceChildren(button, note);
@@ -1793,7 +1847,17 @@ async function loadFrames(sel, box, seq) {
     const retry = ["device_busy", "device_error", "cache_locked"].includes(err.code)
       ? el("button", { class: "btn small", type: "button", onclick: () => loadFrames(sel, box, seq) }, t("mRetry"))
       : null;
-    fill(box, el("p", { class: "m-status-note" }, text), retry);
+    const note = el("p", { class: "m-status-note" }, text);
+    fill(box, note, retry);
+    if (err.code === "ffmpeg_missing") stillsWithoutFfmpeg = { seq, again: () => note.isConnected && loadFrames(sel, box, seq) };
+    if (SOURCE_AWAY.includes(err.code)) {
+      whenBack("stills", seq, () => {
+        if (!note.isConnected) return; // the box shows something else by now, e.g. a transfer
+        const focused = box.contains(document.activeElement); // the button to try again goes
+        loadFrames(sel, box, seq);
+        if (focused) shell.details.querySelector("h2")?.focus({ preventScroll: true });
+      });
+    }
     return;
   }
   if (late()) return;
@@ -1912,6 +1976,7 @@ function buildPicture() {
   let base = null; // size of the fitted picture
   let url = null; // of the original
   let original = "none"; // see needsOriginal
+  let missing = null; // why the original failed: the code of the server, if it said one
   let loading = null; // AbortController of the original
   let wish = null; // { point, part } a double click wants to zoom to once the original is there
   let aim = null; // of the mouse wheel, see keepsAim
@@ -1978,9 +2043,13 @@ function buildPicture() {
     const { signal } = loading;
     signal.addEventListener("abort", () => image.removeAttribute("src"));
     setOriginal("loading");
+    missing = null;
     try {
       const response = await fetch(url, { signal });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) {
+        missing = (await response.json().catch(() => null))?.detail?.code ?? null;
+        throw new Error(`HTTP ${response.status}`);
+      }
       await response.blob(); // all of it: the browser then has the picture in its cache (no blob: address, see the CSP)
       image.src = url;
       await image.decode();
@@ -2052,6 +2121,12 @@ function buildPicture() {
       apply(FITTED);
     },
     forget: () => (wish = null),
+    /** The source is back: an original that was missing for want of it comes now if zoomed, else with the next zoom. The view stays. */
+    again() {
+      if (original !== "failed" || !SOURCE_AWAY.includes(missing)) return;
+      setOriginal("idle");
+      if (needsOriginal(view, original)) loadOriginal();
+    },
     show(item) {
       stop();
       shown = null;
@@ -2081,7 +2156,7 @@ function buildLightbox() {
   const close = el("button", { class: "btn icon-btn m-lb-close", type: "button", "aria-label": t("mCloseZoom"), title: t("mCloseZoom") }, icon("close"));
   const stage = el("div", { class: "m-lb-stage" }, prev, el("figure", { class: "m-lb-figure" }, picture.frame, el("div", { class: "m-lb-text" }, caption, picture.note)), next);
   const dialog = el("dialog", { class: "m-lightbox", "aria-label": t("mLightbox"), "aria-describedby": "m-lb-caption" }, close, stage);
-  const lb = { dialog, prev, next, items: [], index: 0, opener: null };
+  const lb = { dialog, prev, next, items: [], index: 0, opener: null, again: picture.again };
   const show = (index) => {
     lb.index = index;
     const item = lb.items[index];
@@ -2228,7 +2303,7 @@ function removeFromBasket(item, button) {
 
 async function confirmClearBasket() {
   if (!basket.count) return;
-  if (!(await confirmDialog(t("mBasketClearConfirm", { count: formatNumber(basket.count) }), t("mBasketClear")))) return;
+  if (!(await confirmDialog(t("mBasketClearConfirm", { count: formatNumber(basket.count) }, { count: basket.count }), t("mBasketClear")))) return;
   basket.clear();
   basketHome().focus();
 }
@@ -2433,7 +2508,7 @@ function renderPickLists() {
   d.openNote.hidden = open.length > 0 || !all.length;
   d.openNote.textContent = t("mDistAllDone");
   d.expandCount.textContent = formatNumber(open.length);
-  d.expand.setAttribute("aria-label", t("mDistExpandLabel", { count: formatNumber(open.length) }));
+  d.expand.setAttribute("aria-label", t("mDistExpandLabel", { count: formatNumber(open.length) }, { count: open.length }));
   d.rows.clear();
   d.thumbs.clear();
 
@@ -2528,18 +2603,25 @@ function syncPicked() {
     row.classList.toggle("picked", box.checked);
   }
   for (const [key, button] of d.thumbs) button.setAttribute("aria-pressed", String(picked.has(key)));
-  d.hint.textContent = items.length ? t("mDistPicked", { files: filesText(items) }) : t("mDistHint");
+  d.hint.textContent = items.length ? t("mDistPicked", { files: filesText(items) }, { count: items.length }) : t("mDistHint");
   d.smallPicked.textContent = t("mDistPickedShort", { count });
   d.pickAll.disabled = !d.rows.size;
   d.pickNone.disabled = !items.length;
-  for (const { button, name } of d.here) {
-    button.hidden = !items.length;
-    button.textContent = t("mDistHere", { count });
-    button.setAttribute("aria-label", t("mDistHereLabel", { files: filesText(items), name }));
-  }
+  syncHere(d.here, items);
   if (d.hereBig) {
     d.hereBig.disabled = !items.length;
     d.hereBig.textContent = items.length ? t("mDistHereBig", { files: filesText(items) }) : t("mDistHereNone");
+  }
+}
+
+/** "Hierher (n)" on these buttons of the tree; counted once for all of them, there can be tens of thousands. */
+function syncHere(buttons, items = openItems().filter((item) => state.dist.picked.has(keyOf(item)))) {
+  const text = t("mDistHere", { count: formatNumber(items.length) });
+  const files = filesText(items);
+  for (const { button, name } of buttons) {
+    button.hidden = !items.length;
+    button.textContent = text;
+    button.setAttribute("aria-label", t("mDistHereLabel", { files, name }));
   }
 }
 
@@ -2605,6 +2687,22 @@ function dropZone(node, target) {
 }
 
 // -- target folders
+// A folder can have tens of thousands of subfolders (%TEMP%). Built in one go, their rows blocked the page for seconds.
+// Long lists are built in blocks: the first one and those with what has to be there at once come right away, the
+// others a bit at a time afterwards, while the page keeps answering. Until then a stand-in of the same height keeps
+// their place. Nothing is left out, the order stays.
+const TREE_BLOCK = 200; // rows built together
+const TREE_SLICE_MS = 30; // building at once, then the page gets its turn
+let treeSeq = 0; // the blocks still to be built belong to this drawing of the tree
+let rowHeight = 0; // of one row, for the stand-ins
+const rowPaths = new WeakMap(); // row of the tree -> its folder
+
+/** ``path`` is ``folder`` or lies inside it (whole names only). */
+function inFolder(path, folder) {
+  const prefix = folder.endsWith("\\") ? folder : `${folder}\\`;
+  return samePath(path, folder) || (path.length > prefix.length && samePath(path.slice(0, prefix.length), prefix));
+}
+
 function renderDrives() {
   const d = shell.dist;
   const s = state.dist;
@@ -2689,9 +2787,44 @@ function plannedCounts() {
 function renderTargets() {
   const d = shell.dist;
   const s = state.dist;
+  const seq = ++treeSeq;
   const planned = plannedCounts();
   const used = [...planned.keys()].concat(s.view ?? []);
+  // there at once: the opened folder, the one being named, the row with the focus and the rows of open folders
+  const active = document.activeElement;
+  const focused = active && d.tree.contains(active) ? rowPaths.get(active.closest(".m-target-row")) : null;
+  const wanted = [s.view, s.edit?.place === "tree" ? s.edit.path : null, focused].filter(Boolean);
+  const now = (k) => s.open.has(k.path) || wanted.some((p) => inFolder(p, k.path));
+  const later = []; // [stand-in, folders]
+  let measured = false;
   d.here = [];
+  const standIn = (block) => {
+    if (!measured) rowHeight = d.tree.querySelector(".m-target-row")?.offsetHeight || rowHeight; // the old rows are still there
+    measured = true;
+    const li = el("li", { class: "m-target-later", "aria-hidden": "true", style: rowHeight ? { height: `${block.length * rowHeight}px` } : null });
+    later.push([li, block]);
+    return li;
+  };
+  const rows = (kids) => {
+    const out = [];
+    for (let i = 0; i < kids.length; i += TREE_BLOCK) {
+      const block = kids.slice(i, i + TREE_BLOCK);
+      if (i && !block.some(now)) out.push(standIn(block));
+      else out.push(...block.map((k) => node(k.name, k.path, "dir")));
+    }
+    return out;
+  };
+  const build = () => {
+    if (seq !== treeSeq || !d.tree.isConnected) return; // drawn again meanwhile, or the page was left
+    const end = performance.now() + TREE_SLICE_MS;
+    const from = d.here.length;
+    do {
+      const [li, block] = later.shift();
+      li.replaceWith(...block.map((k) => node(k.name, k.path, "dir")));
+    } while (later.length && performance.now() < end);
+    syncHere(d.here.slice(from));
+    if (later.length) setTimeout(build, 0);
+  };
   const node = (name, path, symbol) => {
     const isOpen = s.open.has(path);
     const kids = targetChildren(path, used);
@@ -2723,12 +2856,13 @@ function renderTargets() {
     let row = nameForm("rename", "tree", path);
     if (!row) {
       row = el("div", { class: `m-target-row${s.view && samePath(s.view, path) ? " active" : ""}` }, main, here, change, look);
+      rowPaths.set(row, path);
       dropZone(row, () => path);
     }
     const added = isOpen ? nameForm("new", "tree", path) : null;
     let below = null;
-    if (added) below = el("ul", {}, el("li", {}, added), kids.map((k) => node(k.name, k.path, "dir")));
-    else if (isOpen && kids.length) below = el("ul", {}, kids.map((k) => node(k.name, k.path, "dir")));
+    if (added) below = el("ul", {}, el("li", {}, added), rows(kids));
+    else if (isOpen && kids.length) below = el("ul", {}, rows(kids));
     else if (isOpen && s.errors.has(path)) below = el("p", { class: "m-status-note" }, s.errors.get(path));
     else if (isOpen && !s.children.has(path)) below = el("p", { class: "m-status-note" }, t("loading"));
     else if (isOpen && path === s.drive) below = el("p", { class: "m-status-note" }, t("mDistNoSubfolders"));
@@ -2738,6 +2872,13 @@ function renderTargets() {
     const drive = s.drives.find((x) => s.drive && samePath(x.path, s.drive));
     fill(d.tree, s.drive ? node(drive?.label ? `${drive.label} (${s.drive.slice(0, 2)})` : s.drive, s.drive, "drive") : null);
   });
+  if (later.length) {
+    if (!rowHeight) { // the first rows ever: nothing to keep in place yet
+      rowHeight = d.tree.querySelector(".m-target-row")?.offsetHeight ?? 0;
+      for (const [li, block] of later) li.style.height = `${block.length * rowHeight}px`;
+    }
+    setTimeout(build, 0);
+  }
   syncPicked();
 }
 
@@ -3087,7 +3228,7 @@ function renderTarget() {
     head,
     form(),
     here,
-    data.truncated ? el("p", { class: "warning m-note" }, t("mDistTruncated", { count: formatNumber(data.files.length) })) : null,
+    data.truncated ? el("p", { class: "warning m-note" }, t("mDistTruncated", { count: formatNumber(data.files.length) }, { count: data.files.length })) : null,
     tiles.length ? el("ul", { class: "m-grid" }, tiles) : el("p", { class: "m-basket-empty" }, t("mDistFolderEmpty")),
   ));
   syncPicked();

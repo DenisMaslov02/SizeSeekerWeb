@@ -18,6 +18,9 @@ from sizeseekerweb import media_plan, media_sources, media_transfer, wpd
 from sizeseekerweb.app import STATIC_DIR
 from sizeseekerweb.media_transfer import CONFIRMATION, ORIGINALS, STATUSES, TransferManager, TransferRun
 
+from .test_layout_ui import function as js_function
+from .test_layout_ui import js as page_js
+
 TRANSFER_JS = (STATIC_DIR / "transfer.js").read_text(encoding="utf-8")
 RULES_JS = (STATIC_DIR / "transfer_rules.js").read_text(encoding="utf-8")
 MEDIA_JS = (STATIC_DIR / "media.js").read_text(encoding="utf-8")
@@ -168,6 +171,32 @@ def test_words_of_the_order():
     assert texts("mStepOverview")[1] == "Review & run"
     assert all(CONFIRMATION in text for text in texts("mDelWord"))
     assert "mOverLater" not in I18N_JS
+
+
+def test_the_drive_of_originals_on_the_pc_has_one_colon():
+    """The finished text, in German and English: "C: in den Papierkorb", not "C:: in den Papierkorb"."""
+    sources = {"dir-1": {"path": "C:\\Bilder\\2024"}, "dir-2": {"path": "j:\\Fotos"}}
+    said = page_js(f"""
+        globalThis.document = {{ documentElement: {{}} }}; // for setLang
+        {I18N_JS}
+        const sources = {json.dumps(sources)};
+        const host = {{ source: (id) => sources[id] }};
+        {js_function("placeName", TRANSFER_JS)}
+        const said = {{}};
+        for (const lang of ["de", "en"]) {{
+          setLang(lang);
+          said[lang] = [
+            placeName({{ source: "dir-1", name: "Bilder", how: "recycle_bin" }}),
+            placeName({{ source: "dir-2", name: "Fotos", how: "recycle_bin" }}),
+            placeName({{ source: "dir-gone", name: "Alt", how: "recycle_bin" }}), // a source the page no longer knows
+            placeName({{ source: "mtp-1", name: "Pixel", how: "permanent" }}),
+          ];
+        }}
+        done(said);""")
+    assert said == {
+        "de": ["C: in den Papierkorb", "J: in den Papierkorb", "Alt: in den Papierkorb", "Handy: endgültig"],
+        "en": ["C: to the recycle bin", "J: to the recycle bin", "Alt: to the recycle bin", "Phone: for good"],
+    }
 
 
 # ---------------------------------------------------------------- what can only be read

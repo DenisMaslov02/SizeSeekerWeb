@@ -60,6 +60,25 @@ from .system import one_line
 
 log = logging.getLogger(__name__)
 
+
+def _heif_decoder() -> str | None:
+    """Teaches Pillow HEIC/HEIF with pi-heif (a decoder only); which one it is, None without it.
+
+    Without pi-heif, or if its DLLs do not load, HEIC/HEIF pictures get no previews, as before 1.3.1.
+    """
+    try:
+        import pi_heif
+        libheif = pi_heif.libheif_version()  # loads the decoder: fails here, not with the first picture
+    except (ImportError, OSError) as exc:
+        log.warning("HEIC/HEIF pictures get no previews: %s", one_line(str(exc)))
+        return None
+    pi_heif.register_heif_opener()
+    decoder = f"pi-heif {pi_heif.__version__}, libheif {libheif}"
+    log.info("HEIC/HEIF pictures: %s", decoder)
+    return decoder
+
+
+HEIF_DECODER = _heif_decoder()
 THUMB_SIZE = 320       # tiles: longest side in pixels
 VIEW_SIZE = 1600       # large view of an image
 FULL_SIZE = 8192       # an image for zooming in, unless the original itself is sent
@@ -68,9 +87,11 @@ LARGEST_PICTURE = 205_000_000  # pixels of a JPEG that is still read, see open_p
 SCALED_FORMATS = ("JPEG", "MPO")  # read at a smaller scale (draft); others are always read whole
 FRAME_SIZE = 1280      # video stills
 FRAME_COUNT = 6
+LOOK_BACK = 1.0        # seconds before a still past the last frame in which that frame is looked for
 JPEG_QUALITY = 85
 TOOL_TIMEOUT = 60      # seconds per ffmpeg call
 PROBE_TIMEOUT = 30     # seconds per ffprobe / "ffmpeg -version" call
+TOOLS_AGAIN = 300.0    # seconds until ffmpeg that was found but did not run is looked for again
 FRAMES_TIMEOUT = 180   # all stills of one local video together, without the time they waited in the background
 REQUEST_REST = 1.0     # seconds after the last request until stills are made in the background again
 PLAYING_REST = 5.0     # the same after a video was sent: the browser gets a long one piece by piece
@@ -89,6 +110,7 @@ UNPLUGGED_AFTER = 2    # looks in a row without a source: one can fail while the
 SOURCE_GONE = "source_disconnected"  # error codes of a run or job, translated by the UI
 DEVICE_FAILED = "device_error"
 INDEX_OUTDATED = "index_outdated"
+FILE_MISSING = "file_missing"      # the indexed file is not there any more (an IndexOutdatedError, too)
 DATA_DRIVE_FULL = "data_drive_full"
 DEVICE_ERRORS = 20     # files in a row the phone fails to deliver: the run ends, it is not about the files
 RETRY_AFTER = (60.0, 300.0, 900.0)   # seconds until such a run is tried again, then not before plugging in
@@ -143,7 +165,12 @@ class SourceGoneError(NotCachedError):
 
 
 class IndexOutdatedError(PreviewError):
-    """The file changed or vanished since it was indexed."""
+    """The file changed or vanished since it was indexed; ``reason`` "file_changed" or "file_missing"."""
+
+    @property
+    def code(self) -> str:
+        """The error code for the page: FILE_MISSING if the file is not there any more, else INDEX_OUTDATED."""
+        return FILE_MISSING if self.reason == FILE_MISSING else INDEX_OUTDATED
 
 
 class WrongKindError(PreviewError):
@@ -271,12 +298,11 @@ def run_tool(args: list[str], timeout: float,
     """
     flags = CREATE_NO_WINDOW | (BELOW_NORMAL_PRIORITY_CLASS if stop is not None else 0)
     try:
-        with subprocess.Popen(
+        with child_job.tied(subprocess.Popen)(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=flags if os.name == "nt" else 0,
         ) as process:
             try:
-                child_job.tie(process)
                 stdout, stderr = _output(process, timeout, stop)
             except (subprocess.TimeoutExpired, ToolStopped):
                 process.kill()
@@ -324,6 +350,20 @@ def frame_command(ffmpeg: str, source: str, seconds: float, size: int, output: s
     return [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
             "-ss", f"{max(seconds, 0.0):.3f}", "-i", source,
             "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn", "-vf", fit,
+            "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-update", "1", "-y", output]
+
+
+def last_frame_command(ffmpeg: str, source: str, seconds: float, size: int, output: str) -> list[str]:
+    """Like frame_command, but the frame shown at ``seconds``: the last one of the LOOK_BACK seconds up to it.
+
+    Each of them overwrites ``output`` (``-update 1``), so there is one even if ``seconds`` lies past the
+    last frame: a time rounded up, or a short video whose sound goes on longer than its picture.
+    """
+    start = max(seconds - LOOK_BACK, 0.0)
+    fit = f"scale=w='min(iw,{size})':h='min(ih,{size})':force_original_aspect_ratio=decrease"
+    return [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+            "-ss", f"{start:.3f}", "-t", f"{seconds - start + 0.001:.3f}", "-i", source,
+            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", fit,
             "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-update", "1", "-y", output]
 
 
@@ -417,6 +457,12 @@ def _rgb_profile(img: Image.Image) -> bytes | None:
 # pictures made before are not sent any more (they go with the next clearing of the cache).
 # "view" 2: with the colour profile, like the picture for zooming in that takes its place.
 KIND_VERSIONS = {"view": 2}
+# Before 1.3.1 there was no decoder for HEIC/HEIF: every tile and large view made of such a file failed and was
+# remembered so, under its key. With the decoder these pictures get new keys and are made. The tile of one on a
+# phone keeps its key: it is the phone's own thumbnail, which never needed the decoder, so the tiles it gave stay,
+# and so do the failures the phone was the cause of. Pictures for zooming in are never remembered as failed.
+HEIF_EXTENSIONS = (".heic", ".heif")
+HEIF_KINDS = ("thumb", "view")
 
 
 def cache_key(source_id: str, path: str, size: int, mtime: float | None, kind: str) -> str:
@@ -424,8 +470,17 @@ def cache_key(source_id: str, path: str, size: int, mtime: float | None, kind: s
     fields = [source_id, path, size, mtime, kind]
     if kind in KIND_VERSIONS:
         fields.append(KIND_VERSIONS[kind])
+    if _decoded_heif(source_id, path, kind):
+        fields.append("heif")
     raw = json.dumps(fields)
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:40]
+
+
+def _decoded_heif(source_id: str, path: str, kind: str) -> bool:
+    """Is it a picture of a HEIC/HEIF file the decoder makes? Without one it stays as before, see HEIF_KINDS."""
+    if not HEIF_DECODER or kind not in HEIF_KINDS or os.path.splitext(path)[1].lower() not in HEIF_EXTENSIONS:
+        return False
+    return kind != "thumb" or not source_id.startswith("mtp-")  # mtp-: a phone, see media_sources.MtpSource
 
 
 # ---------------------------------------------------------------- cache
@@ -1061,7 +1116,7 @@ class FramesJob:
             if not isinstance(exc, CacheLockedError):  # PreviewCache has logged that one
                 log.warning("stills of %s failed", one_line(self.item.path), exc_info=True)
             self.state = "error"
-            self.error_message = (INDEX_OUTDATED if isinstance(exc, IndexOutdatedError)
+            self.error_message = (exc.code if isinstance(exc, IndexOutdatedError)
                                   else getattr(exc, "reason", "") or str(exc) or type(exc).__name__)
         finally:
             if target is not None:
@@ -1077,7 +1132,7 @@ class FramesJob:
             if self.lrv:
                 found = self.manager._beside(phone, self.item, self.item.entry["lrv"])
                 if found is None:
-                    raise IndexOutdatedError("file_missing")
+                    raise IndexOutdatedError(FILE_MISSING)
             with open(target, "xb") as out, closing(phone.dev.read(found.id)) as blocks:
                 for block in blocks:
                     if self._cancel.is_set():
@@ -1138,6 +1193,9 @@ class PreviewManager:
         self.cache = PreviewCache(media.base / "cache")
         self.auto = auto
         self._tools = tools
+        self._tools_lock = threading.Lock()  # one look for ffmpeg at a time, see tools
+        self._tools_due = math.inf           # when to look for it again: given tools stay as they are
+        self._tools_looking = False          # in the background right now
         self._run_tool = runner or run_tool
         self.run: PreviewRun | None = None
         self.job: FramesJob | None = None
@@ -1168,10 +1226,41 @@ class PreviewManager:
     # -- helpers
     @property
     def tools(self) -> Tools:
-        with self._lock:
-            if self._tools is None:
-                self._tools = find_tools()
+        """ffmpeg and ffprobe, looked for when they are first needed. Once found, they stay.
+
+        ffmpeg that was found but did not run ("-version" failed or took longer than
+        PROBE_TIMEOUT: a busy drive or a virus scanner, perhaps) is looked for again
+        TOOLS_AGAIN seconds later, in the background, so that nobody waits for it. If
+        there is no ffmpeg at all, it is not looked for again until the next start.
+        """
+        with self._tools_lock:  # not the lock of the previews: the look may take PROBE_TIMEOUT
+            if self._tools is None:  # the first look: whoever needs ffmpeg waits for it
+                self._tools, self._tools_due = self._look_for_tools()
+            elif not self._tools_looking and self.clock() >= self._tools_due:
+                self._tools_looking = True
+                threading.Thread(target=self._look_again, daemon=True, name="sizeseeker-ffmpeg").start()
             return self._tools
+
+    def _look_for_tools(self) -> tuple[Tools, float]:
+        """find_tools(), and when to look again: never, unless it found ffmpeg that did not run."""
+        asked = []
+
+        def version(ffmpeg: str):
+            asked.append(ffmpeg)
+            return ffmpeg_version(ffmpeg)
+
+        tools = find_tools(version=version)
+        return tools, (self.clock() + TOOLS_AGAIN if asked and not tools.available else math.inf)
+
+    def _look_again(self) -> None:
+        """The look for ffmpeg in the background, see :attr:`tools`."""
+        tools, due = self._tools, self.clock() + TOOLS_AGAIN
+        try:
+            tools, due = self._look_for_tools()
+        except Exception:  # noqa: BLE001 - the next look may work
+            log.warning("could not look for ffmpeg", exc_info=True)
+        with self._tools_lock:
+            self._tools, self._tools_due, self._tools_looking = tools, due, False
 
     def _source(self, source_id: str):
         stamp, sources = self._sources
@@ -1238,10 +1327,22 @@ class PreviewManager:
         try:
             st = os.stat(path)
         except OSError:
-            raise IndexOutdatedError("file_missing") from None
+            raise IndexOutdatedError(FILE_MISSING) from None
         mtime = entry["mtime"]
         if st.st_size != entry["size"] or (mtime is not None and abs(st.st_mtime - mtime) > 0.001):
             raise IndexOutdatedError("file_changed")
+
+    @staticmethod
+    @contextmanager
+    def _unless_gone(source):
+        """A local file that is not as indexed, while its whole drive or folder is gone: SourceGoneError,
+        as for a source that is known to be disconnected. Not a missing file."""
+        try:
+            yield
+        except IndexOutdatedError:
+            if not os.path.isdir(source.path):
+                raise SourceGoneError(SOURCE_GONE) from None
+            raise
 
     def _check_space(self, size: int) -> None:
         """InsufficientSpaceError if a transfer does not fit, even without the kept pictures and then
@@ -1276,11 +1377,11 @@ class PreviewManager:
         return seconds if math.isfinite(seconds) and seconds > 0 else None
 
     def _frame(self, item: Item, kind: str, source: str, seconds: float, size: int,
-               timeout: float = TOOL_TIMEOUT, run: PreviewRun | None = None) -> None:
+               timeout: float = TOOL_TIMEOUT, run: PreviewRun | None = None, command=frame_command) -> None:
         tools = self.tools
 
         def render(output):
-            result = self._tool(frame_command(tools.ffmpeg, source, seconds, size, output), timeout, run)
+            result = self._tool(command(tools.ffmpeg, source, seconds, size, output), timeout, run)
             if result is None:
                 raise _TimedOut("ffmpeg timed out")
             if result.returncode != 0:
@@ -1311,7 +1412,18 @@ class PreviewManager:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise _TimedOut("timed out")
-            self._frame(item, f"frame-{i}", source, seconds, FRAME_SIZE, min(TOOL_TIMEOUT, left), run)
+            try:
+                self._frame(item, f"frame-{i}", source, seconds, FRAME_SIZE, min(TOOL_TIMEOUT, left), run)
+            except _TimedOut:
+                raise
+            except _Failed:
+                # Nothing at ``seconds``: it can lie past the last frame (see last_frame_command). Then the
+                # frame shown at that time; only then, so that the stills of all other videos stay as they are.
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise
+                self._frame(item, f"frame-{i}", source, seconds, FRAME_SIZE, min(TOOL_TIMEOUT, left), run,
+                            last_frame_command)
         return duration
 
     # -- stills in the background
@@ -1657,7 +1769,8 @@ class PreviewManager:
                 self._mtp_view(source, item, key)
             else:
                 path_ = self._local_path(source, item)
-                self._check_unchanged(path_, item.entry)
+                with self._unless_gone(source):
+                    self._check_unchanged(path_, item.entry)
                 self.cache.store(key, lambda out: render_image(path_, VIEW_SIZE, out, keep_profile=True), item.path)
         except _Failed as exc:
             self.cache.set_failure(key, str(exc))
@@ -1796,7 +1909,8 @@ class PreviewManager:
                 result.update(needs_transfer=True, size=size, estimated_seconds=_estimate(size))
                 return result
             else:
-                video = self._stills_source(source, item)
+                with self._unless_gone(source):
+                    video = self._stills_source(source, item)
             try:
                 self._render_frames(item, video)
             except _Failed as exc:
@@ -2309,8 +2423,8 @@ class PreviewManager:
         None while that is not possible: the source is being made or waits for it, a run makes the
         tiles of another one, or the source is being indexed or has no index.
 
-        Asked for all the time by the open page: the whole index is only read when it is new or
-        the cache was cleared, the cache only when something was added to it. Never looks for
+        Asked for all the time by the open page: the whole index is only read when it is new, the
+        cache was cleared or ffmpeg was found, the cache only when something was added to it. Never looks for
         the source itself, so whether it is connected is for the caller to know.
         """
         if not self._can_start(source_id):
@@ -2321,15 +2435,16 @@ class PreviewManager:
                 self._open.pop(source_id, None)
                 return None
             clears, changes = self.cache.clears, self.cache.changes  # before looking
+            ffmpeg = self.tools.available  # what can be made, if it is found later (see tools)
             known = self._open.get(source_id)
-            if known is not None and known[0] == (index, clears):
+            if known is not None and known[0] == (index, clears, ffmpeg):
                 _, seen, tiles, stills = known
             else:
                 seen, source_type = None, self.media.indexed_type(source_id)
                 tiles, stills = self._wanted(source_id, source_type) if source_type else (set(), {})
             if (tiles or stills) and seen != changes:
                 tiles, stills = self._without(tiles, stills, self.cache.keys(), self.cache.failures())
-            self._open[source_id] = ((index, clears), changes, tiles, stills)
+            self._open[source_id] = ((index, clears, ffmpeg), changes, tiles, stills)
             return len(tiles), len(stills)
 
     def wait(self, timeout: float = 60) -> None:

@@ -48,6 +48,7 @@ from .media_index import (
 )
 from .media_plan import MAX_BODY, PlanError, PlanStore, TargetBrowser
 from .media_preview import (
+    FILE_MISSING,
     FRAME_COUNT,
     Activity,
     CacheLockedError,
@@ -156,7 +157,9 @@ def media_router(media: MediaIndexManager, error, checked_dir) -> APIRouter:
             raise error(404, "no_preview", f"No preview for this file ({exc.reason})") from None
         except NotCachedError:
             raise error(404, "not_cached", "Not in the preview cache") from None
-        except IndexOutdatedError:
+        except IndexOutdatedError as exc:
+            if exc.code == FILE_MISSING:
+                raise error(409, FILE_MISSING, "The file is no longer there - re-index the source") from None
             raise error(409, "index_outdated", "The file changed since indexing - re-index the source") from None
         except DeviceBusyError:
             raise error(503, "device_busy", "The phone is busy with a transfer") from None

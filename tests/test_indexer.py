@@ -1,4 +1,6 @@
+import logging
 import os
+import subprocess
 import sys
 
 import pytest
@@ -17,6 +19,27 @@ from sizeseekerweb.scanner import BIG_FILE_THRESHOLD
 from .conftest import make_junction, write
 
 MB = BIG_FILE_THRESHOLD
+# The app starts a run and ends while it is going (Ctrl+C, "Quit" in the tray): the thread of the run
+# goes with the process, after the first folder.
+APP_ENDS_DURING_A_RUN = """
+import sys, threading
+from pathlib import Path
+from sizeseekerweb import indexer
+
+data, root = Path(sys.argv[1]), sys.argv[2]
+underway = threading.Event()
+scan_dir = indexer.IndexBuild._scan_dir
+
+def first_folder_then_on(self, writer, index, path):
+    found = scan_dir(self, writer, index, path)
+    underway.set()
+    threading.Event().wait()
+    return found
+
+indexer.IndexBuild._scan_dir = first_folder_then_on
+indexer.IndexManager(data, roots_provider=lambda: [root], workers=1).start()
+sys.exit(0 if underway.wait(30) else 2)
+"""
 
 
 def build(tmp_path, root) -> IndexManager:
@@ -135,6 +158,48 @@ def test_cancel_keeps_the_old_index(tmp_path, tree):
     b.run()
     assert b.state == "cancelled"
     assert names(m.search("huge", "all", 10)) == ["huge.iso"]
+
+
+def finished_index(tmp_path, tree) -> dict:
+    """Build an index, with its duplicates saved, and close it: the files of ``index``."""
+    m = build(tmp_path, tree)
+    m.duplicates.wait()
+    m.close()
+    return {p.name: p.read_bytes() for p in (tmp_path / "data" / "index").iterdir()}
+
+
+def test_the_run_of_an_app_that_ended_leaves_nothing_after_the_next_start(tmp_path, tree):
+    """index.new stayed in the data folder until the next run when the app ended during one."""
+    data = tmp_path / "data"
+    kept = finished_index(tmp_path, tree)
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p or os.getcwd() for p in sys.path))
+    app = subprocess.run([sys.executable, "-c", APP_ENDS_DURING_A_RUN, str(data), str(tree)],
+                         env=env, capture_output=True, text=True, timeout=60)
+    assert app.returncode == 0, app.stderr
+    assert (data / "index.new" / "names.bin").exists()  # what the run left behind
+
+    again = IndexManager(data, roots_provider=lambda: [str(tree)])
+    assert not (data / "index.new").exists()
+    again.duplicates.wait()
+    assert {p.name: p.read_bytes() for p in (data / "index").iterdir()} == kept
+    assert names(again.search("huge", "all", 10)) == ["huge.iso"]
+    again.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows keeps an open file from being removed")
+def test_an_unfinished_index_that_cannot_be_removed_is_in_the_log(tmp_path, tree, caplog):
+    data = tmp_path / "data"
+    finished_index(tmp_path, tree)
+    write(data / "index.new" / "names.bin", 3)
+    with caplog.at_level(logging.WARNING, logger="sizeseekerweb.indexer"):
+        with open(data / "index.new" / "names.bin", "rb"):  # e.g. a virus scanner
+            again = IndexManager(data, roots_provider=lambda: [str(tree)])
+    said = [r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and str(data / "index.new") in r.getMessage()]
+    assert len(said) == 1 and "names.bin" in said[0], caplog.text
+    assert (data / "index.new" / "names.bin").exists()
+    assert names(again.search("huge", "all", 10)) == ["huge.iso"]  # the index opens all the same
+    again.close()
 
 
 def test_search_without_index(tmp_path, tree):

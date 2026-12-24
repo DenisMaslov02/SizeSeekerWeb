@@ -1,6 +1,6 @@
 import { formatDuration, formatNumber, formatPercent, formatSize, formatTime, getLang, setLang, t } from "./i18n.js";
 import { squarify } from "./treemap.js";
-import { POLL_IDLE_MS, SOURCES_EVERY, api, el, icon, reveal, showCrumbs, showToast } from "./ui.js";
+import { POLL_IDLE_MS, SOURCES_EVERY, api, el, fill, icon, reveal, showCrumbs, showToast } from "./ui.js";
 import { renderMedia } from "./media.js";
 
 const view = document.getElementById("view");
@@ -94,29 +94,39 @@ let sourcesRequest = null; // the one going on; a page opened again meanwhile wa
 /** Keeps the phones behind the drives up to date while the page is shown; everything else stays as it is. */
 async function watchPhones(token, list, none) {
   const cards = new Map(); // source id -> { li, facts }
+  let results = []; // the finished scans of phones (the server keeps them in memory)
   while (token === renderToken) {
     sourcesRequest ??= api("GET", "/api/media/sources").catch(() => null).finally(() => (sourcesRequest = null));
-    const sources = await sourcesRequest;
+    const [sources, scans] = await Promise.all([sourcesRequest, api("GET", "/api/phone-scans").catch(() => null)]);
     if (token !== renderToken) return;
-    if (sources) showPhones(sources.filter((s) => s.type === "mtp" && s.connected), cards, list, none);
+    results = scans ?? results; // no answer this time: what was known stays
+    if (sources) showPhones(sources.filter((s) => s.type === "mtp" && s.connected), cards, list, none, results);
     await new Promise((resolve) => setTimeout(resolve, PHONES_MS));
   }
 }
 
-function showPhones(phones, cards, list, none) {
-  const ids = new Set(phones.map((p) => p.id));
+/**
+ * The connected phones, and behind them those unplugged that have a scan result (in the order of the results).
+ * A tile that is there keeps its place and its link when its phone is unplugged or plugged in again.
+ */
+function showPhones(phones, cards, list, none, results = []) {
+  const shown = new Map(phones.map((p) => [p.id, p]));
+  for (const r of results) {
+    if (!shown.has(r.source)) shown.set(r.source, { id: r.source, name: r.root, connected: false, finished_at: r.finished_at });
+  }
   for (const [id, { li }] of cards) {
-    if (ids.has(id)) continue;
+    if (shown.has(id)) continue;
     if (li.contains(document.activeElement)) view.focus({ preventScroll: true });
     li.remove();
     cards.delete(id);
   }
-  for (const phone of phones) {
-    const facts = JSON.stringify([phone.name, phone.free, phone.total]);
+  for (const phone of shown.values()) {
+    const facts = JSON.stringify(phone.connected ? [phone.name, phone.free, phone.total] : ["offline", phone.name, phone.finished_at]);
     const known = cards.get(phone.id);
     if (known?.facts === facts) continue;
-    const li = phoneCard(phone);
+    const li = phone.connected ? phoneCard(phone) : offlinePhoneCard(phone);
     if (known) {
+      known.li.firstChild.className = li.firstChild.className; // greyed or not
       known.li.firstChild.replaceChildren(...li.firstChild.childNodes); // the link stays, and the focus with it
       known.facts = facts;
     } else {
@@ -158,6 +168,13 @@ function phoneCard({ id, name, free, total }) {
   return driveCard(phoneHref(id, ""), "phone", t("mTypePhone"), name, known ? driveSpace(total - free, free, total) : null);
 }
 
+/** A phone that is not plugged in, but was scanned: greyed like a source of the gallery, it opens the last result. */
+function offlinePhoneCard({ id, name, finished_at: at }) {
+  const li = driveCard(phoneHref(id, ""), "phone", t("mTypePhone"), name, el("span", { class: "drive-meta" }, t("phoneOfflineCard", { time: formatTime(at) })));
+  li.firstChild.classList.add("offline");
+  return li;
+}
+
 /** A folder of the scan of a phone: its path is relative to the phone ("" = the phone itself). */
 function phoneHref(id, path) {
   return `#/phone/${encodeURIComponent(id)}/${encodeURIComponent(path)}`;
@@ -168,34 +185,43 @@ function drivesHeader(token, markScanned) {
   const toggle = el("input", { type: "checkbox", id: "scan-on-start" });
   const status = el("div", { class: "index-line", hidden: true });
   const hint = el("p", { class: "intro" }, t("drivesIntro"));
+  const runningText = el("span", { class: "index-text" });
+  const cancel = el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/scans/all").catch(() => {}).then(refresh) }, t("cancel"));
   let wasRunning = false;
+  let planned = null; // the next look while the scan runs
+  let looks = 0;
 
+  // One look at a time: "Abbrechen" looks at once, so the planned look goes, and the answer to an earlier look that is
+  // still on its way no longer counts. With two looks the second one hid "abgebrochen" right after the first showed it.
   const refresh = async () => {
+    clearTimeout(planned);
+    const look = ++looks;
     let s;
     try {
       s = await api("GET", "/api/scans/all");
     } catch {
       return;
     }
-    if (token !== renderToken) return;
+    if (token !== renderToken || look !== looks) return;
     markScanned(s.scanned);
     const b = s.batch;
     const running = b && ["pending", "running"].includes(b.state);
+    // "Alle scannen" is switched off while the scan runs and "Abbrechen" goes with its end: the focus goes to the other one
+    const focused = [button, cancel].includes(document.activeElement);
     button.disabled = Boolean(running);
     if (running) {
       wasRunning = true;
       const p = b.current?.progress;
       const elapsed = formatDuration(Date.now() / 1000 - (b.started_at ?? Date.now() / 1000));
       status.hidden = false;
-      status.replaceChildren(
-        el("span", { class: "mini-spinner", "aria-hidden": "true" }),
-        el("span", { class: "index-text" }, t("scanAllRunning", {
-          drive: rootsText([b.roots[b.position]]), pos: b.position + 1, total: b.roots.length,
-          dirs: formatNumber(p?.dirs ?? 0), size: formatSize(p?.bytes ?? 0), elapsed,
-        })),
-        el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/scans/all").catch(() => {}).then(refresh) }, t("cancel")),
-      );
-      setTimeout(refresh, 1000);
+      runningText.textContent = t("scanAllRunning", {
+        drive: rootsText([b.roots[b.position]]), pos: b.position + 1, total: b.roots.length,
+        dirs: formatNumber(p?.dirs ?? 0), size: formatSize(p?.bytes ?? 0), elapsed,
+      }, { dirs: p?.dirs ?? 0 });
+      // "Abbrechen" stays while the scan runs, and keeps the focus
+      if (cancel.parentNode !== status) status.replaceChildren(el("span", { class: "mini-spinner", "aria-hidden": "true" }), runningText, cancel);
+      if (focused) cancel.focus({ preventScroll: true });
+      planned = setTimeout(refresh, 1000);
       return;
     }
     hint.textContent = t("scanAllHint", { drives: rootsText(s.roots) });
@@ -207,6 +233,7 @@ function drivesHeader(token, markScanned) {
       status.hidden = true;
     }
     wasRunning = false;
+    if (focused) button.focus({ preventScroll: true });
   };
 
   button.addEventListener("click", async () => {
@@ -284,9 +311,9 @@ function searchPanel(token) {
       setTimeout(refreshDuplicates, 1500);
     } else if (d.state === "ready") {
       dupLine.className = d.total_groups ? "dup-line found" : "dup-line";
-      dupLine.replaceChildren(
+      fill(dupLine, // without duplicates there is no link, and no "null" in its place
         el("span", {}, d.total_groups
-          ? t("dupFound", { wasted: formatSize(d.total_wasted), groups: formatNumber(d.total_groups) })
+          ? t("dupFound", { wasted: formatSize(d.total_wasted), groups: formatNumber(d.total_groups) }, { groups: d.total_groups })
           : t("dupNone", { min: formatSize(d.min_size) })),
         d.total_groups ? el("a", { class: "btn", href: "#/duplicates" }, t("dupShow")) : null,
       );
@@ -301,6 +328,10 @@ function searchPanel(token) {
   let wasRunning = false;
   let seq = 0;
   let timer;
+  let plannedStatus = null; // the next look while the index is built, one at a time as in drivesHeader
+  let statusLooks = 0;
+  const runningText = el("span", { class: "index-text" });
+  const cancel = el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/index/build").catch(() => {}).then(refreshStatus) }, t("cancel"));
 
   const runSearch = async () => {
     const q = ui.query.trim();
@@ -320,7 +351,7 @@ function searchPanel(token) {
       if (mine !== seq || token !== renderToken) return;
       info.textContent = !data.results.length
         ? t("resultsNone")
-        : data.more ? t("resultsMore", { count: formatNumber(data.results.length) }) : t("results", { count: formatNumber(data.results.length) });
+        : data.more ? t("resultsMore", { count: formatNumber(data.results.length) }, { count: data.results.length }) : t("results", { count: formatNumber(data.results.length) }, { count: data.results.length });
       results.replaceChildren(...data.results.map(resultRow));
       results.hidden = !data.results.length;
     } catch (err) {
@@ -340,6 +371,8 @@ function searchPanel(token) {
   };
 
   const refreshStatus = async () => {
+    clearTimeout(plannedStatus);
+    const look = ++statusLooks;
     let s;
     try {
       s = await api("GET", "/api/index");
@@ -347,23 +380,23 @@ function searchPanel(token) {
       if (token === renderToken) statusLine.replaceChildren(el("span", {}, t("error", { message: err.message })));
       return;
     }
-    if (token !== renderToken) return;
+    if (token !== renderToken || look !== statusLooks) return;
     const hadIndex = indexed;
     indexed = Boolean(s.index);
     const b = s.build;
     note.hidden = true;
+    // the focus stays in the line: from "Alles indexieren" or "Neu indexieren" to "Abbrechen", and back when that goes
+    const focused = document.activeElement?.parentNode === statusLine;
     if (b && ["pending", "running"].includes(b.state)) {
       wasRunning = true;
       const elapsed = formatDuration(Date.now() / 1000 - (b.started_at ?? Date.now() / 1000));
-      statusLine.replaceChildren(
-        el("span", { class: "mini-spinner", "aria-hidden": "true" }),
-        el("span", { class: "index-text" }, t("indexRunning", { roots: rootsText(b.roots), entries: formatNumber(b.progress.entries), dirs: formatNumber(b.progress.dirs), elapsed })),
-        el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/index/build").catch(() => {}).then(refreshStatus) }, t("cancel")),
-      );
-      setTimeout(refreshStatus, 1000);
+      runningText.textContent = t("indexRunning", { roots: rootsText(b.roots), entries: formatNumber(b.progress.entries), dirs: formatNumber(b.progress.dirs), elapsed }, { entries: b.progress.entries, dirs: b.progress.dirs });
+      // "Abbrechen" stays while the index is built, and keeps the focus
+      if (cancel.parentNode !== statusLine) statusLine.replaceChildren(el("span", { class: "mini-spinner", "aria-hidden": "true" }), runningText, cancel);
+      plannedStatus = setTimeout(refreshStatus, 1000);
     } else {
       const text = s.index
-        ? t("indexInfo", { entries: formatNumber(s.index.entries), roots: rootsText(s.index.roots), time: formatTime(s.index.created_at) })
+        ? t("indexInfo", { entries: formatNumber(s.index.entries), roots: rootsText(s.index.roots), time: formatTime(s.index.created_at) }, { entries: s.index.entries })
         : t("indexNone", { roots: rootsText(s.roots) });
       statusLine.replaceChildren(
         el("span", { class: "index-text" }, text),
@@ -372,13 +405,14 @@ function searchPanel(token) {
       const notes = [];
       if (wasRunning && b?.state === "cancelled") notes.push(t("indexCancelled"));
       if (wasRunning && b?.state === "error") notes.push(t("indexFailed", { message: b.error }));
-      if (s.index?.errors) notes.push(t("indexErrors", { count: formatNumber(s.index.errors) }));
+      if (s.index?.errors) notes.push(t("indexErrors", { count: formatNumber(s.index.errors) }, { count: s.index.errors }));
       note.textContent = notes.join(" ");
       note.hidden = !notes.length;
       if ((wasRunning && b?.state === "done") || indexed !== hadIndex) runSearch();
       wasRunning = false;
       if (indexed) refreshDuplicates();
     }
+    if (focused) statusLine.querySelector("button").focus({ preventScroll: true });
   };
 
   input.addEventListener("input", () => {
@@ -454,10 +488,10 @@ async function renderDuplicates(token) {
       return;
     }
     intro.textContent = t("dupIntro", { min: formatSize(d.min_size) });
-    meta.textContent = t("dupFound", { wasted: formatSize(d.total_wasted), groups: formatNumber(d.total_groups) });
+    meta.textContent = t("dupFound", { wasted: formatSize(d.total_wasted), groups: formatNumber(d.total_groups) }, { groups: d.total_groups });
     truncated.hidden = !d.truncated;
     truncated.textContent = t("dupTruncated", { count: formatNumber(5000) });
-    count.textContent = t("dupMatching", { count: formatNumber(d.matching) });
+    count.textContent = t("dupMatching", { count: formatNumber(d.matching) }, { count: d.matching });
     const cards = d.groups.map((g) => dupCard(g, () => watchVerification(g.id)));
     if (reset) list.replaceChildren(...cards);
     else list.append(...cards);
@@ -469,6 +503,8 @@ async function renderDuplicates(token) {
   const watchVerification = async (groupId) => {
     const card = list.querySelector(`[data-group="${groupId}"]`);
     const box = card?.querySelector(".dup-actions");
+    const progress = el("span", { class: "dup-progress" });
+    const cancel = el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/duplicates/verify").catch(() => {}) }, t("cancel"));
     for (;;) {
       if (token !== renderToken) return;
       let s;
@@ -478,19 +514,22 @@ async function renderDuplicates(token) {
         return;
       }
       if (!s || s.group !== groupId) return;
+      // "Inhalt prüfen" makes way for "Abbrechen" while the check runs, and comes back with the card: the focus goes along
+      const focused = box?.contains(document.activeElement);
       if (["pending", "running"].includes(s.state)) {
         const percent = s.bytes_total ? (s.bytes_done * 100) / s.bytes_total : 0;
-        box?.replaceChildren(
-          bar(percent, t("dupVerifying", { done: formatSize(s.bytes_done), total: formatSize(s.bytes_total) }), true),
-          el("span", { class: "dup-progress" }, t("dupVerifying", { done: formatSize(s.bytes_done), total: formatSize(s.bytes_total) })),
-          el("button", { class: "btn", type: "button", onclick: () => api("DELETE", "/api/duplicates/verify").catch(() => {}) }, t("cancel")),
-        );
+        progress.textContent = t("dupVerifying", { done: formatSize(s.bytes_done), total: formatSize(s.bytes_total) });
+        const shown = bar(percent, progress.textContent, true);
+        if (cancel.parentNode === box) box.firstChild.replaceWith(shown); // "Abbrechen" stays, and keeps the focus
+        else box?.replaceChildren(shown, progress, cancel);
+        if (focused) cancel.focus({ preventScroll: true });
         await new Promise((resolve) => setTimeout(resolve, 500));
         continue;
       }
       if (s.state === "error") showToast(t("verFailed", { message: s.error }), true);
       if (s.state === "cancelled") showToast(t("verCancelled"));
       await load(true, loaded);
+      if (focused) list.querySelector(`[data-group="${groupId}"] .dup-actions button`)?.focus({ preventScroll: true });
       return;
     }
   };
@@ -565,9 +604,9 @@ function dupCard(g, onVerify) {
       el("div", { class: "dup-title" },
         el("strong", {}, g.name),
         el("small", {}, g.kind === "dir"
-          ? t("dupGroupDir", { entries: formatNumber(g.entries), size: formatSize(g.size) })
+          ? t("dupGroupDir", { entries: formatNumber(g.entries), size: formatSize(g.size) }, { entries: g.entries })
           : t("dupGroupFile", { size: formatSize(g.size) }),
-          ` · ${t("dupCopies", { count: g.members.length })}`)),
+          ` · ${t("dupCopies", { count: g.members.length }, { count: g.members.length })}`)),
       el("span", { class: "dup-wasted" }, t("dupWasted", { wasted: formatSize(g.wasted) })),
     ),
     verdict,
@@ -749,11 +788,11 @@ async function renderFolder(path, token, { forceScan = false } = {}) {
         : await startScan(path, token);
       if (token !== renderToken || !status) return;
       if (status.state === "cancelled") {
-        setView(message(t("cancelled"), scanAgainButton(path), el("a", { class: "btn", href: "#/" }, t("backToDrives"))));
+        scanStopped(t("cancelled"), scanAgainButton(path), el("a", { class: "btn", href: "#/" }, t("backToDrives")));
         return;
       }
       if (status.state === "error") {
-        setView(message(t("scanFailed", { message: status.error }), scanAgainButton(path)));
+        scanStopped(t("scanFailed", { message: status.error }), scanAgainButton(path));
         return;
       }
       if (!isInside(path, status.root)) {
@@ -774,6 +813,13 @@ async function renderFolder(path, token, { forceScan = false } = {}) {
 
 function scanAgainButton(path, place = DRIVE) {
   return el("button", { class: "btn primary", type: "button", onclick: () => place.rescan(path) }, t("scanAgain"));
+}
+
+/** The message of a scan that did not finish, in place of its progress: "Abbrechen" goes, "Erneut scannen" gets its focus. */
+function scanStopped(text, again, ...more) {
+  const focused = view.querySelector(".scan")?.contains(document.activeElement);
+  setView(message(text, again, ...more));
+  if (focused) again.focus({ preventScroll: true });
 }
 
 /** A phone like a drive: shows its last scan, or scans it first (one scan per phone, like the button of a drive). */
@@ -803,11 +849,11 @@ async function renderPhone(id, path, token, { forceScan = false } = {}) {
       if (token !== renderToken || !status) return;
       if (status.state === "cancelled") {
         const why = PHONE_BUSY[status.stopped_by] ? ` ${t(PHONE_BUSY[status.stopped_by])}` : "";
-        setView(message(`${t("cancelled")}${why}`, scanAgainButton(path, place), back()));
+        scanStopped(`${t("cancelled")}${why}`, scanAgainButton(path, place), back());
         return;
       }
       if (status.state === "error") {
-        setView(message(t("scanFailed", { message: status.error }), scanAgainButton(path, place), back()));
+        scanStopped(t("scanFailed", { message: status.error }), scanAgainButton(path, place), back());
         return;
       }
       data = await place.folder(path);
@@ -835,7 +881,7 @@ function showFolder(data, token, place = DRIVE) {
       el(
         "p",
         { class: "meta" },
-        t("summary", { size: formatSize(data.size), files: formatNumber(data.files), dirs: formatNumber(data.dirs) }),
+        t("summary", { size: formatSize(data.size), files: formatNumber(data.files), dirs: formatNumber(data.dirs) }, { files: data.files, dirs: data.dirs }),
         data.scan ? el("span", {}, ` · ${t("scannedAt", { time: formatTime(data.scan.finished_at) })}`) : null,
       ),
     ),
@@ -847,7 +893,7 @@ function showFolder(data, token, place = DRIVE) {
     ),
   );
   const offline = data.connected === false ? el("p", { class: "warning", role: "note" }, t("phoneOffline", { time: formatTime(data.scan.finished_at) })) : null;
-  const warning = data.errors ? el("p", { class: "warning", role: "note" }, t(place.texts.unreadable, { count: formatNumber(data.errors) })) : null;
+  const warning = data.errors ? el("p", { class: "warning", role: "note" }, t(place.texts.unreadable, { count: formatNumber(data.errors) }, { count: data.errors })) : null;
   const hidden = data.hidden > 0 ? el("p", { class: "intro hidden-note" }, t("phoneHiddenNote", { size: formatSize(data.hidden) })) : null;
 
   const treemapBox = el("div", { class: "treemap", role: "group", "aria-label": t("treemap") });
@@ -855,18 +901,31 @@ function showFolder(data, token, place = DRIVE) {
   const tabLargest = el("button", { type: "button", role: "tab", id: "tab-largest" }, t("tabLargest"));
   const panel = el("div", { class: "tab-panel", role: "tabpanel" });
 
+  const tabs = [[tabContents, "contents"], [tabLargest, "largest"]];
   const selectTab = (name) => {
     ui.tab = name;
-    tabContents.setAttribute("aria-selected", String(name === "contents"));
-    tabLargest.setAttribute("aria-selected", String(name === "largest"));
+    for (const [tab, key] of tabs) {
+      tab.setAttribute("aria-selected", String(name === key));
+      tab.setAttribute("tabindex", name === key ? "0" : "-1"); // Tab reaches the chosen one, the arrow keys the other
+    }
     panel.setAttribute("aria-labelledby", name === "contents" ? "tab-contents" : "tab-largest");
     if (name === "contents") renderContents(panel, data, place);
     else renderLargest(panel, data, token, place);
   };
   tabContents.addEventListener("click", () => selectTab("contents"));
   tabLargest.addEventListener("click", () => selectTab("largest"));
+  // as in the ARIA pattern for tabs: the arrow keys (round), Home and End choose a tab and focus it
+  const onKey = (event) => {
+    const at = tabs.findIndex(([tab]) => tab === event.target);
+    const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: tabs.length - 1 }[event.key];
+    if (at < 0 || to === undefined || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return; // Alt+Left: back in the browser
+    event.preventDefault();
+    const [tab, key] = tabs[(to + tabs.length) % tabs.length];
+    tab.focus();
+    if (key !== ui.tab) selectTab(key);
+  };
 
-  setView(header, offline, warning, hidden, treemapBox, el("div", { class: "tabs", role: "tablist" }, tabContents, tabLargest), panel);
+  setView(header, offline, warning, hidden, treemapBox, el("div", { class: "tabs", role: "tablist", onkeydown: onKey }, tabContents, tabLargest), panel);
   drawTreemap(treemapBox, data.entries, place, data.hidden > 0 ? [{ kind: "hidden", name: t("phoneHidden"), size: data.hidden }] : []);
   selectTab(ui.tab);
 }
@@ -941,7 +1000,7 @@ function renderContents(panel, data, place = DRIVE) {
   const update = () => {
     const needle = ui.filter.trim().toLowerCase();
     const rows = data.entries.filter((e) => !needle || e.name.toLowerCase().includes(needle)).sort(SORTERS[ui.sort]);
-    count.textContent = t("entries", { count: formatNumber(rows.length) });
+    count.textContent = t("entries", { count: formatNumber(rows.length) }, { count: rows.length });
     if (!data.entries.length) list.replaceChildren(el("li", { class: "empty" }, t("empty")));
     else if (!rows.length) list.replaceChildren(el("li", { class: "empty" }, t("noMatch")));
     else list.replaceChildren(...rows.map((entry) => entryRow(entry, data, place)));
@@ -1072,6 +1131,7 @@ function initLanguage() {
       setLang(b.dataset.lang);
       sync();
       route();
+      b.focus({ preventScroll: true }); // the page is the same in the other language: the focus stays here, not on the page
     }),
   );
   sync();
