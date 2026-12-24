@@ -951,7 +951,7 @@ function doneCard(run, removable) {
 function placeName(source) {
   if (source.how === "permanent") return t("mDelPermanent");
   const path = host.source(source.source)?.path;
-  return t("mDelRecycle", { drive: path ? path.slice(0, 2).toUpperCase() : source.name });
+  return t("mDelRecycle", { drive: path ? path.slice(0, 1).toUpperCase() : source.name }); // the text adds the colon: "C: in den Papierkorb"
 }
 
 /** Step 2. Made again, with an empty field, whenever the list changes. */
