@@ -280,7 +280,7 @@ DRIVES = PAGE + r"""
 """
 
 
-def test_the_focus_goes_from_scan_all_to_cancel_and_back():
+def test_the_focus_goes_from_scan_all_to_cancel_and_to_the_result():
     """"Alle scannen" is switched off while the scan runs, "Abbrechen" stays while it runs and goes with its end."""
     seen = js(DRIVES + r"""
         const seen = [];
@@ -299,8 +299,33 @@ def test_the_focus_goes_from_scan_all_to_cancel_and_back():
           seen.push(holder(), line.textContent);
         }
         done(seen);""")
-    assert seen == ["button cancel", "button cancel", True, 0, "button scanAll", "scanAllCancelled",
-                    "button cancel", "button cancel", True, 0, "button scanAll", "scanAllDone"]
+    assert seen == ["button cancel", "button cancel", True, 0, "span scanAllCancelled", "scanAllCancelled",
+                    "button cancel", "button cancel", True, 0, "span scanAllDone", "scanAllDone"]
+
+
+def test_the_end_of_scan_all_gives_the_focus_to_its_result_not_to_scan_all():
+    """Cancelled or done with the focus on "Abbrechen": the focus goes to the text of the line, not to "Alle scannen",
+    where one Enter more, or the key held down, would start the scan again. Enter or a click there starts nothing."""
+    seen = js(DRIVES + r"""
+        const seen = [];
+        for (const end of ["cancelled", "done"]) {
+          server.batch = null;
+          const [, start, line] = await head();
+          start.focus();
+          await click(start);
+          if (end === "cancelled") await click(document.activeElement);
+          else server.batch.state = "done";
+          await tick();
+          const focused = document.activeElement;
+          seen.push([end, holder(), focused.getAttribute("tabindex"), line.contains(focused)]);
+          press(focused, "Enter"); // one Enter more; a button would be clicked by it
+          await click(focused);
+          await tick();
+          seen.push(server.batch.state);
+        }
+        done(seen);""")
+    assert seen == [["cancelled", "span scanAllCancelled", "-1", True], "cancelled",
+                    ["done", "span scanAllDone", "-1", True], "done"]
 
 
 def test_a_focus_elsewhere_stays_while_all_drives_are_scanned():
@@ -345,7 +370,7 @@ SEARCH = PAGE + r"""
 
 
 def test_the_focus_stays_in_the_line_of_the_index():
-    """From "Alles indexieren"/"Neu indexieren" to "Abbrechen", which stays while the index is built, and back."""
+    """From "Alles indexieren"/"Neu indexieren" to "Abbrechen", which stays while the index is built, and to the text."""
     seen = js(SEARCH + r"""
         const seen = [];
         for (const [index, end] of [[null, "cancelled"], [server.index, "done"]]) {
@@ -365,8 +390,35 @@ def test_the_focus_stays_in_the_line_of_the_index():
           seen.push(holder());
         }
         done(seen);""")
-    assert seen == ["button indexStart", "button cancel", "button cancel", True, 0, "button indexStart",
-                    "button indexAgain", "button cancel", "button cancel", True, 0, "button indexAgain"]
+    assert seen == ["button indexStart", "button cancel", "button cancel", True, 0, "span indexNone",
+                    "button indexAgain", "button cancel", "button cancel", True, 0, "span indexInfo"]
+
+
+def test_the_end_of_the_index_gives_the_focus_to_the_text_of_its_line():
+    """Cancelled, done or failed with the focus on "Abbrechen": the focus goes to the text of the line, not to "Alles
+    indexieren" or "Neu indexieren", where one Enter more would index all drives again. Enter or a click there starts
+    nothing."""
+    seen = js(SEARCH + r"""
+        const seen = [];
+        for (const end of ["cancelled", "done", "error"]) {
+          server.build = null;
+          const [, line] = await panel();
+          line.querySelector("button").focus();
+          await click(document.activeElement);
+          if (end === "cancelled") await click(document.activeElement);
+          else if (end === "done") server.build.state = "done";
+          else Object.assign(server.build, { state: "error", error: "x" });
+          await tick();
+          const focused = document.activeElement;
+          seen.push([end, holder(), focused.getAttribute("tabindex"), line.contains(focused)]);
+          press(focused, "Enter"); // one Enter more; a button would be clicked by it
+          await click(focused);
+          await tick();
+          seen.push(server.build.state);
+        }
+        done(seen);""")
+    assert seen == [["cancelled", "span indexInfo", "-1", True], "cancelled", ["done", "span indexInfo", "-1", True], "done",
+                    ["error", "span indexInfo", "-1", True], "error"]
 
 
 def test_a_focus_elsewhere_stays_while_the_index_is_built():
@@ -404,7 +456,7 @@ SCAN = PAGE + r"""
 SCAN += section("places", "router")
 
 
-def test_the_focus_goes_from_cancel_to_scan_again_when_a_scan_stops():
+def test_the_focus_goes_from_cancel_to_the_message_when_a_scan_stops():
     """"Abbrechen" goes with the scan of a folder or a phone; a focus elsewhere stays where it is."""
     seen = js(SCAN + r"""
         const seen = [];
@@ -427,8 +479,38 @@ def test_the_focus_goes_from_cancel_to_scan_again_when_a_scan_stops():
         done(seen);""")
     said = {"cancelled": "cancelled", "error": "scanFailed"}
     after = {"drive": {"cancelled": "scanAgainbackToDrives", "error": "scanAgain"}, "phone": {"cancelled": "scanAgainbackToDrives", "error": "scanAgainbackToDrives"}}
-    assert seen == [[name, end, on, "button scanAgain" if on == "cancel" else "#view", said[end] + after[name][end]]
+    assert seen == [[name, end, on, f"p {said[end]}" if on == "cancel" else "#view", said[end] + after[name][end]]
                     for name in ("drive", "phone") for end in ("cancelled", "error") for on in ("cancel", "page")]
+
+
+def test_the_end_of_a_scan_gives_the_focus_to_its_message_not_to_scan_again():
+    """Cancelled or failed with the focus on "Abbrechen": the focus goes to the message, "Erneut scannen" comes after it
+    with the next Tab. On "Erneut scannen" one Enter more would scan the folder or the phone again; Enter or a click on
+    the message starts nothing."""
+    seen = js(SCAN + r"""
+        const seen = [];
+        for (const [name, open] of [["drive", () => renderFolder("C:\\x", ++renderToken)], ["phone", () => renderPhone("mtp-1", "", ++renderToken)]]) {
+          for (const end of ["cancelled", "error"]) {
+            server.scan = null;
+            open();
+            await settle();
+            const cancel = view.querySelector(".scan button");
+            cancel.focus();
+            if (end === "error") Object.assign(server.scan, { state: "error", error: "x" });
+            else await click(cancel);
+            await tick();
+            const focused = document.activeElement;
+            seen.push([name, end, holder(), focused.getAttribute("tabindex"), focused === view.querySelector(".message p")]);
+            press(focused, "Enter"); // one Enter more; a button would be clicked by it
+            await click(focused);
+            await tick();
+            seen.push(server.scan.state);
+          }
+        }
+        done(seen);""")
+    said = {"cancelled": "cancelled", "error": "scanFailed"}
+    assert seen == [part for name in ("drive", "phone") for end in ("cancelled", "error")
+                    for part in ([name, end, f"p {said[end]}", "-1", True], end)]
 
 
 # ---------------------------------------------------------------- duplicates
@@ -475,8 +557,38 @@ def test_the_focus_goes_from_check_contents_to_cancel_and_to_the_checked_card():
         }
         done(seen);""")
     assert seen == [
-        ["button cancel", "1"], [True, 0], ["button dupVerify", "1", True, False, "verIdentical · 1"],
-        ["button cancel", "2"], [True, 0], ["button dupVerify", "2", True, False, None],
+        ["button cancel", "1"], [True, 0], ["p verIdentical · 1", "1", False, False, "verIdentical · 1"],
+        ["button cancel", "2"], [True, 0], ["div f2.bindupGroupFile · dupCopies", "2", False, False, None],
+    ]
+
+
+def test_the_end_of_a_check_gives_the_focus_to_its_result_not_to_check_contents():
+    """Done, cancelled or failed with the focus on "Abbrechen": the focus goes to the verdict of the card, or to its name
+    when it has none, not to "Inhalt prüfen", where one Enter more would read all copies again. Enter or a click there
+    starts nothing."""
+    seen = js(DUPLICATES + r"""
+        await renderDuplicates(++renderToken);
+        const seen = [];
+        for (const [id, end] of [[1, "done"], [2, "cancelled"], [2, "error"], [1, "cancelled"]]) {
+          verifyOf(id).focus();
+          await click(verifyOf(id));
+          if (end === "done") finish(id);
+          else if (end === "cancelled") await click(document.activeElement);
+          else Object.assign(server.verify, { state: "error", error: "x" });
+          await tick();
+          const focused = document.activeElement;
+          seen.push([id, end, focused.tag, focused.className, focused.getAttribute("tabindex"), groupOf(focused)]);
+          press(focused, "Enter"); // one Enter more; a button would be clicked by it
+          await click(focused);
+          await tick();
+          seen.push(server.verify.state);
+        }
+        done(seen);""")
+    assert seen == [
+        [1, "done", "p", "verdict identical", "-1", "1"], "done",
+        [2, "cancelled", "div", "dup-title", "-1", "2"], "cancelled",
+        [2, "error", "div", "dup-title", "-1", "2"], "error",
+        [1, "cancelled", "p", "verdict identical", "-1", "1"], "cancelled",  # the verdict of before stays on the card
     ]
 
 

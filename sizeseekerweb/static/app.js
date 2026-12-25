@@ -206,7 +206,7 @@ function drivesHeader(token, markScanned) {
     markScanned(s.scanned);
     const b = s.batch;
     const running = b && ["pending", "running"].includes(b.state);
-    // "Alle scannen" is switched off while the scan runs and "Abbrechen" goes with its end: the focus goes to the other one
+    // "Alle scannen" is switched off while the scan runs and "Abbrechen" goes with its end: the focus goes along
     const focused = [button, cancel].includes(document.activeElement);
     button.disabled = Boolean(running);
     if (running) {
@@ -228,12 +228,13 @@ function drivesHeader(token, markScanned) {
     if (wasRunning && b) {
       const text = b.state === "cancelled" ? t("scanAllCancelled") : t("scanAllDone", { drives: rootsText(b.roots) });
       status.hidden = false;
-      status.replaceChildren(el("span", { class: "index-text" }, text, b.failed.length ? ` ${t("scanAllFailed", { drives: rootsText(b.failed) })}` : ""));
+      status.replaceChildren(el("span", { class: "index-text", tabindex: "-1" }, text, b.failed.length ? ` ${t("scanAllFailed", { drives: rootsText(b.failed) })}` : ""));
     } else {
       status.hidden = true;
     }
     wasRunning = false;
-    if (focused) button.focus({ preventScroll: true });
+    // the scan is over: its result gets the focus, not "Alle scannen", where one Enter more would start it again
+    if (focused) status.querySelector(".index-text")?.focus({ preventScroll: true });
   };
 
   button.addEventListener("click", async () => {
@@ -385,7 +386,7 @@ function searchPanel(token) {
     indexed = Boolean(s.index);
     const b = s.build;
     note.hidden = true;
-    // the focus stays in the line: from "Alles indexieren" or "Neu indexieren" to "Abbrechen", and back when that goes
+    // the focus stays in the line: from "Alles indexieren" or "Neu indexieren" to "Abbrechen", and to the text when that goes
     const focused = document.activeElement?.parentNode === statusLine;
     if (b && ["pending", "running"].includes(b.state)) {
       wasRunning = true;
@@ -399,7 +400,7 @@ function searchPanel(token) {
         ? t("indexInfo", { entries: formatNumber(s.index.entries), roots: rootsText(s.index.roots), time: formatTime(s.index.created_at) }, { entries: s.index.entries })
         : t("indexNone", { roots: rootsText(s.roots) });
       statusLine.replaceChildren(
-        el("span", { class: "index-text" }, text),
+        el("span", { class: "index-text", tabindex: "-1" }, text),
         el("button", { class: s.index ? "btn" : "btn primary", type: "button", onclick: startIndex }, icon("refresh"), t(s.index ? "indexAgain" : "indexStart")),
       );
       const notes = [];
@@ -412,7 +413,8 @@ function searchPanel(token) {
       wasRunning = false;
       if (indexed) refreshDuplicates();
     }
-    if (focused) statusLine.querySelector("button").focus({ preventScroll: true });
+    // when the index is over, the text of the line gets the focus: on the button one Enter more would start it again
+    if (focused) (cancel.parentNode === statusLine ? cancel : statusLine.firstChild).focus({ preventScroll: true });
   };
 
   input.addEventListener("input", () => {
@@ -514,7 +516,7 @@ async function renderDuplicates(token) {
         return;
       }
       if (!s || s.group !== groupId) return;
-      // "Inhalt prüfen" makes way for "Abbrechen" while the check runs, and comes back with the card: the focus goes along
+      // "Inhalt prüfen" makes way for "Abbrechen" while the check runs, and comes back with the card: the focus goes along to "Abbrechen"
       const focused = box?.contains(document.activeElement);
       if (["pending", "running"].includes(s.state)) {
         const percent = s.bytes_total ? (s.bytes_done * 100) / s.bytes_total : 0;
@@ -529,7 +531,12 @@ async function renderDuplicates(token) {
       if (s.state === "error") showToast(t("verFailed", { message: s.error }), true);
       if (s.state === "cancelled") showToast(t("verCancelled"));
       await load(true, loaded);
-      if (focused) list.querySelector(`[data-group="${groupId}"] .dup-actions button`)?.focus({ preventScroll: true });
+      if (focused) { // the result of the card gets the focus (its name when it has none), not "Inhalt prüfen", where one Enter more would check again
+        const fresh = list.querySelector(`[data-group="${groupId}"]`);
+        const said = fresh?.querySelector(".verdict") ?? fresh?.querySelector(".dup-title");
+        said?.setAttribute("tabindex", "-1");
+        said?.focus();
+      }
       return;
     }
   };
@@ -815,11 +822,14 @@ function scanAgainButton(path, place = DRIVE) {
   return el("button", { class: "btn primary", type: "button", onclick: () => place.rescan(path) }, t("scanAgain"));
 }
 
-/** The message of a scan that did not finish, in place of its progress: "Abbrechen" goes, "Erneut scannen" gets its focus. */
+/** The message of a scan that did not finish, in place of its progress: "Abbrechen" goes, the message gets its focus,
+ * not "Erneut scannen" (one Enter more would scan again), which the next Tab reaches. */
 function scanStopped(text, again, ...more) {
   const focused = view.querySelector(".scan")?.contains(document.activeElement);
-  setView(message(text, again, ...more));
-  if (focused) again.focus({ preventScroll: true });
+  const box = message(text, again, ...more);
+  box.firstChild.setAttribute("tabindex", "-1");
+  setView(box);
+  if (focused) box.firstChild.focus();
 }
 
 /** A phone like a drive: shows its last scan, or scans it first (one scan per phone, like the button of a drive). */
