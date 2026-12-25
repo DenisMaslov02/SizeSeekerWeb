@@ -12,11 +12,16 @@ img.save(path, "HEIF", quality=90, exif=exif.tobytes(), icc_profile=profile).
 
 Before 1.3.1 every picture of such a file failed and was remembered so; these failures do not count any more, the
 others and everything cached stay valid. Without pi-heif the app is as before.
+
+A damaged HEIC is unreadable like a broken JPEG, remembered so, and never ends the app. The damaged files are made of
+the test picture while the tests run.
 """
 
 import hashlib
 import io
 import json
+import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -36,6 +41,7 @@ from sizeseekerweb.media_preview import (
     render_image,
 )
 
+from .test_media_api import add_and_index
 from .test_media_index import index_folder
 from .test_media_phone import CAMERA, Phone, Setup, colour
 from .test_media_preview import image_of, jpeg_bytes, previews_for, put
@@ -189,6 +195,225 @@ def test_a_broken_heic_is_remembered_and_not_tried_again(media, tmp_path, monkey
         with pytest.raises(NoPreviewError):
             getattr(previews, kind)(source, "cut.heic")
     assert calls == [] and previews.missing(source) == 0
+
+
+# ---------------------------------------------------------------- damaged files
+# pi-heif 1.4.0 makes Python strings of the type and the content type of each metadata item of a picture
+# (PyUnicode_FromString) without looking at the result: a name that is no UTF-8 ended the whole process with an
+# access violation as soon as the file was opened. So the boxes are read first, and pi-heif never sees such a file,
+# nor one whose boxes cannot be read cleanly.
+REFUSED = "unreadable: UnsafeHeifError"
+
+
+def exif_type_at() -> int:
+    """Where the item type "Exif" of the test picture is: in its 'infe' box (meta/iinf), before the data (mdat)."""
+    at = HEIC.index(b"Exif", HEIC.index(b"iinf"))
+    assert at < HEIC.index(b"mdat")
+    return at
+
+
+def changed(data: bytes, at: int, new: bytes) -> bytes:
+    return data[:at] + new + data[at + len(new):]
+
+
+def exif_type(new: bytes) -> bytes:
+    """The test picture with the item type of its Exif item made ``new``."""
+    return changed(HEIC, exif_type_at(), new)
+
+
+def as_version_0(strings: bytes) -> bytes:
+    """The 'infe' box of the Exif item in version 0, in its 21 bytes: item ID, protection index, then ``strings``
+    (name, content type, ...) in place of the type and the name."""
+    assert len(strings) == 5
+    infe = exif_type_at() - 16  # size, "infe", version and flags, item ID, protection index, type
+    return changed(HEIC, infe + 8, b"\0\0\0\0" + HEIC[infe + 12:infe + 16] + strings)
+
+
+def moved(data: bytearray, by: int) -> bytes:
+    """``data`` whose items (in mdat) are ``by`` bytes further back than in the test picture, iloc made to say so.
+    The test picture's iloc: version 0, offsets of 4 bytes; per item ID, data reference, base offset, extents."""
+    iloc = data.index(b"iloc") + 4
+    assert data[iloc:iloc + 6] == b"\0\0\0\0\x44\x40"
+    pos = iloc + 8
+    for _ in range(struct.unpack(">H", data[iloc + 6:iloc + 8])[0]):
+        data[pos + 4:pos + 8] = struct.pack(">I", struct.unpack(">I", data[pos + 4:pos + 8])[0] + by)
+        pos += 10 + 8 * struct.unpack(">H", data[pos + 8:pos + 10])[0]
+    return bytes(data)
+
+
+def as_mime_item(content_type: bytes) -> bytes:
+    """The Exif item made a 'mime' item of ``content_type``, as an XMP is: its 'infe' box, and the iinf and meta
+    around it, grow by the content type; mdat moves back as much."""
+    at = exif_type_at()
+    extra = content_type + b"\0"
+    data = bytearray(exif_type(b"mime"))
+    data[at + 5:at + 5] = extra  # after the empty name
+    for name in (b"infe", b"iinf", b"meta"):  # the nearest of each before the type
+        box = data.rindex(name, 0, at) - 4
+        data[box:box + 4] = struct.pack(">I", struct.unpack(">I", data[box:box + 4])[0] + len(extra))
+    return moved(data, len(extra))
+
+
+def with_header(data: bytes, box: bytes, header: bytes) -> bytes:
+    """``data`` with the first box of type ``box`` (meta or mdat) under a new ``header``."""
+    at = data.index(box) - 4
+    return moved(bytearray(data[:at] + header + data[at + 8:]), len(header) - 8)
+
+
+def of_64_bits(data: bytes, box: bytes) -> bytes:
+    """The first box of type ``box`` with a size of 64 bits (size 1, then the size after the type)."""
+    at = data.index(box) - 4
+    return with_header(data, box, struct.pack(">I4sQ", 1, box, struct.unpack(">I", data[at:at + 4])[0] + 8))
+
+
+def sized(data: bytes, box: bytes, size: int, after: int = 0) -> bytes:
+    """``data`` with the first box of type ``box`` from ``after`` on saying it is ``size`` bytes long."""
+    return changed(data, data.index(box, after) - 4, struct.pack(">I", size))
+
+
+UNSAFE = """
+import io, json, sys
+from pathlib import Path
+from PIL import Image
+from sizeseekerweb import media_preview
+from sizeseekerweb.media_index import MediaIndexManager
+from sizeseekerweb.media_sources import SourceRegistry
+from tests.test_media_index import index_folder
+
+base = Path(sys.argv[1])
+registry = SourceRegistry(base / "data" / "media" / "sources.json", drives=lambda: [], phones=lambda: [])
+media = MediaIndexManager(base / "data", registry)
+previews = media_preview.PreviewManager(media, tools=media_preview.Tools(), auto=False)
+source = index_folder(media, base / "pics")
+seen = {}
+for path in sorted((base / "pics").iterdir()):
+    item, data, outcome = previews._item(source, path.name), path.read_bytes(), {}
+    for kind in ("thumb", "view", "full"):
+        try:
+            getattr(previews, kind)(source, path.name)
+            outcome[kind] = "made"
+        except media_preview.NoPreviewError as exc:
+            outcome[kind] = exc.reason
+        outcome[kind + " remembered"] = previews.cache.failure(item.key(kind))
+    try:
+        media_preview.render_image(io.BytesIO(data), media_preview.VIEW_SIZE, io.BytesIO())  # as from a phone
+        outcome["bytes"] = "made"
+    except media_preview._Failed as exc:
+        outcome["bytes"] = str(exc)
+    try:
+        Image.open(io.BytesIO(data)).load()
+        outcome["Image.open"] = "read"
+    except OSError as exc:
+        outcome["Image.open"] = type(exc).__name__
+    seen[path.name] = outcome
+print(json.dumps(seen))
+"""
+
+
+def test_a_heic_with_names_pi_heif_cannot_take_never_ends_the_app(tmp_path):
+    """In a process of its own, so that a way left open ends only that one: the tile, the large view, the picture
+    for zooming in, the bytes from a phone and Image.open itself."""
+    put(tmp_path / "pics" / "item type.heic", exif_type(b"E\x8aif"))
+    put(tmp_path / "pics" / "content type.heic", as_mime_item(b"application/rdf+xml\x8a"))
+    put(tmp_path / "pics" / "version 0.heic", as_version_0(b"\0a/\x8a\0"))
+    put(tmp_path / "pics" / "good.heic", HEIC)
+    out = subprocess.run([sys.executable, "-c", UNSAFE, str(tmp_path)], cwd=ROOT, capture_output=True, text=True,
+                         timeout=120, env=dict(os.environ, SIZESEEKERWEB_DATA=str(tmp_path / "appdata")))
+    assert out.returncode == 0, (f"{out.returncode:#x}", out.stderr[-3000:])
+    refused = {"thumb": REFUSED, "thumb remembered": REFUSED, "view": REFUSED, "view remembered": REFUSED,
+               "full": REFUSED, "full remembered": None, "bytes": REFUSED, "Image.open": "UnsafeHeifError"}
+    made = {"thumb": "made", "thumb remembered": None, "view": "made", "view remembered": None,
+            "full": "made", "full remembered": None, "bytes": "made", "Image.open": "read"}
+    assert json.loads(out.stdout.splitlines()[-1]) == {
+        "item type.heic": refused, "content type.heic": refused, "version 0.heic": refused, "good.heic": made}
+
+
+@pytest.mark.parametrize("data", [
+    exif_type(b"Ex\0\x8a"), exif_type(b"E\xc3\xa9f"),  # UTF-8 up to the first NUL, as PyUnicode_FromString reads it
+    as_mime_item(b"application/rdf+xml"), as_mime_item(b"text/\xc3\xa9"), as_version_0(b"\0a/b\0"),
+    of_64_bits(HEIC, b"mdat"), with_header(HEIC, b"mdat", b"\0\0\0\0mdat"), of_64_bits(HEIC, b"meta"),
+], ids=["NUL", "two bytes", "mime", "mime UTF-8", "version 0", "64 bits", "to the end", "meta of 64 bits"])
+def test_what_pi_heif_can_take_is_shown(data):
+    out = io.BytesIO()
+    render_image(io.BytesIO(data), THUMB_SIZE, out)
+    assert corners(image_of(out.getvalue())) == UPRIGHT
+
+
+def test_a_meta_box_of_64_bits_is_read_too():
+    from sizeseekerweb.heif_check import UnsafeHeifError, check
+
+    data = io.BytesIO(of_64_bits(exif_type(b"E\x8aif"), b"meta"))
+    data.seek(7)
+    with pytest.raises(UnsafeHeifError, match="item type"):
+        check(data)
+    assert data.tell() == 0
+    data = io.BytesIO(of_64_bits(HEIC, b"meta"))
+    check(data)
+    assert data.tell() == 0
+
+
+@pytest.mark.parametrize("data", [
+    HEIC[:HEIC.index(b"iinf") + 30],
+    sized(HEIC, b"iinf", 1000),
+    sized(HEIC, b"infe", 25, after=exif_type_at() - 16),
+    sized(HEIC, b"infe", 18, after=exif_type_at() - 16),
+    sized(HEIC, b"iref", 7),
+    changed(HEIC, exif_type_at() - 8, b"\x04"),
+    as_version_0(b"\0text"),
+], ids=["file ends in iinf", "iinf longer than meta", "infe longer than iinf", "infe ends in its type",
+        "box shorter than its header", "infe of version 4", "content type without its end"])
+def test_a_heic_whose_boxes_cannot_be_read_cleanly_is_refused(data):
+    """Rather no picture than one from boxes that might hide such a name: pi-heif does not see them."""
+    with pytest.raises(_Failed) as caught:
+        render_image(io.BytesIO(data), THUMB_SIZE, io.BytesIO())
+    assert str(caught.value) == REFUSED
+
+
+def short_picture() -> bytes:
+    """iloc gives the picture half its length: the decoder (libde265) runs out of data, an EOFError of pi-heif."""
+    at = HEIC.index(b"iloc") + 4 + 8 + 10 + 4  # the first item: ID, reference, base offset, count, offset, length
+    return changed(HEIC, at, struct.pack(">I", struct.unpack(">I", HEIC[at:at + 4])[0] // 2))
+
+
+def too_large() -> bytes:
+    """ispe says 320 x 240, the picture is 640 x 480: libheif's own limit, a RuntimeError of pi-heif."""
+    at = HEIC.index(b"ispe") + 8  # after version and flags
+    return changed(HEIC, at, struct.pack(">II", 320, 240))
+
+
+def test_a_heic_the_decoder_gives_up_on_is_unreadable_and_remembered(media, tmp_path, monkeypatch):
+    put(tmp_path / "pics" / "short.heic", short_picture())
+    put(tmp_path / "pics" / "large.heic", too_large())
+    previews = previews_for(media)
+    source = index_folder(media, tmp_path / "pics")
+    for name in ("short.heic", "large.heic"):
+        for kind in ("thumb", "view"):
+            with pytest.raises(NoPreviewError) as caught:
+                getattr(previews, kind)(source, name)
+            assert caught.value.reason == "unreadable: OSError", (name, kind)  # as for a broken JPEG
+            assert previews.cache.failure(previews._item(source, name).key(kind)) == caught.value.reason
+        with pytest.raises(NoPreviewError):
+            previews.full(source, name)
+        with pytest.raises(_Failed):
+            render_image(io.BytesIO((tmp_path / "pics" / name).read_bytes()), VIEW_SIZE, io.BytesIO())
+    calls = []
+    monkeypatch.setattr(media_preview, "render_image", lambda *a, **k: calls.append(a))
+    for name in ("short.heic", "large.heic"):
+        for kind in ("thumb", "view"):
+            with pytest.raises(NoPreviewError):
+                getattr(previews, kind)(source, name)
+    assert calls == [] and previews.missing(source) == 0
+
+
+def test_the_api_has_no_preview_for_them(client, tmp_path):
+    client.app.state.media.previews.auto = False
+    put(tmp_path / "pics" / "short.heic", short_picture())
+    put(tmp_path / "pics" / "large.heic", too_large())
+    source_id = add_and_index(client, tmp_path / "pics")
+    for name in ("short.heic", "large.heic"):
+        for url in ("/api/media/thumb", "/api/media/view"):
+            r = client.get(url, params={"source": source_id, "path": name})
+            assert r.status_code == 404 and r.json()["detail"]["code"] == "no_preview", (name, url)
 
 
 # ---------------------------------------------------------------- limits

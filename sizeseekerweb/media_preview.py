@@ -64,7 +64,8 @@ log = logging.getLogger(__name__)
 def _heif_decoder() -> str | None:
     """Teaches Pillow HEIC/HEIF with pi-heif (a decoder only); which one it is, None without it.
 
-    Without pi-heif, or if its DLLs do not load, HEIC/HEIF pictures get no previews, as before 1.3.1.
+    Without pi-heif, or if its DLLs do not load, HEIC/HEIF pictures get no previews, as before 1.3.1. pi-heif only
+    gets the files heif_check lets through: some damaged ones would end the whole process.
     """
     try:
         import pi_heif
@@ -73,6 +74,8 @@ def _heif_decoder() -> str | None:
         log.warning("HEIC/HEIF pictures get no previews: %s", one_line(str(exc)))
         return None
     pi_heif.register_heif_opener()
+    from . import heif_check  # needs pi-heif
+    heif_check.register()
     decoder = f"pi-heif {pi_heif.__version__}, libheif {libheif}"
     log.info("HEIC/HEIF pictures: %s", decoder)
     return decoder
