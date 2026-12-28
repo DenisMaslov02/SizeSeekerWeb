@@ -74,12 +74,15 @@ def run_get_ffmpeg(tmp_path: Path, repo: Path, archive: str, sha256: str) -> dic
     driver = tmp_path / "driver.ps1"
     driver.write_text(DRIVER, encoding="ascii")
     result = tmp_path / "result.json"
+    # Without PSModulePath: started under pwsh 7 (the shell of the CI), Windows PowerShell inherits pwsh's module
+    # path and knew no Get-FileHash there (CI run 52275019646). Left out, it takes its own default path.
+    env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
     proc = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver),
          "-BuildScript", str(BUILD), "-RepoRoot", str(repo), "-Archive", archive, "-ArchiveName", NAME,
          "-ArchiveSha256", sha256, "-ResultFile", str(result)],
         capture_output=True, text=True, errors="replace", timeout=120, cwd=tmp_path,
-        env={**os.environ, "TEMP": str(temp), "TMP": str(temp)},
+        env={**env, "TEMP": str(temp), "TMP": str(temp)},
     )
     assert proc.returncode == 0 and result.is_file(), proc.stdout + proc.stderr
     return json.loads(result.read_text(encoding="utf-8"))
