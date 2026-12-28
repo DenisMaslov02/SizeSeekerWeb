@@ -96,18 +96,35 @@ def older_build(repo: Path) -> Path:
     return dest
 
 
-@pytest.mark.parametrize("given", ["full path", "other case", "relative to the repo", "the folder itself"])
+def short_name(path: Path) -> str:
+    """The 8.3 form of ``path``, as Windows gives it (the same path where 8.3 names are switched off)."""
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(1024)
+    size = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+    assert 0 < size < len(buffer), ctypes.GetLastError()
+    return buffer.value
+
+
+@pytest.mark.parametrize("given", ["full path", "other case", "relative to the repo", "the folder itself",
+                                   "dot after the folder", "8.3 name"])
 def test_an_archive_inside_packaging_ffmpeg_is_refused_before_anything_is_removed(tmp_path, given):
     # packaging\ffmpeg is emptied before extracting: an archive put there by hand was deleted unread (1.3.1)
     repo = tmp_path / "repo"
     dest = older_build(repo)
     archive = dest / "downloaded-by-hand.zip"
     sha256 = make_archive(archive)
+    if given == "8.3 name":
+        (repo / "packaging" / "ffmpeg-other").mkdir()  # so that packaging and its folders have names longer than 8.3
+        if short_name(archive) == str(archive):
+            pytest.skip("no 8.3 names on this drive")
     given_as = {
         "full path": str(archive),
         "other case": str(repo / "PACKAGING" / "FFMPEG" / archive.name),
         "relative to the repo": "packaging\\ffmpeg\\" + archive.name,  # build.ps1 runs in the repo root
         "the folder itself": str(dest),
+        "dot after the folder": str(repo / "packaging") + "\\ffmpeg.\\" + archive.name,  # Windows drops the dot
+        "8.3 name": short_name(archive),
     }[given]
     before = snapshot(dest)
 

@@ -37,7 +37,8 @@ function Get-Ffmpeg {
         if ($FfmpegZip) {
             $zip = (Resolve-Path $FfmpegZip).Path
             # packaging\ffmpeg is emptied below: an archive in it would be deleted before it is read
-            $full = (Convert-Path -LiteralPath $zip).TrimEnd("\") + "\"
+            # (GetFullPath on both sides: it makes the same of 8.3 names and of a dot after a folder name as of the rest)
+            $full = [IO.Path]::GetFullPath((Convert-Path -LiteralPath $zip)).TrimEnd("\") + "\"
             if ($full.StartsWith([IO.Path]::GetFullPath($dest).TrimEnd("\") + "\", [StringComparison]::OrdinalIgnoreCase)) {
                 throw "Put the ffmpeg archive outside packaging\ffmpeg, that folder is emptied before extracting: $zip"
             }
