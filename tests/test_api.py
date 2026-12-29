@@ -1,9 +1,10 @@
 import os
 from unittest import mock
 
+import pytest
 from fastapi.testclient import TestClient
 
-from sizeseekerweb.app import create_app
+from sizeseekerweb.app import CSP, create_app
 from sizeseekerweb.scanner import BIG_FILE_THRESHOLD
 
 from .conftest import PORT, WRITE_HEADERS, scan_and_wait
@@ -46,6 +47,45 @@ def test_write_requests_from_a_foreign_origin_are_rejected(client, tree):
 def test_indexing_needs_the_custom_header(client, tree):
     assert client.post("/api/index").status_code == 403
     assert client.app.state.index.build is None
+
+
+def test_nan_and_infinity_in_a_body_are_refused_like_other_wrong_values(client):
+    # Python reads them from JSON, but the answer naming the wrong value could not be written: a 500 with a traceback.
+    headers = {**WRITE_HEADERS, "Content-Type": "application/json"}
+    for method, url, field in (("PUT", "/api/settings", "scan_on_start"), ("POST", "/api/scans", "path"),
+                               ("POST", "/api/scans", "other"), ("POST", "/api/media/sources", "path")):
+        for number in ("1e999", "-1e999", "NaN", "Infinity", "-Infinity"):
+            r = client.request(method, url, content=f'{{"{field}": {number}}}', headers=headers)
+            assert r.status_code == 422, (method, url, field, number, r.text)
+            [error] = r.json()["detail"]
+            assert error["loc"][0] == "body"
+            wrong = error["input"][field] if field == "other" else error["input"]
+            assert wrong in ("inf", "-inf", "nan"), error
+    assert client.get("/api/settings").json()["scan_on_start"] is False
+    assert client.app.state.manager.current is None
+    assert client.get("/api/media/sources").json() == []
+
+
+def test_a_wrong_value_nested_too_deep_is_refused_without_naming_it(client):
+    # Between ~1000 and ~3000 levels the JSON reader still worked, but naming the value again ran out of stack: a 500.
+    headers = {**WRITE_HEADERS, "Content-Type": "application/json"}
+    for depth in (1000, 2900):
+        for method, url, field in (("PUT", "/api/settings", "scan_on_start"), ("POST", "/api/scans", "path")):
+            r = client.request(method, url, content=f'{{"{field}": {"[" * depth}1{"]" * depth}}}', headers=headers)
+            assert r.status_code == 422, (method, url, depth, r.text[:200])
+            [error] = r.json()["detail"]
+            assert error["loc"] == ["body", field] and error["msg"] and "input" not in error
+    assert client.get("/api/settings").json()["scan_on_start"] is False
+    assert client.app.state.manager.current is None
+
+
+def test_other_wrong_bodies_keep_the_answer_of_fastapi(client):
+    r = client.put("/api/settings", json={"scan_on_start": "yes"}, headers=WRITE_HEADERS)
+    assert r.status_code == 422
+    assert r.json() == {"detail": [{"type": "bool_type", "loc": ["body", "scan_on_start"],
+                                    "msg": "Input should be a valid boolean", "input": "yes"}]}
+    r = client.post("/api/scans", json={}, headers=WRITE_HEADERS)
+    assert r.json() == {"detail": [{"type": "missing", "loc": ["body", "path"], "msg": "Field required", "input": {}}]}
 
 
 # ---------------------------------------------------------------- search
@@ -139,6 +179,28 @@ def test_cors_preflight_is_not_granted(client):
     assert "access-control-allow-origin" not in r.headers
 
 
+SECURITY_HEADERS = {"content-security-policy": CSP, "x-content-type-options": "nosniff", "x-frame-options": "DENY",
+                    "referrer-policy": "no-referrer", "cross-origin-resource-policy": "same-origin"}
+
+
+def test_other_sites_cannot_embed_answers_of_the_app(client, manager, index, settings, scan_roots):
+    # <img>, <video>, <script> and fonts of a foreign page are loaded without an Origin: the browser refuses them.
+    answers = [client.get("/"), client.get("/static/app.js"), client.get("/static/style.css"),
+               client.get("/static/icon.png"), client.get("/api/version"), client.get("/api/nowhere"),
+               client.get("/api/search", params={"q": ""})]
+    etag = answers[1].headers["etag"]
+    answers.append(client.get("/static/app.js", headers={"If-None-Match": etag}))
+    # The refusals of the middleware get the same headers as every other answer.
+    answers.append(client.post("/api/scans", json={"path": "C:\\"}))
+    answers.append(client.post("/api/index", headers={**WRITE_HEADERS, "Origin": "https://evil.example"}))
+    foreign = TestClient(create_app(PORT, manager, index, settings, scan_roots), base_url=f"http://evil.example:{PORT}")
+    answers.append(foreign.get("/api/version"))
+    assert [r.status_code for r in answers] == [200, 200, 200, 200, 200, 404, 422, 304, 403, 403, 403]
+    for r in answers:
+        assert {key: r.headers.get(key) for key in SECURITY_HEADERS} == SECURITY_HEADERS, (r.request.method, r.url)
+    assert client.app.state.manager.current is None and client.app.state.index.build is None
+
+
 # ---------------------------------------------------------------- API
 def test_index_and_static_are_served(client):
     r = client.get("/")
@@ -200,6 +262,29 @@ def test_folder_after_scan(client, tree):
     assert by_name["empty"]["size"] == 0
     assert abs(sum(e["percent"] for e in data["entries"]) - 100) < 0.05
     assert by_name["docs"]["percent"] > 99
+
+
+SHARE = (4_196_750_613, 79_947_182_005)  # a video in DCIM/Camera of a real phone: 5.2494 % of the folder
+
+
+def folder_with_share(client, tmp_path) -> dict:
+    """/api/folder of a scanned folder with two folders of the sizes of SHARE, without writing 80 GB."""
+    part, whole = SHARE
+    root = tmp_path / "camera"
+    for name in ("video", "rest"):
+        (root / name).mkdir(parents=True)
+    scan_and_wait(client, root)
+    scan = client.app.state.manager.scan_for(str(root))
+    scan.find(str(root / "video")).size = part
+    scan.find(str(root / "rest")).size = whole - part
+    return client.get("/api/folder", params={"path": str(root)}).json()
+
+
+def test_shares_are_not_rounded_by_the_server(client, tmp_path):
+    """Rounded here to 5.25 and on the page once more, 5.2494 % was "5,3 %" in the list and "5,2 %" in the treemap."""
+    part, whole = SHARE
+    shares = {e["name"]: e["percent"] for e in folder_with_share(client, tmp_path)["entries"]}
+    assert shares == pytest.approx({"video": part * 100 / whole, "rest": (whole - part) * 100 / whole}, abs=1e-12)
 
 
 def test_drive_root_has_no_parent(client):

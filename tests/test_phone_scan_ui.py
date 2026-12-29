@@ -1,12 +1,15 @@
 """The analysis of a phone in the page: the same views as for a drive, with paths of the phone's scan."""
 
+import json
 import re
 
 import pytest
 
+from .test_api import folder_with_share
 from .test_layout_ui import STYLE_CSS, js, rule
+from .test_phone_scan import api, camera_with_share, fake  # noqa: F401 - fixtures: a scanned fake phone
 from .test_start_ui import APP_JS, function
-from .test_ui_texts import texts
+from .test_ui_texts import I18N_JS, texts
 
 
 def constant(name: str) -> str:
@@ -101,6 +104,52 @@ def test_what_a_phone_does_not_show_is_a_tile_of_its_own_and_drives_keep_theirs(
         [["rest", 6], ["dir", 5], ["hidden", 4], ["dir", 3]],
     ]
     assert "background" in rule(STYLE_CSS, ".tile.kind-hidden")
+
+
+def exported(script: str, name: str) -> str:
+    """The source of an exported function of ``script`` that stands on its own, without "export"."""
+    return re.search(rf"^export function {name}\(.*?^\}}$", script, re.DOTALL | re.MULTILINE).group(0).removeprefix("export ")
+
+
+def shares_shown(data: dict, place: str, lang: str) -> list[dict]:
+    """[list, treemap]: name -> the share of the entry as the list and as the tile of the treemap say it."""
+    return js(f"""
+        let lang = {json.dumps(lang)};
+        {exported(I18N_JS, "formatPercent")}
+        const TREEMAP_MAX = 120, t = (key) => key, icon = () => null, formatSize = (n) => `${{n}} B`;
+        const node = (attrs, ...children) => ({{ attrs, children: children.flat().filter((c) => c != null && c !== false) }});
+        const el = (tag, attrs, ...children) => node({{ tag, ...attrs }}, ...children);
+        const squarify = (sizes) => sizes.map(() => ({{ x: 0, y: 0, w: 100, h: 50 }}));
+        const ResizeObserver = class {{ observe() {{}} }};
+        const box = {{ isConnected: true, getBoundingClientRect: () => ({{ width: 800, height: 400 }}), replaceChildren(...tiles) {{ this.tiles = tiles; }} }};
+        {PLACES}
+        {function(APP_JS, "levelClass")}
+        {function(APP_JS, "bar")}
+        {function(APP_JS, "revealButton")}
+        {function(APP_JS, "entryRow")}
+        {function(APP_JS, "treemapTiles")}
+        {function(APP_JS, "drawTreemap")}
+        const find = (n, pick) => (typeof n === "string" ? [] : [...(pick(n) ? [n] : []), ...n.children.flatMap((c) => find(c, pick))]);
+        const data = {json.dumps(data)}, place = {place};
+        drawTreemap(box, data.entries, place);
+        done([
+          Object.fromEntries(data.entries.map((e) => [e.name, find(entryRow(e, data, place), (n) => n.attrs.class === "pct")[0].children.join("")])),
+          Object.fromEntries(box.tiles.map((tile) => [tile.attrs.title.split(" – ")[0], tile.attrs.title.match(/\\((.*)\\)$/)[1]])),
+        ]);""")
+
+
+@pytest.mark.parametrize(("lang", "share"), [("de", "5,2 %"), ("en", "5.2 %")])
+def test_list_and_treemap_show_the_same_share_of_a_drive_folder(client, tmp_path, lang, share):
+    """Rounded once, on the page: 5.2494 % is "5,2 %" in both, not "5,3 %" in the list."""
+    assert shares_shown(folder_with_share(client, tmp_path), "DRIVE", lang) == [{"video": share, "rest": "95 %"}] * 2
+
+
+@pytest.mark.parametrize(("lang", "share"), [("de", "5,2 %"), ("en", "5.2 %")])
+def test_list_and_treemap_show_the_same_share_of_a_phone_folder(api, lang, share):
+    """The case seen on a real phone, in DCIM/Camera."""
+    data = camera_with_share(api)
+    assert data["hidden"] is None  # no tile beside the entries: the treemap counts the same bytes as the list
+    assert shares_shown(data, f"phonePlace({json.dumps(api.id)})", lang) == [{"video": share, "rest": "95 %"}] * 2
 
 
 SHOW = f"""

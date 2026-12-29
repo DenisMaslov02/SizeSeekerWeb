@@ -82,6 +82,21 @@ def test_media_write_requests_from_a_foreign_origin_are_rejected(client, media_t
     assert client.post("/api/media/index", json={"source": "vol-deadbeef"}, headers=headers).status_code == 403
 
 
+def test_pictures_and_videos_cannot_be_embedded_by_other_sites(client, gallery):
+    # Any web page could show them with <img> or <video> (no Origin on such a GET) and so test what is indexed.
+    source_id = add_and_index(client, gallery)
+    photo, video = {"source": source_id, "path": PHOTO_PATH}, {"source": source_id, "path": VIDEO_PATH}
+    answers = [client.get("/api/media/thumb", params=photo), client.get("/api/media/view", params=photo),
+               client.get("/api/media/full", params=photo),
+               client.get("/api/media/video", params=video, headers={"Range": "bytes=0-3"}),
+               client.get("/api/media/thumb", params={"source": source_id, "path": "DCIM/Camera/none.jpg"})]
+    answers.append(client.get("/api/media/thumb", params=photo, headers={"If-None-Match": answers[0].headers["etag"]}))
+    assert [r.status_code for r in answers] == [200, 200, 200, 206, 404, 304]
+    assert answers[3].content == b"zzzz"
+    for r in answers:
+        assert r.headers["cross-origin-resource-policy"] == "same-origin", r.url
+
+
 # ---------------------------------------------------------------- sources
 def test_add_folder_source(client, media_tree):
     r = client.post("/api/media/sources", json={"path": str(media_tree)}, headers=WRITE_HEADERS)

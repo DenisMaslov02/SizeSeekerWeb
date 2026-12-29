@@ -395,11 +395,28 @@ class IndexManager:
         self.build: IndexBuild | None = None
         self.reader: IndexReader | None = None
         self.duplicates = DuplicateStore()
+        self._discard_unfinished()
         self._open_current()
 
     @property
     def current_dir(self) -> Path:
         return self.base / "index"
+
+    @property
+    def new_dir(self) -> Path:
+        return self.base / "index.new"
+
+    def _discard_unfinished(self) -> None:
+        """The folder of a run the app did not outlive (Ctrl+C or "Quit" during it, a crash).
+
+        It never counts as an index, and the next run would remove it first anyway.
+        """
+        try:
+            shutil.rmtree(self.new_dir)  # our own folder in the data dir
+        except FileNotFoundError:  # nothing left over
+            pass
+        except OSError as exc:  # the next run removes it first, or says why it cannot
+            log.warning("unfinished index %s not removed: %s", self.new_dir, exc)
 
     def _open_current(self) -> None:
         if (self.current_dir / "meta.json").exists():
@@ -418,7 +435,7 @@ class IndexManager:
             roots = self.roots_provider()
             if not roots:
                 raise ValueError("no local drives found")
-            build = IndexBuild(roots, self.base / "index.new", self.workers)
+            build = IndexBuild(roots, self.new_dir, self.workers)
             self.build = build
         threading.Thread(target=self._run, args=(build,), daemon=True, name="sizeseeker-index").start()
         return build

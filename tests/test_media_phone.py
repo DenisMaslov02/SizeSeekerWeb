@@ -263,7 +263,7 @@ def test_a_deleted_or_replaced_video_is_not_transferred(s):
     with pytest.raises(IndexOutdatedError):
         s.previews.frames(s.phone.id, f"{GOPRO}/GX010007.MP4")  # not the LRV of another recording
     job = s.job(f"{CAMERA}/blue.mp4")
-    assert (job["state"], job["error"]) == ("error", "index_outdated") and s.received == []
+    assert (job["state"], job["error"]) == ("error", "file_missing") and s.received == []  # blue.mp4 was deleted
     assert transfer_files(s.media) == []
 
 

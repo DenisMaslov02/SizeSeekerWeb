@@ -110,12 +110,15 @@ export function showCrumbs(items = []) {
 function fitCrumbs() {
   if (!crumbParts.length) return;
   const show = (nodes, visible) => nodes.forEach((node) => (node.hidden = !visible));
+  // to the part of a pixel: scrollWidth and clientWidth are rounded, and less than a pixel too much cuts off its end
+  const current = crumbParts.at(-1)[2][0];
+  const fits = () => current.getBoundingClientRect().right <= crumbs.getBoundingClientRect().right;
   crumbs.classList.add("measuring"); // the current folder in its full width
   let hidden = 0;
   for (; hidden < crumbParts.length; hidden++) {
     show(crumbMore, hidden > 0);
     crumbParts.forEach(([, , nodes], i) => show(nodes, i >= hidden));
-    if (hidden === crumbParts.length - 1 || crumbs.scrollWidth <= crumbs.clientWidth) break;
+    if (hidden === crumbParts.length - 1 || fits()) break;
   }
   crumbs.classList.remove("measuring");
   if (!hidden) return;

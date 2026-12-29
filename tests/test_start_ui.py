@@ -41,6 +41,123 @@ def test_the_title_of_a_phone_is_built_like_that_of_a_drive():
     assert cards == [["#/phone/mtp-1/", "phone", "mTypePhone", "Pixel", [3, 1, 4]], ["#/phone/a%20b/", "phone", "mTypePhone", "Pixel", None]]
 
 
+# The phones behind the drives, run as they are in app.js (everything from the request for sources to the header of
+# the page), in a small DOM of their own: nodes move between parents, links keep what they are.
+PHONES = f"""
+    class Text {{ constructor(text) {{ this.text = text; this.parentNode = null; }} get textContent() {{ return this.text; }} }}
+    class Element {{
+      constructor(tag, attrs) {{
+        this.tag = tag; this.className = ""; this.attrs = {{}}; this.childNodes = []; this.parentNode = null;
+        for (const [key, value] of Object.entries(attrs ?? {{}})) if (key === "class") this.className = value; else this.attrs[key] = value;
+      }}
+      get firstChild() {{ return this.childNodes[0] ?? null; }}
+      get classList() {{
+        const names = () => this.className.split(" ").filter(Boolean);
+        return {{ add: (name) => (this.className = [...names().filter((n) => n !== name), name].join(" ")),
+                 toggle: (name, on) => (this.className = [...names().filter((n) => n !== name), ...(on ? [name] : [])].join(" ")) }};
+      }}
+      get textContent() {{ return this.childNodes.map((n) => n.textContent).join(" "); }}
+      append(...nodes) {{ for (const n of nodes) {{ detach(n); n.parentNode = this; this.childNodes.push(n); }} }}
+      replaceChildren(...nodes) {{ for (const n of [...this.childNodes]) detach(n); this.append(...nodes); }}
+      replaceWith(other) {{ const parent = this.parentNode, at = parent.childNodes.indexOf(this); detach(other); parent.childNodes[at] = other; other.parentNode = parent; this.parentNode = null; }}
+      remove() {{ detach(this); }}
+      contains(node) {{ for (let n = node; n; n = n.parentNode) if (n === this) return true; return false; }}
+    }}
+    const detach = (n) => {{ if (n.parentNode) n.parentNode.childNodes.splice(n.parentNode.childNodes.indexOf(n), 1); n.parentNode = null; }};
+    const el = (tag, attrs, ...children) => {{
+      const node = new Element(tag, attrs);
+      node.append(...children.flat(Infinity).filter((c) => c != null && c !== false).map((c) => (typeof c === "object" ? c : new Text(String(c)))));
+      return node;
+    }};
+    const document = {{ activeElement: null }}, focused = [], view = {{ focus: () => focused.push("view") }};
+    const t = (key, vars) => (vars ? `${{key}} ${{Object.values(vars).join(" ")}}` : key);
+    const icon = () => null, bar = () => null, formatTime = (s) => `T${{s}}`, formatSize = (n) => `${{n}} B`, formatPercent = String;
+    const PHONES_MS = 16000;
+    let renderToken = 1;
+    {APP_JS[APP_JS.index("let sourcesRequest = null;"):APP_JS.index("function drivesHeader(")]}
+    const drives = () => el("ul", {{ class: "drives" }}, driveCard("#/folder/C%3A%5C", "drive", "C:", "Windows"));
+    const look = (list) => list.childNodes.map((li) => [li.firstChild.attrs.href, li.firstChild.className, li.firstChild.textContent]);
+    const phone = (id, name, connected = true) => ({{ id, type: "mtp", name, connected, free: 1, total: 4 }});
+    const result = (p, at) => ({{ source: p.id, root: p.name, started_at: at - 5, finished_at: at, duration: 5 }});
+    const pixel = phone("mtp-1", "Pixel"), galaxy = phone("mtp-2", "Galaxy"), nokia = phone("mtp-3", "Nokia");
+"""
+DRIVE_C = ["#/folder/C%3A%5C", "drive", "C: Windows"]
+PIXEL = ["#/phone/mtp-1/", "drive", "mTypePhone Pixel free 1 B 4 B used 75"]  # as in 1.3.0
+GALAXY = ["#/phone/mtp-2/", "drive", "mTypePhone Galaxy free 1 B 4 B used 75"]
+
+
+def test_an_unplugged_phone_with_a_result_stays_greyed_and_comes_back_in_the_same_link():
+    seen = js(f"""{PHONES}
+        const list = drives(), cards = new Map(), steps = [];
+        const step = (phones, results) => (showPhones(phones, cards, list, null, results), steps.push(look(list)));
+        step([pixel, galaxy], []);
+        const li = list.childNodes[1], link = li.firstChild;
+        step([pixel, galaxy], [result(pixel, 100)]);  // a result of a connected phone changes nothing
+        document.activeElement = link;
+        step([galaxy], [result(pixel, 100)]);  // Pixel unplugged, it has a result
+        const same = [list.childNodes[1] === li, li.firstChild === link];
+        step([], [result(pixel, 100)]);  // Galaxy unplugged, without a result
+        step([pixel], [result(pixel, 100)]);  // Pixel plugged in again
+        same.push(list.childNodes[1] === li, li.firstChild === link, cards.size, focused.length);
+        step([], []);  // no result any more (the app was started again): gone, as before
+        done([steps, same, focused]);""")
+    steps, same, focused = seen
+    offline = ["#/phone/mtp-1/", "drive offline", "mTypePhone Pixel phoneOfflineCard T100"]
+    assert steps == [
+        [DRIVE_C, PIXEL, GALAXY],
+        [DRIVE_C, PIXEL, GALAXY],
+        [DRIVE_C, offline, GALAXY],  # its place stays
+        [DRIVE_C, offline],
+        [DRIVE_C, PIXEL],  # the normal tile again, once
+        [DRIVE_C],
+    ]
+    assert same == [True, True, True, True, 1, 0]  # the same link all the time: the focus never moved
+    assert focused == ["view"]  # only when the tile with the focus went
+
+
+def test_after_a_reload_the_unplugged_phones_with_a_result_come_behind_the_connected_ones():
+    """Connected phones in the order of the sources, then the unplugged ones in the order of their results."""
+    seen = js(f"""{PHONES}
+        let sources, scans;
+        const asked = [];
+        const api = async (method, url) => {{
+          asked.push(`${{method}} ${{url}}`);
+          const answer = {{ "/api/media/sources": sources, "/api/phone-scans": scans }}[url];
+          if (answer instanceof Error) throw answer;
+          return answer;
+        }};
+        let rounds = 1, between = () => {{}};
+        const setTimeout = (resolve) => (between(), (rounds -= 1) > 0 || (renderToken += 1), resolve());  // then the page is left
+        const fresh = async () => {{ const list = drives(); await watchPhones(renderToken, list, null); return look(list); }};
+        const seen = [];
+        const usb = {{ id: "vol-1", type: "drive", name: "USB", connected: true }};
+        sources = [usb, galaxy, {{ ...nokia, connected: false }}, phone("mtp-4", "Moto")];
+        scans = [result(nokia, 50), result(galaxy, 150), result(pixel, 200)];
+        seen.push(await fresh(), asked.splice(0));
+        scans = new Error("no answer");  // as in 1.3.0
+        seen.push(await fresh());
+        sources = new Error("no answer"); scans = [result(pixel, 200)];
+        seen.push(await fresh());
+        sources = [galaxy]; rounds = 2; between = () => (scans = new Error("no answer"));
+        seen.push(await fresh());  // the second round knows nothing about the results: the tile stays as it was
+        done(seen);""")
+    moto = ["#/phone/mtp-4/", "drive", "mTypePhone Moto free 1 B 4 B used 75"]
+    nokia = ["#/phone/mtp-3/", "drive offline", "mTypePhone Nokia phoneOfflineCard T50"]
+    pixel = ["#/phone/mtp-1/", "drive offline", "mTypePhone Pixel phoneOfflineCard T200"]
+    assert seen == [
+        [DRIVE_C, GALAXY, moto, nokia, pixel], ["GET /api/media/sources", "GET /api/phone-scans"],
+        [DRIVE_C, GALAXY, moto],
+        [DRIVE_C],  # nothing known about the phones: nothing shown, as before
+        [DRIVE_C, GALAXY, pixel],
+    ]
+
+
+def test_an_unplugged_phone_is_greyed_like_a_source_of_the_gallery():
+    assert "opacity" in rule(MEDIA_CSS, ".m-source.offline .m-source-icon, .drive.offline .drive-icon")
+    assert '<link rel="stylesheet" href="/static/media.css">' in (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    assert texts("phoneOfflineCard") == ["Nicht verbunden · Stand vom {time}", "Not connected · As of {time}"]
+
+
 # ---------------------------------------------------------------- sources to choose from
 NODES = """
     const node = (attrs, ...children) => ({ attrs, children: children.flat().filter(Boolean), get textContent() { return this.children.map((c) => c.textContent ?? c).join(" "); } });

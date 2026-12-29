@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sizeseekerweb"
-version = "1.3.0"
+version = "1.3.1"
 description = "See what takes up space on your drives - a local disk usage analyzer in your browser."
 readme = "README.md"
 license = "MIT"
@@ -16,6 +16,7 @@ dependencies = [
     "uvicorn>=0.36",
     "pystray>=0.19",
     "pillow>=10",
+    "pi-heif==1.4.0",  # HEIC/HEIF pictures: a decoder only, see README
     "comtypes>=1.4; sys_platform == 'win32'",
 ]
 

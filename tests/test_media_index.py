@@ -1,11 +1,16 @@
+import logging
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
+import time
 from datetime import datetime
 
 import pytest
 
+from sizeseekerweb import media_index
 from sizeseekerweb.media_index import (
     FolderNotFoundError,
     InvalidPathError,
@@ -21,6 +26,28 @@ from sizeseekerweb.media_sources import FileItem, FolderListing, MediaSource, So
 from .conftest import write
 
 MTIME = datetime(2025, 5, 1, 12, 0).timestamp()
+# The app starts a run of an added folder and ends while it is going (Ctrl+C, "Quit" in the tray):
+# the thread of the run goes with the process, after the first folder.
+APP_ENDS_DURING_A_RUN = """
+import sys, threading
+from pathlib import Path
+from sizeseekerweb import media_index
+from sizeseekerweb.media_sources import SourceRegistry
+
+data, source_id = Path(sys.argv[1]), sys.argv[2]
+underway = threading.Event()
+add_folder = media_index.MediaIndexBuild._add_folder
+
+def first_folder_then_on(self, *args):
+    add_folder(self, *args)
+    underway.set()
+    threading.Event().wait()
+
+media_index.MediaIndexBuild._add_folder = first_folder_then_on
+registry = SourceRegistry(data / "media" / "sources.json", drives=lambda: [], phones=lambda: [])
+media_index.MediaIndexManager(data, registry).start(source_id)
+sys.exit(0 if underway.wait(30) else 2)
+"""
 
 
 class FakeMtpSource(MediaSource):
@@ -363,6 +390,101 @@ def test_failing_walk_reports_an_error_and_keeps_no_file(tmp_path):
     assert status["state"] == "error" and "device gone" in status["error"]
     assert not (media.base / phone.id / "index.sqlite.new").exists()
     assert not (media.base / phone.id / "index.sqlite").exists()
+
+
+def test_waiting_ends_only_when_the_file_of_a_failed_run_is_gone(tmp_path, monkeypatch):
+    """wait() returned as soon as the run had failed, before its file was removed (red once, locally)."""
+    class Broken(FakeMtpSource):
+        def walk(self, cancel=None, progress=None, want=None):
+            yield FolderListing("")
+            raise OSError("device gone")
+
+    real = media_index.MediaIndexBuild.run
+
+    def run(build):
+        real(build)
+        time.sleep(0.3)  # the moment between the end of the run and the removal of its file, made longer
+
+    monkeypatch.setattr(media_index.MediaIndexBuild, "run", run)
+    phone = Broken([])
+    media = MediaIndexManager(tmp_path / "data", phone_registry(tmp_path, [phone]))
+    media.start(phone.id)
+    media.wait()
+    assert media.status()["build"]["state"] == "error"
+    assert not (media.base / phone.id / "index.sqlite.new").exists()
+
+
+def test_an_unfinished_file_that_cannot_be_removed_is_in_the_log_and_does_no_harm(tmp_path, monkeypatch, caplog):
+    """Its removal failed without a word. The file never counts as an index, the next run removes it first."""
+    class Breaks(FakeMtpSource):
+        broken = True
+
+        def walk(self, cancel=None, progress=None, want=None):
+            if self.broken:
+                yield FolderListing("")
+                raise OSError("device gone")
+            yield from super().walk(cancel, progress, want)
+
+    phone = Breaks([FolderListing("", None, [FileItem("a.jpg", 10, MTIME, "o1")])])
+    media = MediaIndexManager(tmp_path / "data", phone_registry(tmp_path, [phone]))
+    unfinished = media.base / phone.id / "index.sqlite.new"
+    real = os.remove
+
+    def remove(path):
+        if os.path.abspath(path) == str(unfinished):
+            raise PermissionError(13, "held by a virus scanner", str(path))
+        real(path)
+
+    monkeypatch.setattr(media_index.os, "remove", remove)
+    with caplog.at_level(logging.WARNING, logger="sizeseekerweb.media_index"):
+        media.start(phone.id)
+        media.wait()
+    assert media.status()["build"]["state"] == "error" and unfinished.exists()
+    said = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and str(unfinished) in r.getMessage()]
+    assert len(said) == 1 and "held by a virus scanner" in said[0], caplog.text
+    assert media.indexed_ids() == [] and [s["index"] for s in media.sources()] == [None]
+
+    monkeypatch.setattr(media_index.os, "remove", real)
+    phone.broken = False
+    media.start(phone.id)
+    media.wait()
+    assert media.status()["build"]["state"] == "done" and not unfinished.exists()
+    assert media.indexed_ids() == [phone.id] and media.sources()[0]["index"]["files"] == 1
+
+
+def test_the_run_of_an_app_that_ended_leaves_nothing_after_the_next_start(tmp_path, media_registry, media_tree):
+    """index.sqlite.new stayed in the data folder until the next run of the source when the app ended during one."""
+    data = tmp_path / "data"
+    source_id = index_folder(MediaIndexManager(data, media_registry), media_tree)
+    index = data / "media" / source_id / "index.sqlite"
+    kept = index.read_bytes()
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p or os.getcwd() for p in sys.path))
+    app = subprocess.run([sys.executable, "-c", APP_ENDS_DURING_A_RUN, str(data), source_id],
+                         env=env, capture_output=True, text=True, timeout=60)
+    assert app.returncode == 0, app.stderr
+    assert index.with_name("index.sqlite.new").exists()  # what the run left behind
+
+    again = MediaIndexManager(data, media_registry)
+    assert not index.with_name("index.sqlite.new").exists()
+    assert index.read_bytes() == kept
+    assert again.indexed_ids() == [source_id] and again.sources()[0]["index"]["files"] == 7
+    assert [f["name"] for f in again.folder(source_id, "")["files"]] == ["top.png"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows keeps an open file from being removed")
+def test_an_unfinished_file_left_by_an_ended_app_that_cannot_be_removed_is_in_the_log(
+        tmp_path, media_registry, media_tree, caplog):
+    data = tmp_path / "data"
+    source_id = index_folder(MediaIndexManager(data, media_registry), media_tree)
+    unfinished = data / "media" / source_id / "index.sqlite.new"
+    write(unfinished, 3)
+    with caplog.at_level(logging.WARNING, logger="sizeseekerweb.media_index"):
+        with open(unfinished, "rb"):  # e.g. a virus scanner
+            again = MediaIndexManager(data, media_registry)
+    said = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and str(unfinished) in r.getMessage()]
+    assert len(said) == 1 and "WinError 32" in said[0], caplog.text
+    assert unfinished.exists()
+    assert again.indexed_ids() == [source_id] and again.sources()[0]["index"]["files"] == 7
 
 
 def test_manager_construction_touches_nothing(tmp_path):

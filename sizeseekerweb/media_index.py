@@ -102,6 +102,7 @@ class MediaIndexBuild:
         self.error_message: str | None = None
         self.started_at: float | None = None
         self.finished_at: float | None = None
+        self.settled = False  # after the run: its file is in place, or removed (MediaIndexManager._run)
         self.folders = self.files = self.bytes = self.errors = 0
         self.current = ""
         self._lock = threading.Lock()
@@ -259,6 +260,27 @@ class MediaIndexManager:
         self._read_lock = threading.Lock()  # no reader may hold the file while it is replaced
         self.on_indexed: Callable[[str], None] | None = None  # called with the source id after a run
         self.previews = None  # media_preview.PreviewManager, registers itself
+        self._discard_unfinished()
+
+    def _discard_unfinished(self) -> None:
+        """The files of runs the app did not outlive (Ctrl+C or "Quit" during one, a crash).
+
+        None counts as an index, and the next run of its source would remove it first anyway.
+        """
+        try:
+            names = os.listdir(self.base)
+        except OSError:  # no media folder yet
+            return
+        for name in names:
+            if not SOURCE_ID.match(name):
+                continue
+            unfinished = self.base / name / (INDEX_FILE + ".new")
+            try:
+                os.remove(unfinished)  # our own unfinished file in the data dir
+            except FileNotFoundError:  # nothing left over
+                pass
+            except OSError as exc:  # the next run of the source removes it first, or says why it cannot
+                log.warning("unfinished media index %s not removed: %s", unfinished, exc)
 
     def _index_file(self, source_id: str) -> Path:
         if not SOURCE_ID.match(source_id):
@@ -372,14 +394,19 @@ class MediaIndexManager:
     def _run(self, build: MediaIndexBuild) -> None:
         build.run()
         with self._lock:
-            if build.state != "done":
-                try:
-                    os.remove(build.target)  # our own unfinished file in the data dir
-                except OSError:
-                    pass
-                return
-            with self._read_lock:
-                os.replace(build.target, build.target.with_name(INDEX_FILE))  # data dir only
+            try:
+                if build.state != "done":
+                    try:
+                        os.remove(build.target)  # our own unfinished file in the data dir
+                    except FileNotFoundError:  # the run did not get as far as creating it
+                        pass
+                    except OSError as exc:  # it never counts as an index, and the next run removes it first
+                        log.warning("unfinished media index %s not removed: %s", build.target, exc)
+                    return
+                with self._read_lock:
+                    os.replace(build.target, build.target.with_name(INDEX_FILE))  # data dir only
+            finally:
+                build.settled = True
         hook = self.on_indexed
         if hook is not None:
             try:
@@ -399,15 +426,15 @@ class MediaIndexManager:
         return {"build": build.status() if build else None}
 
     def wait(self, timeout: float = 60) -> None:
-        """Until the current run has finished and its file is in place (tests)."""
+        """Until the current run has finished and its file is in place, or removed if it failed (tests)."""
         deadline = time.time() + timeout
         while time.time() < deadline:
             build = self.build
             if build is None:
                 return
             if build.finished:
-                with self._lock:  # the swap happens under this lock
-                    if not build.target.exists() or build.state != "done":
+                with self._lock:  # the swap or removal happens under this lock
+                    if build.settled:  # not just the state: the removal comes after it
                         return
             time.sleep(0.02)
 

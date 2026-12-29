@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictBool
@@ -32,6 +35,21 @@ class PathBody(BaseModel):
     path: str
 
 
+def _secured(response):
+    """The headers of every answer, refusals included.
+
+    ``Cross-Origin-Resource-Policy``: a GET of ``<img>``, ``<video>``, ``<script>`` or a font has no
+    Origin and passes the middleware; without it, any web page could show the pictures and videos
+    of the app and so find out which files are in the media index. Our own page is the same origin.
+    """
+    response.headers["Content-Security-Policy"] = CSP
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    return response
+
+
 def _error(status: int, code: str, message: str) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": code, "message": message})
 
@@ -51,6 +69,32 @@ class SettingsBody(BaseModel):
     scan_on_start: StrictBool  # no "yes"/"1" -> True coercion
 
 
+def _json_safe(value):
+    """``value`` with NaN and Infinity as their names ("nan", "inf", "-inf"): JSON has no such numbers."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return repr(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+async def _invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """The answer of FastAPI's own handler, which failed with a 500 when it could not name the wrong value again.
+
+    Python's JSON reader accepts ``NaN``, ``Infinity`` and ``1e999``, and values nested deeper than the
+    stack allows for naming them again; then the answer leaves the value out.
+    """
+    errors = exc.errors()
+    try:
+        detail = _json_safe(jsonable_encoder(errors))
+    except RecursionError:
+        detail = jsonable_encoder([{key: error[key] for key in ("type", "loc", "msg") if key in error}
+                                   for error in errors])
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
 def create_app(port: int, manager: ScanManager | None = None, index: IndexManager | None = None,
                settings: Settings | None = None, scan_roots=None, media: MediaIndexManager | None = None) -> FastAPI:
     manager = manager or ScanManager()
@@ -62,6 +106,7 @@ def create_app(port: int, manager: ScanManager | None = None, index: IndexManage
     allowed_origins = {f"http://{h}" for h in allowed_hosts}
 
     app = FastAPI(title="SizeSeekerWeb", version=__version__, docs_url=None, redoc_url=None)
+    app.add_exception_handler(RequestValidationError, _invalid_request)
     app.state.manager = manager
     app.state.index = index
     app.state.settings = settings
@@ -72,23 +117,19 @@ def create_app(port: int, manager: ScanManager | None = None, index: IndexManage
     async def local_only(request: Request, call_next):
         # Blocks DNS rebinding: only requests addressed to our own loopback host.
         if request.headers.get("host", "") not in allowed_hosts:
-            return JSONResponse({"detail": {"code": "forbidden_host"}}, status_code=403)
+            return _secured(JSONResponse({"detail": {"code": "forbidden_host"}}, status_code=403))
         if request.method not in SAFE_METHODS:
             # Other websites can neither send this custom header (it needs a CORS
             # preflight we never allow) nor fake the Origin.
             origin = request.headers.get("origin")
             if request.headers.get(CSRF_HEADER) != "1" or (origin and origin not in allowed_origins):
-                return JSONResponse({"detail": {"code": "forbidden_origin"}}, status_code=403)
+                return _secured(JSONResponse({"detail": {"code": "forbidden_origin"}}, status_code=403))
         response = await call_next(request)
         if request.url.path.startswith("/static/"):
             # Always revalidate (cheap via ETag), otherwise browsers keep the
             # JavaScript of the previous version after an update.
             response.headers["Cache-Control"] = "no-cache"
-        response.headers["Content-Security-Policy"] = CSP
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        return response
+        return _secured(response)
 
     # ------------------------------------------------------------------ API
     @app.get("/api/version")
@@ -162,8 +203,8 @@ def create_app(port: int, manager: ScanManager | None = None, index: IndexManage
             raise _error(500, "read_error", str(exc)) from None
 
         known = sum(e["size"] for e in entries if e["size"] is not None)
-        for e in entries:
-            e["percent"] = round(e["size"] * 100 / known, 2) if known and e["size"] is not None else None
+        for e in entries:  # not rounded: the page rounds once, like the shares of the treemap
+            e["percent"] = e["size"] * 100 / known if known and e["size"] is not None else None
 
         parent = os.path.dirname(path)
         return {
