@@ -1673,6 +1673,11 @@ function addAllVideos() {
 // What the details could not show for want of their source is asked for again once it is back (see loadSources).
 // What failed for another reason stays as it is.
 const SOURCE_AWAY = ["not_cached", "source_disconnected", "device_error"];
+// A phone that was just plugged in can be gone again for a moment, or be there without its storage. What fails for
+// that is asked for again after these pauses (ms), then no more until the source comes back the next time.
+const BACK_DELAYS = [2000, 4000, 8000, 16000];
+const NOT_YET = [...SOURCE_AWAY, ...TEMPORARY_ERRORS, "file_missing"]; // "file_missing": its storage is not there yet
+let backTimer = null;
 const untilBack = new Map(); // part of the details ("stills", "image") -> { seq, again }
 let stillsWithoutFfmpeg = null; // { seq, again }: asked for again once ffmpeg is found (see ffmpegFound)
 
@@ -1681,8 +1686,12 @@ function whenBack(part, seq, again) {
   untilBack.set(part, { seq, again });
 }
 
-/** The source of the open details is connected again. Each part is asked for once; what fails again waits again. */
-function sourceBack() {
+/** The source of the open details is connected again. What fails again waits for the next of BACK_DELAYS. */
+function sourceBack(tries = 0) {
+  clearTimeout(backTimer);
+  const source = state.selected?.entry.source;
+  if (!sourceById(source)?.connected) return; // gone again: the next time it comes back all of this starts anew
+  if (tries < BACK_DELAYS.length) backTimer = setTimeout(sourceBack, BACK_DELAYS[tries], tries + 1);
   const parts = [...untilBack.values()];
   untilBack.clear();
   for (const { seq, again } of parts) if (seq === detailsSeq) again();
@@ -1816,9 +1825,19 @@ function showImage(sel, box, seq) {
     img.hidden = true;
     button.disabled = true;
     note.hidden = false;
-    // an <img> does not tell why: once the source is back it is tried again, and stays as it is if it fails again
-    whenBack("image", seq, () => (img.src = `${url}&r=${++retryCounter}`));
+    whenBack("image", seq, again);
   });
+  /** Once the source is back. An <img> does not tell why it failed, so the server is asked first. */
+  async function again() {
+    const fresh = `${url}&r=${++retryCounter}`;
+    try {
+      await api("GET", fresh);
+    } catch (err) {
+      if (seq === detailsSeq && NOT_YET.includes(err.code)) whenBack("image", seq, again);
+      return; // anything else stays as it is (no_preview, ...)
+    }
+    if (seq === detailsSeq) img.src = fresh;
+  }
   img.addEventListener("load", () => {
     img.hidden = false;
     button.disabled = false;

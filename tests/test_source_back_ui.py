@@ -201,6 +201,7 @@ const server = {
   framesError: "not_cached", // GET /frames without the source
   viewCached: false, // the preview of the picture is in the cache
   noPreview: false, // the picture cannot be shown at all
+  gap: null, // the list of sources says connected, but the phone is not ready: every file fails with this code
   hold: false, // GET /frames waits for release()
   release: null,
   requests: [],
@@ -208,8 +209,8 @@ const server = {
   picture(src) {
     const path = src.split("?")[0];
     if (path === "/api/media/frame") return STILL;
-    if (path === "/api/media/full") return server.connected ? ORIGINAL : null;
-    if (path !== "/api/media/view" || server.noPreview || !(server.connected || server.viewCached)) return null;
+    if (path === "/api/media/full") return server.connected && !server.gap ? ORIGINAL : null;
+    if (path !== "/api/media/view" || server.noPreview || !((server.connected && !server.gap) || server.viewCached)) return null;
     server.viewCached = true;
     return PREVIEW;
   },
@@ -224,6 +225,7 @@ async function api(method, url) {
   if (path === "/api/media/frames") {
     if (server.hold) await new Promise((resolve) => (server.release = resolve));
     if (!server.connected) fail(server.framesError);
+    if (server.gap) fail(server.gap);
     const frames = [0, 1, 2, 3, 4, 5].map((i) => `/api/media/frame?${new URLSearchParams({ source: params.get("source"), path: params.get("path"), i })}`);
     return { path: params.get("path"), available: true, count: 6, needs_transfer: false, size: null, estimated_seconds: null, duration: 30, frames };
   }
@@ -231,13 +233,39 @@ async function api(method, url) {
     if (!server.connected && !server.playable) fail("source_disconnected");
     return { path: params.get("path"), ready: true, needs_transfer: false, size: 5, estimated_seconds: null };
   }
+  if (path === "/api/media/view") {
+    if (!server.picture(url)) fail(server.noPreview ? "no_preview" : server.gap ?? "not_cached");
+    return null;
+  }
   throw new Error(`not expected: ${method} ${url}`);
 }
 globalThis.fetch = async (url) => {
   server.requests.push(`FETCH ${url}`);
-  const ok = server.connected;
-  return { ok, status: ok ? 200 : 409, json: async () => ({ detail: { code: "source_disconnected" } }), blob: async () => ({}) };
+  const ok = server.connected && !server.gap;
+  return { ok, status: ok ? 200 : 409, json: async () => ({ detail: { code: server.gap ?? "source_disconnected" } }), blob: async () => ({}) };
 };
+
+// ---- a clock for the pauses of media.js: they pass only in wait()
+const realTimeout = globalThis.setTimeout, timers = new Map();
+let now = 0, timerId = 0;
+globalThis.setTimeout = (fn, ms = 0, ...args) => {
+  if (!ms) return realTimeout(fn, 0, ...args);
+  timers.set(++timerId, { at: now + ms, fn, args });
+  return timerId;
+};
+globalThis.clearTimeout = (id) => { timers.delete(id); };
+async function wait(ms) {
+  const end = now + ms;
+  for (;;) {
+    const [id, timer] = [...timers].sort((a, b) => a[1].at - b[1].at)[0] ?? [];
+    if (!timer || timer.at > end) break;
+    timers.delete(id);
+    now = timer.at;
+    timer.fn(...timer.args);
+    await flush();
+  }
+  now = end;
+}
 
 /** Lets every answer arrive and the "browser" load the pictures that were asked for. */
 async function flush() {
@@ -287,6 +315,7 @@ def page() -> str:
     """media.js and player.js as far as the details need them, in the page above."""
     helpers = [function(name) for name in ("sourceById", "errorText", "runError", "clock", "query", "loadSources")]
     consts = [constant(name) for name in ("FRAME_COUNT", "ERROR_TEXTS")] + [re.search(r"^const running = .*\n", MEDIA_JS, re.MULTILINE).group(0)]
+    consts.append(constant("TEMPORARY_ERRORS"))
     return "\n".join([
         PAGE, module(ZOOM_RULES_JS), module(PLAYER_RULES_JS), module(PLAYER_JS), *consts, *helpers,
         part("details", "basket column"), TAIL,
@@ -441,6 +470,98 @@ def test_an_open_zoom_of_a_still_stays_as_it_is():
         done({ before, after: look(), focus: document.activeElement === focused, asked });""")
     assert seen["after"] == seen["before"] and "scale(" in seen["before"][0] and seen["before"][3] is True
     assert seen["focus"] is True and seen["asked"] == []
+
+
+# ---------------------------------------------------------------- a phone that is not ready right after it was plugged in
+@pytest.mark.parametrize("code", ["not_cached", "source_disconnected", "device_error", "device_busy", "file_missing"])
+def test_the_picture_comes_also_if_the_phone_takes_a_while_after_it_was_plugged_in(code):
+    """The S25 Ultra on 29.12.2026: connected, gone and connected again within 7 s; the list of sources missed that."""
+    seen = run(f"""
+        await plug(false);
+        await openFile(file("b.jpg", "image"));
+        const shown = () => !mediaBox().querySelector("img").hidden && mediaBox().querySelector(".m-status-note").hidden;
+        server.gap = "{code}";
+        await plug(true);
+        await wait(7000);
+        const during = shown();
+        server.gap = null;
+        await wait(20000);
+        const after = shown();
+        const mark = server.requests.length;
+        await wait(600000);
+        done({{ during, after, later: server.requests.length - mark }});""")
+    assert seen == {"during": False, "after": True, "later": 0}
+
+
+def test_the_stills_come_also_if_the_phone_takes_a_while_after_it_was_plugged_in():
+    seen = run("""
+        await plug(false);
+        await openFile(file("a.mp4", "video"));
+        server.gap = "not_cached";
+        await plug(true);
+        await wait(7000);
+        const during = mediaBox().querySelectorAll("img").length;
+        server.gap = null;
+        await wait(20000);
+        done({ during, after: mediaBox().querySelectorAll("img").length });""")
+    assert seen == {"during": 0, "after": 6}
+
+
+def test_the_original_comes_also_if_the_phone_takes_a_while_after_it_was_plugged_in():
+    seen = run("""
+        await plug(true);
+        await openFile(file("b.jpg", "image"));
+        await plug(false);
+        mediaBox().querySelector(".m-zoomable").fire("click"); await flush();
+        const dialog = shell.lightbox.dialog;
+        dialog.fire("keydown", { key: "+" }); await flush();
+        const note = () => dialog.querySelector(".m-lb-note").textContent;
+        server.gap = "source_disconnected";
+        await plug(true);
+        await wait(7000);
+        const during = note();
+        server.gap = null;
+        await wait(20000);
+        done({ during, after: note() });""")
+    assert seen == {"during": "mOriginalMissing", "after": "mOriginalShown"}
+
+
+def test_a_phone_that_never_gets_ready_is_not_asked_for_ever():
+    seen = run("""
+        await plug(false);
+        await openFile(file("b.jpg", "image"));
+        server.gap = "device_error";
+        const mark = server.requests.length;
+        await plug(true);
+        await wait(600000);
+        done({ asked: since(mark, "/api/media/view?").length, timers: timers.size });""")
+    assert seen == {"asked": 5, "timers": 0}  # at once and after each of the four pauses
+
+
+def test_a_picture_without_a_preview_is_asked_for_once():
+    seen = run("""
+        server.noPreview = true;
+        await plug(false);
+        await openFile(file("b.jpg", "image"));
+        const mark = server.requests.length;
+        await plug(true);
+        await wait(600000);
+        done(since(mark, "/api/media/view?").length);""")
+    assert seen == 1
+
+
+@pytest.mark.parametrize("meanwhile", ["closeDetails();", 'await openFile(file("c.jpg", "image"));', "await plug(false);"])
+def test_nothing_more_is_asked_for_a_picture_that_is_left_or_unplugged_again(meanwhile):
+    seen = run(f"""
+        await plug(false);
+        await openFile(file("b.jpg", "image"));
+        server.gap = "device_error";
+        await plug(true);
+        {meanwhile}
+        const mark = server.requests.length;
+        await wait(600000);
+        done(since(mark, "b.jpg"));""")
+    assert seen == []
 
 
 # ---------------------------------------------------------------- the video
